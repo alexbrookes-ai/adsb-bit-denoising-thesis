@@ -1,8 +1,3 @@
-# Reuse your organization's DevSecOps pipeline (optional)
-include:
-  - project: devsecops/cicd/pipeline
-    ref: v2.9.5
-    file: packaged-docker-app.yml
 
 # Optional pre-step if you use ace-dt (remove this block if not needed)
 get ace-dt:

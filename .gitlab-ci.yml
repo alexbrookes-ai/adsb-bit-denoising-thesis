@@ -2,33 +2,29 @@ image:
   name: gcr.io/kaniko-project/executor:latest
   entrypoint: [""]
 
-# Remove or comment out this if you no longer need shared pipeline logic
-# include:
-#   - project: devsecops/cicd/pipeline
-#     ref: main
-#     file: packaged-docker-app.yml
-
 stages:
-  - build  # Valid stage
+  - build
 
 build and push image:
-  stage: build  # Changed from Containerize to build
+  stage: build
   script:
     - |
       if [[ -n "$CI_COMMIT_TAG" ]]; then
-        IMAGE_TAG="$CI_COMMIT_TAG"
+        export IMAGE_TAG="$CI_COMMIT_TAG"
       else
-        IMAGE_TAG="latest"
+        export IMAGE_TAG="latest"
       fi
     - /kaniko/executor
-        --context $CI_PROJECT_DIR
-        --dockerfile $CI_PROJECT_DIR/Dockerfile
-        --destination $CI_REGISTRY_IMAGE:$IMAGE_TAG
+        --context=$CI_PROJECT_DIR
+        --dockerfile=$CI_PROJECT_DIR/Dockerfile
+        --destination=$CI_REGISTRY_IMAGE:$IMAGE_TAG
         --cache=true
   only:
     - tags
     - main
     - master
+
+
 
 
 

@@ -1,22 +1,18 @@
+image:
+  name: gcr.io/kaniko-project/executor:latest
+  entrypoint: [""]
 
-# Optional pre-step if you use ace-dt (remove this block if not needed)
-get ace-dt:
-  stage: .pre
-  image: reg.git.act3-ace.com/devsecops/cicd/builder-nodejs:v1.0.15
-  script:
-    - export PACKAGE_VERSION=0.13.0
-    - 'curl --fail --header "JOB-TOKEN: $CI_JOB_TOKEN" "${CI_API_V4_URL}/projects/ace%2Fdata%2Ftool/packages/generic/tool/${PACKAGE_VERSION}/tool-linux-amd64" -o ./ace-dt'
-    - chmod a+x ./ace-dt
-  artifacts:
-    paths:
-      - ./ace-dt
+# Remove or comment out this if you no longer need shared pipeline logic
+# include:
+#   - project: devsecops/cicd/pipeline
+#     ref: main
+#     file: packaged-docker-app.yml
 
-# Build and push Docker image using Kaniko
+stages:
+  - build  # Valid stage
+
 build and push image:
-  stage: Containerize
-  image:
-    name: gcr.io/kaniko-project/executor:latest
-    entrypoint: [""]
+  stage: build  # Changed from Containerize to build
   script:
     - |
       if [[ -n "$CI_COMMIT_TAG" ]]; then

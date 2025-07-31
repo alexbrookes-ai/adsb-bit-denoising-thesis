@@ -22,22 +22,13 @@ RUN ln -sf /usr/bin/python3.10 /usr/bin/python && \
 # Upgrade pip
 RUN pip install --upgrade pip
 
-# Install TensorFlow and Keras
-RUN pip install tensorflow==2.13.0 keras==2.13.1
-
-# Install JupyterLab and supporting Python libraries
-RUN pip install \
-    jupyterlab \
-    numpy \
-    pandas \
-    matplotlib \
-    seaborn \
-    scikit-learn \
-    tqdm \
-    notebook
+# Copy and install Python packages from requirements.txt
+COPY requirements.txt .
+RUN pip install -r requirements.txt
 
 # Expose JupyterLab's default port
 EXPOSE 8888
 
 # Default command to start JupyterLab
 CMD ["jupyter", "lab", "--ip=0.0.0.0", "--no-browser", "--allow-root"]
+

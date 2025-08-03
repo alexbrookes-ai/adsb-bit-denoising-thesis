@@ -7,8 +7,8 @@ import tensorflow as tf
 
 def float_to_bitstring(value: float) -> str:
     """Converts a float32 to a 32-character binary string."""
-    int_value = np.float32(value).view(np.int32)
-    return format(int_value & 0xFFFFFFFF, '032b')
+    int_value = np.float32(value).view(np.uint32)
+    return format(int(int_value), '032b')
 
 def bitstring_to_float(bits: str) -> float:
     """Converts a 32-character bit string back to a float."""
@@ -39,9 +39,9 @@ def bit_df_to_float_df(bit_df: pd.DataFrame) -> pd.DataFrame:
 
 # ========== TENSOR UTILS ==========
 
-def tensor_to_float_tensor(tensor: tf.Tensor) -> tf.Tensor:
+def tensor_to_float(tensor: tf.Tensor) -> tf.Tensor:
     """Rounds tensor bits and converts back to float tensor."""
-    tensor = tf.where(tensor > 0.5, 1, 0)
+    tensor = tf.where(tf.cast(tensor, tf.float32) > 0.5, 1, 0)
     df = pd.DataFrame(tensor.numpy(), columns=[f'bit_{i}' for i in range(32)])
     df['bitstream'] = df.astype(str).agg(''.join, axis=1)
     float_values = df['bitstream'].apply(bitstring_to_float)

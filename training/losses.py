@@ -12,8 +12,8 @@ def reconstruction_loss(y_true, y_pred):
     Returns:
         Mean per-batch reconstruction loss
     """
-    bce = binary_crossentropy(y_true, y_pred)  # shape (batch, time, 32)
-    return ops.mean(ops.sum(bce, axis=[1, 2]))  # mean over batch
+    bce = binary_crossentropy(y_true, y_pred)
+    return ops.mean(ops.sum(bce, axis=1))  # sum over time_steps, mean over batch
 
 def kl_divergence(z_mean, z_log_var):
     """

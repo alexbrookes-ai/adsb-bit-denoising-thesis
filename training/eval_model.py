@@ -1,13 +1,11 @@
 import os
 import re
 import gzip
-import csv
 import random
 import pandas as pd
 import numpy as np
 import tensorflow as tf
 import matplotlib.pyplot as plt
-from datetime import datetime
 
 from keras.models import load_model
 from models.vae_model import VAE
@@ -15,19 +13,16 @@ from models.sampling import Sampling
 from data_processing.preprocess import reformat_lat_only_bitmaps
 from data_processing.bit_utils import tensor_to_float
 
-# ----- CONFIG -----
-RECEPTIVE_FIELD = 33
-BER_LIMIT = 30
-MODEL_TYPE = "cnn"  # ← Change this for each experiment
-LOG_PATH = "Results/eval_log.csv"
+from utils.config import RECEPTIVE_FIELD, BER_LIMIT, EVAL_LOG_PATH, MODEL_DIR, MODEL_TYPE
+from utils.logger import log_result_csv
+from utils.visualization import plot_scatter_time_series
 
-DATA_DIR = "Data"
-CLEAN_DIR = os.path.join(DATA_DIR, "Clean_LLA")
-NOISE_DIR = os.path.join(DATA_DIR, "test")
-MODEL_DIR = "Results/VAE_models"
-
+# ----- MODEL PATHS -----
 ENCODER_PATH = os.path.join(MODEL_DIR, f"encoder_{RECEPTIVE_FIELD}autoencoder.keras")
 DECODER_PATH = os.path.join(MODEL_DIR, f"decoder_{RECEPTIVE_FIELD}autoencoder.keras")
+
+CLEAN_DIR = os.path.join("data", "Clean_LLA")
+NOISE_DIR = os.path.join("data", "test")
 
 
 # ----- DATA LOADING -----
@@ -55,36 +50,6 @@ def load_test_pair(clean_dir, noise_dir, ber_limit, receptive_field):
     return reformat_lat_only_bitmaps(noisy_df, clean_df, receptive_field)
 
 
-# ----- PLOTTING -----
-def plot_scatter_time_series(target, prediction):
-    time = np.arange(0, len(target) * 0.5, 0.5)
-
-    plt.figure(figsize=(10, 4))
-    plt.scatter(time, target, color='red', label='Target', alpha=0.5)
-    plt.scatter(time, prediction, color='blue', label='Denoised', alpha=0.5)
-    plt.xlabel('Time (s)')
-    plt.ylabel('Latitude (deg)')
-    plt.title('Denoised vs Target Latitude Over Time')
-    plt.legend()
-    plt.grid(True)
-    plt.tight_layout()
-    plt.show()
-
-
-# ----- LOGGING -----
-def log_result_csv(model_type, receptive_field, ber_limit, rmse):
-    header = ["timestamp", "model_type", "receptive_field", "ber_limit", "rmse"]
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    row = [timestamp, model_type, receptive_field, ber_limit, f"{rmse:.6f}"]
-
-    file_exists = os.path.isfile(LOG_PATH)
-    with open(LOG_PATH, "a", newline="") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(header)
-        writer.writerow(row)
-
-
 # ----- MAIN -----
 def main():
     print("[INFO] Loading test data...")
@@ -98,20 +63,20 @@ def main():
     print("[INFO] Running inference...")
     y_pred = vae(X_test, training=False)
 
-    print("[INFO] Converting bitmaps to float...")
+    print("[INFO] Converting to float...")
     target_float = tensor_to_float(y_test)
     pred_float = tensor_to_float(y_pred)
 
-    print("[INFO] Plotting results...")
-    plot_scatter_time_series(target_float.numpy(), pred_float.numpy())
+    print("[INFO] Plotting result...")
+    plot_scatter_time_series(target_float.numpy(), pred_float.numpy(), label="Latitude")
 
     print("[INFO] Calculating RMSE...")
     rmse = tf.sqrt(tf.reduce_mean(tf.square(target_float - pred_float)))
     print(f"[RESULT] RMSE: {rmse.numpy():.6f}")
 
-    print("[INFO] Logging results to CSV...")
-    log_result_csv(MODEL_TYPE, RECEPTIVE_FIELD, BER_LIMIT, rmse.numpy())
-    print(f"[LOGGED] Saved to {LOG_PATH}")
+    print("[INFO] Logging result...")
+    log_result_csv(EVAL_LOG_PATH, MODEL_TYPE, RECEPTIVE_FIELD, BER_LIMIT, rmse.numpy())
+    print(f"[LOGGED] {EVAL_LOG_PATH}")
 
 
 if __name__ == "__main__":

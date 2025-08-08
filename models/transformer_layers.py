@@ -1,62 +1,120 @@
 from keras import layers
 
-# ----- Local Self-Attention -----
-def add_local_attention(x, num_heads=4, key_dim=32, ff_dim=128):
+# =========================
+# Local (self) attention
+# =========================
+def add_local_attention(
+    x,
+    *,
+    num_heads: int = 4,
+    d_model: int = 128,
+    ff_dim: int = 256,
+    dropout: float = 0.1,
+    name: str = "local_attn",
+):
     """
-    Adds local Transformer-style self-attention to a 1D input.
+    Transformer-style self-attention over a 1D sequence.
 
-    Args:
-        x: Input tensor of shape (batch_size, seq_len)
-        num_heads: Number of attention heads
-        key_dim: Dimensionality of query/key vectors
-        ff_dim: Hidden layer size for feedforward block
+    Expects:
+      x: (B, T, F) or (B, T). If (B, T) it will be promoted to (B, T, 1).
 
     Returns:
-        Tensor with self-attention applied
+      (B, T, d_model); caller can pool or flatten downstream.
     """
-    # Reshape to (batch, seq_len, 1) if needed
+    # Normalize to (B, T, F)
     if len(x.shape) == 2:
-        x = layers.Reshape((x.shape[-1], 1))(x)
+        # (B, T) -> (B, T, 1)
+        x = layers.Reshape((-1, 1), name=f"{name}_ensure_feat")(x)
+    elif len(x.shape) != 3:
+        raise ValueError(f"{name} expects rank-2 or rank-3 tensor, got rank-{len(x.shape)} with shape {x.shape}")
 
-    attention_out = layers.MultiHeadAttention(num_heads=num_heads, key_dim=key_dim)(x, x)
-    attention_out = layers.Add()([x, attention_out])  # Residual
-    attention_out = layers.LayerNormalization()(attention_out)
+    # Project to model dim
+    h = layers.Dense(d_model, name=f"{name}_proj")(x)  # (B, T, d)
 
-    ff = layers.Dense(ff_dim, activation="relu")(attention_out)
-    ff = layers.Dense(x.shape[-1])(ff)
-    out = layers.Add()([attention_out, ff])  # Residual
-    out = layers.LayerNormalization()(out)
+    # Self-attention
+    attn = layers.MultiHeadAttention(
+        num_heads=num_heads,
+        key_dim=d_model // num_heads,
+        dropout=dropout,
+        name=f"{name}_mha",
+    )(query=h, value=h, key=h)  # (B, T, d)
 
-    return layers.Flatten()(out)
+    # Residual + norm
+    h = layers.Add(name=f"{name}_res1")([h, attn])
+    h = layers.LayerNormalization(epsilon=1e-5, name=f"{name}_ln1")(h)
 
-# ----- Cross-Modal Attention -----
-def add_cross_modal_attention(cnn_output, gnn_output, num_heads=4, key_dim=32, ff_dim=128):
+    # Position-wise FFN
+    f = layers.Dense(ff_dim, activation="relu", name=f"{name}_ffn1")(h)
+    f = layers.Dropout(dropout, name=f"{name}_drop")(f)
+    f = layers.Dense(d_model, name=f"{name}_ffn2")(f)
+
+    # Residual + norm
+    y = layers.Add(name=f"{name}_res2")([h, f])
+    y = layers.LayerNormalization(epsilon=1e-5, name=f"{name}_ln2")(y)
+
+    return y  # (B, T, d_model)
+
+
+# =========================
+# Cross-modal attention
+# =========================
+def add_cross_modal_attention(
+    cnn_seq,
+    gnn_seq,
+    *,
+    num_heads: int = 4,
+    d_model: int = 128,
+    ff_dim: int = 256,
+    dropout: float = 0.1,
+    name: str = "xattn",
+):
     """
-    Fuses CNN and GNN feature vectors using cross-modal attention.
+    Cross-modal attention over time: CNN attends to GNN.
 
-    Args:
-        cnn_output: Tensor from CNN branch (batch, dim)
-        gnn_output: Tensor from GNN branch (batch, dim)
-        num_heads: Number of attention heads
-        key_dim: Dim of query/key vectors
+    Expects:
+      cnn_seq: (B, T, Fc)
+      gnn_seq: (B, T, Fg)
+      (T must match; we align along the time axis.)
 
     Returns:
-        Tensor fused by attention
+      fused_seq: (B, T, d_model)
     """
-    # Project both inputs to the same shape (batch, 1, dim)
-    cnn_proj = layers.Reshape((1, cnn_output.shape[-1]))(cnn_output)
-    gnn_proj = layers.Reshape((1, gnn_output.shape[-1]))(gnn_output)
+    if len(cnn_seq.shape) == 2:
+        cnn_seq = layers.Reshape((-1, 1), name=f"{name}_cnn_expand")(cnn_seq)  # (B, 1, Fc) -> degenerate time
+    if len(gnn_seq.shape) == 2:
+        gnn_seq = layers.Reshape((-1, 1), name=f"{name}_gnn_expand")(gnn_seq)  # (B, 1, Fg)
 
-    # Cross attention: CNN queries GNN
-    attn_out = layers.MultiHeadAttention(num_heads=num_heads, key_dim=key_dim)(
-        query=cnn_proj, value=gnn_proj, key=gnn_proj
-    )
-    combined = layers.Add()([cnn_proj, attn_out])
-    combined = layers.LayerNormalization()(combined)
+    if len(cnn_seq.shape) != 3 or len(gnn_seq.shape) != 3:
+        raise ValueError(f"{name} expects rank-3 sequences: got {cnn_seq.shape=} and {gnn_seq.shape=}")
 
-    ff = layers.Dense(ff_dim, activation="relu")(combined)
-    ff = layers.Dense(cnn_output.shape[-1])(ff)
-    out = layers.Add()([combined, ff])
-    out = layers.LayerNormalization()(out)
+    # Optionally you could add logic to reconcile different T; for now, require equality.
+    # Keras shapes can be None at build-time, so only strict check if both are known.
+    if (cnn_seq.shape[1] is not None) and (gnn_seq.shape[1] is not None) and (cnn_seq.shape[1] != gnn_seq.shape[1]):
+        raise ValueError(f"{name}: time dimensions must match, got Tcnn={cnn_seq.shape[1]} vs Tgnn={gnn_seq.shape[1]}")
 
-    return layers.Flatten()(out)
+    # Project both to the same model dimension
+    q = layers.Dense(d_model, name=f"{name}_cnn_proj")(cnn_seq)  # (B, T, d)
+    kv = layers.Dense(d_model, name=f"{name}_gnn_proj")(gnn_seq) # (B, T, d)
+
+    # Cross attention: query = CNN, key/value = GNN
+    attn = layers.MultiHeadAttention(
+        num_heads=num_heads,
+        key_dim=d_model // num_heads,
+        dropout=dropout,
+        name=f"{name}_mha",
+    )(query=q, value=kv, key=kv)  # (B, T, d)
+
+    # Residual + norm
+    h = layers.Add(name=f"{name}_res1")([q, attn])
+    h = layers.LayerNormalization(epsilon=1e-5, name=f"{name}_ln1")(h)
+
+    # Position-wise FFN
+    f = layers.Dense(ff_dim, activation="relu", name=f"{name}_ffn1")(h)
+    f = layers.Dropout(dropout, name=f"{name}_drop")(f)
+    f = layers.Dense(d_model, name=f"{name}_ffn2")(f)
+
+    # Residual + norm
+    y = layers.Add(name=f"{name}_res2")([h, f])
+    y = layers.LayerNormalization(epsilon=1e-5, name=f"{name}_ln2")(y)
+
+    return y  # (B, T, d_model)

@@ -1,0 +1,3 @@
+# CNN + GNN multi-head encoder experiment
+model_type: cnn_gnn
+gnn_input_shape: [33, 27, 4]   # Matches your graph construction output

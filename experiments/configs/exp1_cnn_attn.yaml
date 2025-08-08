@@ -1,0 +1,2 @@
+# CNN + local attention encoder experiment
+model_type: cnn_attn

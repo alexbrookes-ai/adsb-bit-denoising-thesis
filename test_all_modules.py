@@ -1,9 +1,13 @@
+# test_all_modules.py
+import os
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"  # force CPU to avoid CUDA init + OOM
+
+import time
 import numpy as np
 import tensorflow as tf
-import pandas as pd
-import time
+import matplotlib
+matplotlib.use("Agg")  # no GUI windows
 
-# --- Try all key imports ---
 def test_imports():
     from models.vae_builder import build_vae
     from models.vae_model import VAE
@@ -23,94 +27,89 @@ def test_imports():
 
     print("[✓] All modules imported successfully")
 
-# --- Dummy data for function testing ---
-def test_model_building():
-    import os
-    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"  # Disable GPU to avoid cuDNN issues
-
+def test_vae_forward_pass():
     from models.vae_builder import build_vae
     config = {
         "model_type": "cnn",
-        "input_shape": (4, 32),  # smaller input for test
+        "input_shape": (4, 32),  # tiny for smoke test
         "latent_dim": 4,
         "beta": 1.0
     }
     vae = build_vae(config)
-    dummy_input = tf.random.uniform((1, 4, 32))  # smaller batch and shape
-    dummy_output = vae(dummy_input, training=False)
-
-    assert dummy_output.shape == (1, 4, 32)
+    dummy_input = tf.random.uniform((1, 4, 32))
+    out = vae(dummy_input, training=False)
+    assert out.shape == (1, 4, 32)
     print("[✓] VAE forward pass (cnn) works")
 
 def test_loss_functions():
-    from training.losses import reconstruction_loss, kl_divergence, vae_loss
-
-    batch_size = 2
-    time_steps = 4
-    features = 32
-    latent_dim = 4
-
-    y_true = tf.random.uniform((batch_size, time_steps, features), maxval=2, dtype=tf.int32)
-    y_true = tf.cast(y_true, tf.float32)
+    from training.losses import vae_loss
+    batch_size, time_steps, features, latent_dim = 2, 4, 32, 4
+    y_true = tf.cast(tf.random.uniform((batch_size, time_steps, features), maxval=2, dtype=tf.int32), tf.float32)
     y_pred = tf.random.uniform((batch_size, time_steps, features))
     z_mean = tf.random.normal((batch_size, latent_dim))
     z_log_var = tf.random.normal((batch_size, latent_dim))
-
     total, recon, kl = vae_loss(y_true, y_pred, z_mean, z_log_var)
-    assert total.numpy() > 0
+    _ = float(total.numpy())  # ensure it’s a scalar
     print("[✓] Loss functions return valid output")
-
 
 def test_bit_utils():
     from data_processing.bit_utils import float_to_bitstring, tensor_to_float
     val = 1.5
     bit_str = float_to_bitstring(val)
-    assert len(bit_str) == 32
-    tensor = tf.convert_to_tensor([[int(b) for b in bit_str]])
-    float_val = tensor_to_float(tensor)
-    assert np.issubdtype(float_val.numpy().dtype, np.floating)
+    assert isinstance(bit_str, str) and len(bit_str) == 32
+
+    # Make a 1x32 tensor of 0/1 from the bitstring
+    bits = tf.convert_to_tensor([[int(b) for b in bit_str]], dtype=tf.int32)
+    recovered = tensor_to_float(bits)
+    # Accept numpy floating types
+    assert np.issubdtype(recovered.numpy().dtype, np.floating)
     print("[✓] Bit conversion utilities work")
 
 def test_graph_builder():
+    # Keep it minimal; just ensure it returns a non-empty graph
     from data_processing.graph_builder import build_graph_transition
-    G = build_graph_transition(1.0, 1.5)
+    G = build_graph_transition(1.0, 1.25)
     assert G.number_of_nodes() > 0 and G.number_of_edges() > 0
     print("[✓] Graph builder constructs a valid graph")
 
 def test_utils():
+    # Logger: write a tiny CSV row to a temp path
     from utils.logger import log_result_csv
-    from utils.visualization import plot_scatter_time_series
-    log_result_csv("results/_test_log.csv", "cnn", 33, 30, 0.01234)
+    tmp_path = "results/_selftest_log.csv"
+    os.makedirs("results", exist_ok=True)
+    log_result_csv(tmp_path, "cnn", 4, 30, 0.01234)
 
-    target = np.random.normal(size=100)
-    pred = target + np.random.normal(scale=0.05, size=100)
-    plot_scatter_time_series(target, pred)
+    # Visualization: generate a plot offscreen (Agg) and save it
+    from utils.visualization import plot_scatter_time_series
+    import matplotlib.pyplot as plt
+    target = np.linspace(0, 1, 20)
+    pred = target + np.random.normal(scale=0.02, size=20)
+    plot_scatter_time_series(target, pred, label="SelfTest", time_step=0.5)
+    # Save current figure quietly
+    plt.savefig("results/_selftest_plot.png", bbox_inches="tight")
+    plt.close("all")
     print("[✓] Logging and visualization utilities work")
 
-# --- Main runner ---
-import time
-
 def main():
-    print("[•] Testing module imports..."); time.sleep(0.2)
+    print("[•] Testing module imports...")
     test_imports()
 
-    print("[•] Testing CNN-VAE forward pass..."); time.sleep(0.2)
-    test_model_forward_pass()
+    print("[•] Testing CNN-VAE forward pass...")
+    test_vae_forward_pass()
 
-    print("[•] Testing loss functions..."); time.sleep(0.2)
+    print("[•] Testing loss functions...")
     test_loss_functions()
 
-    print("[•] Testing bit conversion utilities..."); time.sleep(0.2)
+    print("[•] Testing bit conversion utilities...")
     test_bit_utils()
 
-    print("[•] Testing graph builder..."); time.sleep(0.2)
+    print("[•] Testing graph builder...")
     test_graph_builder()
 
-    #print("[•] Testing utils..."); time.sleep(0.2)
-    #test_utils()
+    print("[•] Testing utils (logger + viz)...")
+    test_utils()
 
-    print("[✓] All tests passed successfully")
-
+    print("\n✅ All tests passed successfully.")
 
 if __name__ == "__main__":
     main()

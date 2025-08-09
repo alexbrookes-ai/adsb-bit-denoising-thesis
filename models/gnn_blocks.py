@@ -1,90 +1,142 @@
 # models/gnn_blocks.py
-import tensorflow as tf
-from keras import layers
+from keras import layers, ops
 
-def build_gnn_branch(
-    inputs,
-    out_dim: int = 64,
-    num_heads: int = 4,
-    d_node: int = 64,
-    ff_dim: int = 128,
-    dropout: float = 0.1,
-    name_prefix: str = "gnn",
-):
+
+def build_gnn_branch(inputs, out_dim=64, name_prefix="gnn"):
     """
-    Inputs
-      - inputs: (B, T, N=32, F=1) bit states over time (float 0/1 from bitmaps)
+    Inputs:  (B, T, N=32, F=1) with bit layout:
+             [0]=sign, [1:9]=exponent(8 bits), [9:32]=fraction(23 bits)
+    Returns: (B, T, out_dim)
 
-    Output
-      - (B, T, out_dim) sequence features for fusion/attention
-
-    Design:
-      1) Node-mixing per time slice with MultiHeadAttention over the 32 bits (nodes).
-         This is a graph-ish message passing without external GNN libs.
-      2) Soft rule features (no hard threshold) that reflect:
-         - exponent/fraction 'hold', increase/decrease mass, residual 'bucket' flows
-         - sign hold/flip probability proxies
-      3) Fuse node-mixed track with rule features and project to out_dim.
+    Per original scheme:
+      - Same-index "hold" flow, plus residual "bucket_in" (inc) and "bucket_out" (dec)
+        for exponent and fraction with fixed bit weights.
+      - Sign hold/flip indicators.
+      - Strict per-edge conservation: L=prev*w, H=curr*w; hold=min(L,H);
+        inc=max(H-L,0); dec=max(L-H,0).
     """
-    if len(inputs.shape) != 4:
-        raise ValueError(f"{name_prefix}: expected (B,T,N,F) rank-4, got {inputs.shape}")
 
-    # Static dims if available
-    T_static = inputs.shape[1]
-    N_static = inputs.shape[2]  # expected 32
+    # ---------- helper: force (B,T,C); declare output_shape so Keras doesn't guess ----------
+    def _to3d(name):
+        def _fn(t):
+            # If rank-4 (B,T,1,C) -> squeeze axis=-2; else pass-through.
+            return ops.squeeze(t, axis=-2) if len(t.shape) == 4 else t
 
-    # =============== Track A: Node mixing per time step (attend over nodes) ===============
-    # (B,T,N,F) -> (B,T,N,d_node) via a small MLP
-    x_nodes = layers.Dense(d_node, name=f"{name_prefix}_node_proj")(inputs)
+        def _out_shape(s):
+            # s is a TensorShape/tuple. Map (B,T,1,C)->(B,T,C).
+            try:
+                dims = tuple(s)
+            except TypeError:
+                dims = s.as_list() if hasattr(s, "as_list") else s
+            if len(dims) == 4:
+                return (dims[0], dims[1], dims[3])
+            return dims
+        return layers.Lambda(_fn, name=name, output_shape=_out_shape)
 
-    # Multi-head attention across nodes, for each time step independently.
-    # Shape trick: (B,T,N,d) -> (B*T, N, d), run MHA, then reshape back.
-    def merge_bt(x):
-        b = tf.shape(x)[0]
-        t = tf.shape(x)[1]
-        n = tf.shape(x)[2]
-        d = tf.shape(x)[3]
-        return tf.reshape(x, (b * t, n, d))
+    # ---------- fixed bit weights ----------
+    exp_w = ops.array([2.0**7, 2.0**6, 2.0**5, 2.0**4, 2.0**3, 2.0**2, 2.0**1, 2.0**0], dtype="float32")  # (8,)
+    fra_w = ops.array([2.0 ** (-(j + 1)) for j in range(23)], dtype="float32")                             # (23,)
 
-    def unmerge_bt(x):
-        b_t = tf.shape(x)[0]
-        n = tf.shape(x)[1]
-        d = tf.shape(x)[2]
-        # Use static T if known; otherwise infer at runtime
-        if T_static is not None:
-            t = T_static
-            b = b_t // t
-        else:
-            # fall back to reading T from a saved tensor on the side if needed
-            # here we assume T is known at build time; if not, raise for clarity
-            raise ValueError(f"{name_prefix}: time dimension T must be static for unmerge.")
-        return tf.reshape(x, (b, t, n, d))
+    # ---------- time shift ----------
+    x = layers.Lambda(lambda t: ops.squeeze(t, -1), name=f"{name_prefix}_squeeze")(inputs)  # (B,T,32)
+    prev_trunc = layers.Lambda(lambda t: t[:, :-1, :], name=f"{name_prefix}_prev_trunc")(x)
+    zero_t     = layers.Lambda(lambda t: ops.zeros_like(t[:, :1, :]), name=f"{name_prefix}_zero_t")(x)
+    x_prev     = layers.Concatenate(axis=1, name=f"{name_prefix}_prev_concat")([zero_t, prev_trunc])
+    x_curr     = x
 
-    x_bt = layers.Lambda(merge_bt, name=f"{name_prefix}_mergeBT")(x_nodes)  # (B*T, N, d_node)
+    # ---------- split bits ----------
+    s_prev = layers.Lambda(lambda t: t[:, :, 0],   name=f"{name_prefix}_s_prev")(x_prev)  # (B,T)
+    s_curr = layers.Lambda(lambda t: t[:, :, 0],   name=f"{name_prefix}_s_curr")(x_curr)
+    e_prev = layers.Lambda(lambda t: t[:, :, 1:9], name=f"{name_prefix}_e_prev")(x_prev)  # (B,T,8)
+    e_curr = layers.Lambda(lambda t: t[:, :, 1:9], name=f"{name_prefix}_e_curr")(x_curr)
+    f_prev = layers.Lambda(lambda t: t[:, :, 9:],  name=f"{name_prefix}_f_prev")(x_prev)  # (B,T,23)
+    f_curr = layers.Lambda(lambda t: t[:, :, 9:],  name=f"{name_prefix}_f_curr")(x_curr)
 
-    attn = layers.MultiHeadAttention(
-        num_heads=num_heads,
-        key_dim=max(1, d_node // num_heads),
-        dropout=dropout,
-        name=f"{name_prefix}_mha_nodes",
-    )(x_bt, x_bt, x_bt)  # (B*T, N, d_node)
+    # binarize
+    _bin = lambda t: ops.cast(t > 0.5, "float32")
+    e_prev_b = layers.Lambda(_bin, name=f"{name_prefix}_e_prev_b")(e_prev)
+    e_curr_b = layers.Lambda(_bin, name=f"{name_prefix}_e_curr_b")(e_curr)
+    f_prev_b = layers.Lambda(_bin, name=f"{name_prefix}_f_prev_b")(f_prev)
+    f_curr_b = layers.Lambda(_bin, name=f"{name_prefix}_f_curr_b")(f_curr)
 
-    # Residual + norm + FFN
-    x_bt = layers.Add(name=f"{name_prefix}_res1")([x_bt, attn])
-    x_bt = layers.LayerNormalization(epsilon=1e-5, name=f"{name_prefix}_ln1")(x_bt)
-    f_bt = layers.Dense(ff_dim, activation="relu", name=f"{name_prefix}_ff1")(x_bt)
-    f_bt = layers.Dropout(dropout, name=f"{name_prefix}_drop1")(f_bt)
-    f_bt = layers.Dense(d_node, name=f"{name_prefix}_ff2")(f_bt)
-    x_bt = layers.Add(name=f"{name_prefix}_res2")([x_bt, f_bt])
-    x_bt = layers.LayerNormalization(epsilon=1e-5, name=f"{name_prefix}_ln2")(x_bt)
+    # ---------- per-subgraph router (returns 6 tensors) ----------
+    # outputs: hold(B,T,K), inc(B,T,K), dec(B,T,K), hold_mass(B,T,1), bin(B,T,1), bout(B,T,1)
+    def _route_fn_factory(weights_vec, K):
+        w = weights_vec
 
-    # Back to (B,T,N,d_node)
-    x_nodes = layers.Lambda(unmerge_bt, name=f"{name_prefix}_unmergeBT")(x_bt)
+        def _fn(tensors):
+            prev_b, curr_b = tensors  # (B,T,K)
+            w_b = ops.reshape(w, (1, 1, K))
+            L = prev_b * w_b
+            H = curr_b * w_b
+            hold = ops.minimum(L, H)
+            inc  = ops.maximum(H - L, 0.0)
+            dec  = ops.maximum(L - H, 0.0)
+            hold_mass  = ops.sum(hold, axis=-1, keepdims=True)   # (B,T,1)
+            bucket_in  = ops.sum(inc,  axis=-1, keepdims=True)   # (B,T,1)
+            bucket_out = ops.sum(dec,  axis=-1, keepdims=True)   # (B,T,1)
+            return [hold, inc, dec, hold_mass, bucket_in, bucket_out]
 
-    # Pool across nodes -> (B,T,d_node)
-    node_seq = layers.Lambda(lambda z: tf.reduce_mean(z, axis=2), name=f"{name_prefix}_mean_nodes")(x_nodes)
+        out_shapes = [
+            (None, None, K),  # hold
+            (None, None, K),  # inc
+            (None, None, K),  # dec
+            (None, None, 1),  # hold_mass
+            (None, None, 1),  # bucket_in
+            (None, None, 1),  # bucket_out
+        ]
+        return _fn, out_shapes
 
-    # =============== Track B: Soft rule features (no hard threshold) ===============
-    def soft_rule_feats(x):
-        # x: (B,T,N,1) -> squeeze last dim
-        x = tf.squeeze(x, axis=-1)
+    # exponent
+    exp_fn, exp_shapes = _route_fn_factory(exp_w, 8)
+    (e_hold, e_inc, e_dec, e_hold_mass, e_bin, e_bout) = layers.Lambda(
+        exp_fn, name=f"{name_prefix}_exp_route", output_shape=exp_shapes
+    )([e_prev_b, e_curr_b])
+
+    # fraction
+    fra_fn, fra_shapes = _route_fn_factory(fra_w, 23)
+    (f_hold, f_inc, f_dec, f_hold_mass, f_bin, f_bout) = layers.Lambda(
+        fra_fn, name=f"{name_prefix}_frac_route", output_shape=fra_shapes
+    )([f_prev_b, f_curr_b])
+
+    # flatten per-bit flows outside Lambda
+    exp_flows = layers.Concatenate(axis=-1, name=f"{name_prefix}_exp_flows")([e_hold, e_inc, e_dec])  # (B,T,24) or (B,T,1,24)
+    fra_flows = layers.Concatenate(axis=-1, name=f"{name_prefix}_fra_flows")([f_hold, f_inc, f_dec])  # (B,T,69) or (B,T,1,69)
+
+    # --- normalize to 3D (B,T,C); Keras now knows shapes thanks to output_shape above ---
+    exp_flows   = _to3d(f"{name_prefix}_exp_flows_3d")(exp_flows)
+    fra_flows   = _to3d(f"{name_prefix}_fra_flows_3d")(fra_flows)
+    e_hold_mass = _to3d(f"{name_prefix}_e_hold_mass_3d")(e_hold_mass)
+    f_hold_mass = _to3d(f"{name_prefix}_f_hold_mass_3d")(f_hold_mass)
+    e_bin       = _to3d(f"{name_prefix}_e_bin_3d")(e_bin)
+    e_bout      = _to3d(f"{name_prefix}_e_bout_3d")(e_bout)
+    f_bin       = _to3d(f"{name_prefix}_f_bin_3d")(f_bin)
+    f_bout      = _to3d(f"{name_prefix}_f_bout_3d")(f_bout)
+
+    # sign features
+    s_prev_b = layers.Lambda(_bin, name=f"{name_prefix}_s_prev_b")(s_prev)  # (B,T)
+    s_curr_b = layers.Lambda(_bin, name=f"{name_prefix}_s_curr_b")(s_curr)
+    s_hold = layers.Lambda(lambda t: t[0] * t[1], name=f"{name_prefix}_sign_hold")([s_prev_b, s_curr_b])  # (B,T)
+    s_flip = layers.Lambda(
+        lambda t: ops.cast(ops.not_equal(t[0], t[1]), "float32"),
+        name=f"{name_prefix}_sign_flip"
+    )([s_prev_b, s_curr_b])
+    s_hold = layers.Lambda(lambda t: ops.expand_dims(t, -1), name=f"{name_prefix}_sign_hold_exp")(s_hold)  # (B,T,1)
+    s_flip = layers.Lambda(lambda t: ops.expand_dims(t, -1), name=f"{name_prefix}_sign_flip_exp")(s_flip)  # (B,T,1)
+
+    # pack raw features (all (B,T,C))
+    feats = layers.Concatenate(axis=-1, name=f"{name_prefix}_concat_feats")([
+        exp_flows, fra_flows,               # 24 + 69
+        e_hold_mass, f_hold_mass,           # 1 + 1
+        e_bin, e_bout, f_bin, f_bout,       # 4
+        s_hold, s_flip,                     # 2
+    ])  # ~101 channels
+
+    # light temporal mixer -> (B, T, out_dim)
+    x = layers.Conv1D(96, 3, padding="same", activation="relu", name=f"{name_prefix}_conv")(feats)
+    x = layers.Dropout(0.1, name=f"{name_prefix}_drop")(x)
+    x = layers.Dense(out_dim, activation="relu", name=f"{name_prefix}_proj")(x)
+
+    # keep symbolic
+    return layers.Lambda(lambda t: t, name=f"{name_prefix}_out")(x)
+

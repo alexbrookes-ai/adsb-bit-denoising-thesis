@@ -1,3 +1,9 @@
 # CNN + GNN multi-head encoder with cross-modal attention experiment
 model_type: cnn_gnn_attn
 gnn_input_shape: [33, 27, 4]
+use_cross_attention: true
+attn_superwindow:
+  num_windows: 4
+  stride: 64
+  label_mode: center
+  pad_mode: drop

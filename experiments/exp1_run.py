@@ -38,6 +38,7 @@ from data_processing.preprocess import reformat_lat_only_bitmaps, create_rolling
 from data_processing.bit_utils import tensor_to_float
 from utils.logger import log_result_csv
 from utils.visualization import plot_scatter_time_series
+from utils.attn_superwindow import pack_superwindows_dataset
 
 # ----------------------------
 # Helpers
@@ -155,6 +156,100 @@ def save_plot(path):
     plt.savefig(path, bbox_inches="tight")
     plt.close("all")
 
+def _maybe_pack_superwindows(X, Y, input_shape, config, variant: str):
+    """
+    If attention is enabled, pack (X,Y) windows into superwindows.
+    Returns: (X_sw, Y_sw), new_input_shape
+    """
+    use_attn = config.get("use_cross_attention", False) or ("attn" in (variant or "").lower())
+    if not use_attn:
+        return (X, Y), input_shape
+
+    sw_cfg   = config.get("attn_superwindow", {})
+    base_T   = int(input_shape[0])
+    bit_dim  = int(input_shape[1])
+    k        = int(sw_cfg.get("num_windows", 4))
+    stride   = int(sw_cfg.get("stride", base_T))
+    label_at = sw_cfg.get("label_mode", "center")
+    pad_mode = sw_cfg.get("pad_mode", "drop")
+
+    # Pack superwindows (arrays in, arrays out)
+    (X_sw, Y_sw), new_T = pack_superwindows_dataset(
+        (X, Y),
+        window_len=base_T,
+        num_windows=k,
+        stride=stride,
+        label_mode=label_at,
+        pad_mode=pad_mode,
+    )
+
+    # Stash meta for downstream eval
+    config["_sw_meta"] = {
+        "base_T": base_T,
+        "bit_dim": bit_dim,
+        "k": k,
+        "stride": stride,
+        "label_mode": label_at,
+        "pad_mode": pad_mode,
+        "new_T": new_T,
+    }
+
+    return (X_sw, Y_sw), (new_T, bit_dim)
+
+def _propagate_input_shapes(config: dict, T: int, F: int):
+    """
+    Make sure any likely shape fields reflect the superwindow length.
+    """
+    config["receptive_field"] = T
+    # Top-level common keys
+    config["input_shape"] = [T, F]
+    for k in ("cnn_input_shape", "gnn_input_shape"):
+        if k in config:
+            config[k] = [T, F]
+    # Nested dicts that sometimes carry shapes
+    for block in ("model", "encoder", "decoder"):
+        if isinstance(config.get(block), dict):
+            if "input_shape" in config[block]:
+                config[block]["input_shape"] = [T, F]
+            if "cnn_input_shape" in config[block]:
+                config[block]["cnn_input_shape"] = [T, F]
+            if "gnn_input_shape" in config[block]:
+                config[block]["gnn_input_shape"] = [T, F]
+
+def _evaluate_rmse_attention_centers(vae, X, Y, config):
+    """
+    Evaluate RMSE at subwindow centers (avoids unlabeled gaps).
+    """
+    meta = config.get("_sw_meta", None)
+    if meta is None:
+        return None  # fallback to global center upstream
+
+    base_T = int(meta["base_T"])
+    k      = int(meta["k"])
+    stride = int(meta["stride"])
+    new_T  = int(meta["new_T"])
+
+    centers = [j * stride + (base_T // 2) for j in range(k)]
+    centers = [c for c in centers if 0 <= c < new_T]
+    if not centers:
+        return None
+
+    y_pred_full = vae(X, training=False)  # tf.Tensor (N, new_T, 32)
+    y_true_full = tf.convert_to_tensor(Y) # ensure tf.Tensor
+
+    y_pred_c = tf.gather(y_pred_full, indices=centers, axis=1)  # (N, k, 32)
+    y_true_c = tf.gather(y_true_full, indices=centers, axis=1)  # (N, k, 32)
+
+    y_pred_flat = tf.reshape(y_pred_c, (-1, 32))
+    y_true_flat = tf.reshape(y_true_c, (-1, 32))
+
+    pred_float   = tensor_to_float(y_pred_flat).numpy()
+    target_float = tensor_to_float(y_true_flat).numpy()
+    rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
+
+    # For plotting convenience, return arrays too
+    return rmse, target_float, pred_float
+
 # ----------------------------
 # Training / Eval
 # ----------------------------
@@ -182,13 +277,24 @@ def train_one(config, out_dir):
         y_bits_flat = y_bits_flat[:max_windows]
         print(f"[INFO] Window cap applied: {max_windows} (from {X.shape[0]})")
 
+    # Repack into superwindows if attention is enabled
+    var = variant_name(config["model_type"])
+    (X, Y), new_input_shape = _maybe_pack_superwindows(
+        X, Y, input_shape=(rf, 32), config=config, variant=var
+    )
+    new_T, bit_dim = int(new_input_shape[0]), int(new_input_shape[1])
+
+    # If the time length changed, propagate everywhere before building the model
+    if new_T != rf:
+        _propagate_input_shapes(config, new_T, bit_dim)
+        rf = new_T
+
     # Build VAE
     vae = build_vae(config)
-    # Use tf.keras Adam; if mixed precision is on, Keras will wrap with loss scaling.
     opt = tf.keras.optimizers.Adam(learning_rate=1e-3, clipvalue=0.01)
     vae.compile(optimizer=opt)
 
-    # Train
+    # Train (same path for attn/non-attn; arrays are fine)
     es = tf.keras.callbacks.EarlyStopping(monitor="loss", patience=3, restore_best_weights=True)
     history = vae.fit(
         X, Y,
@@ -204,23 +310,42 @@ def train_one(config, out_dir):
     vae.encoder.save(os.path.join(model_dir, "encoder.keras"))
     vae.decoder.save(os.path.join(model_dir, "decoder.keras"))
 
-    # Predict and evaluate center frame vs clean target (float RMSE)
-    y_pred_full = vae(X, training=False)           # (N, rf, 32)
-    center_idx = rf // 2
-    y_pred_center = y_pred_full[:, center_idx, :]  # (N, 32)
+    # ----------------------------
+    # Evaluate RMSE
+    # ----------------------------
+    use_attn = config.get("use_cross_attention", False) or ("attn" in var.lower())
 
-    target_float = tensor_to_float(y_bits_flat)    # (N,)
-    pred_float = tensor_to_float(y_pred_center)    # (N,)
-    rmse = tf.sqrt(tf.reduce_mean(tf.square(target_float - pred_float))).numpy().item()
+    if use_attn:
+        res = _evaluate_rmse_attention_centers(vae, X, Y, config)
+        if res is not None:
+            rmse, target_float, pred_float = res
+        else:
+            # Fallback to global center if meta missing
+            y_pred_full = vae(X, training=False)
+            center_idx = rf // 2
+            y_pred_center = y_pred_full[:, center_idx, :]
+            y_true_center = tf.convert_to_tensor(Y)[:, center_idx, :]
+            target_float = tensor_to_float(y_true_center).numpy()
+            pred_float   = tensor_to_float(y_pred_center).numpy()
+            rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
+    else:
+        # Non-attention baseline: center of the window
+        y_pred_full = vae(X, training=False)            # (N, rf, 32)
+        center_idx = rf // 2
+        y_pred_center = y_pred_full[:, center_idx, :]   # (N, 32)
+        y_true_center = Y[:, center_idx, :]             # (N, 32)
+        target_float = tensor_to_float(y_true_center).numpy()
+        pred_float   = tensor_to_float(y_pred_center).numpy()
+        rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
 
-    # Plot & save
+    # Plot & save (handles either attention or not)
     plots_dir = os.path.join(out_dir, "plots")
     ensure_dirs(plots_dir)
-    plot_scatter_time_series(target_float.numpy(), pred_float.numpy(), label="Latitude")
+    plot_scatter_time_series(target_float, pred_float, label="Latitude")
     save_plot(os.path.join(plots_dir, f"denoise_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"))
 
     # Cleanup to release memory before next run
-    del X, Y, y_bits_flat, y_pred_full, y_pred_center, history, vae
+    del X, Y, y_bits_flat, history, vae
     gc.collect()
     try:
         tf.keras.backend.clear_session()

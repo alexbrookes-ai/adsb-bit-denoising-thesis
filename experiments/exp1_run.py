@@ -39,6 +39,8 @@ from data_processing.bit_utils import tensor_to_float
 from utils.logger import log_result_csv
 from utils.visualization import plot_scatter_time_series
 from utils.attn_superwindow import pack_superwindows_dataset
+from models.callbacks import build_callbacks  # <— new
+from utils.adjacency_builder import AdjacencyConfig, build_interlayer_adjacency  # <— UPDATED
 
 # ----------------------------
 # Helpers
@@ -198,14 +200,16 @@ def _maybe_pack_superwindows(X, Y, input_shape, config, variant: str):
 
 def _propagate_input_shapes(config: dict, T: int, F: int):
     """
-    Make sure any likely shape fields reflect the superwindow length.
+    Make sure any likely shape fields reflect the (possibly superwindowed) length.
+    NOTE: Do NOT modify gnn_input_shape here; that is (T-1, 35, 35) and is set
+    after we build the inter-layer adjacency from X.
     """
     config["receptive_field"] = T
     # Top-level common keys
     config["input_shape"] = [T, F]
-    for k in ("cnn_input_shape", "gnn_input_shape"):
-        if k in config:
-            config[k] = [T, F]
+    if "cnn_input_shape" in config:
+        config["cnn_input_shape"] = [T, F]
+
     # Nested dicts that sometimes carry shapes
     for block in ("model", "encoder", "decoder"):
         if isinstance(config.get(block), dict):
@@ -213,10 +217,11 @@ def _propagate_input_shapes(config: dict, T: int, F: int):
                 config[block]["input_shape"] = [T, F]
             if "cnn_input_shape" in config[block]:
                 config[block]["cnn_input_shape"] = [T, F]
-            if "gnn_input_shape" in config[block]:
-                config[block]["gnn_input_shape"] = [T, F]
+    # intentionally no writes to *.gnn_input_shape here
 
-def _evaluate_rmse_attention_centers(vae, X, Y, config):
+
+
+def _evaluate_rmse_attention_centers(vae, model_inputs, Y, config):
     """
     Evaluate RMSE at subwindow centers (avoids unlabeled gaps).
     """
@@ -234,8 +239,8 @@ def _evaluate_rmse_attention_centers(vae, X, Y, config):
     if not centers:
         return None
 
-    y_pred_full = vae(X, training=False)  # tf.Tensor (N, new_T, 32)
-    y_true_full = tf.convert_to_tensor(Y) # ensure tf.Tensor
+    y_pred_full = vae(model_inputs, training=False)  # tf.Tensor (N, new_T, 32)
+    y_true_full = tf.convert_to_tensor(Y)            # ensure tf.Tensor
 
     y_pred_c = tf.gather(y_pred_full, indices=centers, axis=1)  # (N, k, 32)
     y_true_c = tf.gather(y_true_full, indices=centers, axis=1)  # (N, k, 32)
@@ -249,6 +254,39 @@ def _evaluate_rmse_attention_centers(vae, X, Y, config):
 
     # For plotting convenience, return arrays too
     return rmse, target_float, pred_float
+
+# ----------------------------
+# Optimizer factory
+# ----------------------------
+def _make_optimizer(config: dict, use_attn: bool):
+    # Slightly smaller LR when attention is on
+    default_lr = 5e-4 if use_attn else 1e-3
+    lr = float(config.get("learning_rate", default_lr))
+    clipnorm = float(config.get("clipnorm", 1.0))
+
+    # Prefer AdamW if available; fall back to Adam
+    opt = None
+    wd = float(config.get("weight_decay", 1e-4))
+    for path in ("AdamW", "experimental.AdamW", "legacy.Adam"):
+        try:
+            if path == "AdamW":
+                opt = tf.keras.optimizers.AdamW(learning_rate=lr, weight_decay=wd, clipnorm=clipnorm)
+                break
+            elif path == "experimental.AdamW":
+                opt = tf.keras.optimizers.experimental.AdamW(learning_rate=lr, weight_decay=wd, clipnorm=clipnorm)
+                break
+            elif path == "legacy.Adam":
+                # No weight decay available here
+                opt = tf.keras.optimizers.legacy.Adam(learning_rate=lr, clipnorm=clipnorm)
+                break
+        except Exception:
+            continue
+
+    if opt is None:
+        # Very old TF; last-ditch fallback
+        opt = tf.keras.optimizers.Adam(learning_rate=lr, clipnorm=clipnorm)
+
+    return opt
 
 # ----------------------------
 # Training / Eval
@@ -289,18 +327,67 @@ def train_one(config, out_dir):
         _propagate_input_shapes(config, new_T, bit_dim)
         rf = new_T
 
+    # ----------------------------------------------------
+    # Build inter-layer adjacency for GNN variants
+    # ----------------------------------------------------
+    use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn")
+    if use_gnn:
+        adj_cfg = config.get("adjacency", {})
+        bit_order = adj_cfg.get("bit_order", "msb_first")  # "msb_first" | "lsb_first"
+        add_id   = bool(adj_cfg.get("add_identity_for_unchanged", True))
+        bucket_p = float(adj_cfg.get("bucket_persistence", 1.0))
+        adj_dtype = np.dtype(config.get("adjacency_dtype", "float32"))
+
+        cfg = AdjacencyConfig(
+            bit_order=bit_order,
+            add_identity_for_unchanged=add_id,
+            bucket_persistence=bucket_p,
+            dtype=adj_dtype,
+        )
+
+        # X is (N, T, 32) -> A is (N, T-1, 35, 35)
+        A = build_interlayer_adjacency(X, cfg=cfg)
+        print(f"[INFO] Built inter-layer adjacency A with shape {A.shape} and dtype {A.dtype}")
+
+        # Tell the encoder what adjacency shape to expect (per-sample slice)
+        enc_cfg = config.setdefault("encoder", {})
+        enc_cfg["gnn_input_shape"] = list(A.shape[1:])
+        print(f"[INFO] encoder.gnn_input_shape set to {enc_cfg['gnn_input_shape']}")
+
+        model_inputs = [X, A]
+    else:
+        model_inputs = X
+
     # Build VAE
     vae = build_vae(config)
-    opt = tf.keras.optimizers.Adam(learning_rate=1e-3, clipvalue=0.01)
+    use_attn = config.get("use_cross_attention", False) or ("attn" in var.lower())
+    opt = _make_optimizer(config, use_attn=use_attn)
     vae.compile(optimizer=opt)
 
-    # Train (same path for attn/non-attn; arrays are fine)
-    es = tf.keras.callbacks.EarlyStopping(monitor="loss", patience=3, restore_best_weights=True)
+    # Callbacks (rich stack with LR schedule, TB, checkpoints, gate tracking)
+    run_dir = os.path.join(out_dir)  # per-variant directory
+    ensure_dirs(run_dir, os.path.join(run_dir, "ckpt"), os.path.join(run_dir, "tb"))
+    monitor = str(config.get("monitor", "loss"))
+    mode = str(config.get("monitor_mode", "min"))
+    patience = int(config.get("early_stop_patience", 10))
+    gate_names = ["gate_gnn_seq"] + (["gate_fused_vec"] if use_attn else [])
+    cbs = build_callbacks(
+        run_dir=run_dir,
+        monitor=monitor,
+        mode=mode,
+        patience=patience,
+        save_best=True,
+        tensorboard=True,
+        log_lr=True,
+        gate_names=gate_names,
+    )
+
+    # Train
     history = vae.fit(
-        X, Y,
+        model_inputs, Y,
         batch_size=config["batch_size"],
         epochs=config["epochs"],
-        callbacks=[es],
+        callbacks=cbs,
         verbose=1,
     )
 
@@ -313,15 +400,12 @@ def train_one(config, out_dir):
     # ----------------------------
     # Evaluate RMSE
     # ----------------------------
-    use_attn = config.get("use_cross_attention", False) or ("attn" in var.lower())
-
     if use_attn:
-        res = _evaluate_rmse_attention_centers(vae, X, Y, config)
+        res = _evaluate_rmse_attention_centers(vae, model_inputs, Y, config)
         if res is not None:
             rmse, target_float, pred_float = res
         else:
-            # Fallback to global center if meta missing
-            y_pred_full = vae(X, training=False)
+            y_pred_full = vae(model_inputs, training=False)
             center_idx = rf // 2
             y_pred_center = y_pred_full[:, center_idx, :]
             y_true_center = tf.convert_to_tensor(Y)[:, center_idx, :]
@@ -330,10 +414,10 @@ def train_one(config, out_dir):
             rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
     else:
         # Non-attention baseline: center of the window
-        y_pred_full = vae(X, training=False)            # (N, rf, 32)
+        y_pred_full = vae(model_inputs, training=False)   # (N, rf, 32)
         center_idx = rf // 2
-        y_pred_center = y_pred_full[:, center_idx, :]   # (N, 32)
-        y_true_center = Y[:, center_idx, :]             # (N, 32)
+        y_pred_center = y_pred_full[:, center_idx, :]     # (N, 32)
+        y_true_center = Y[:, center_idx, :]               # (N, 32)
         target_float = tensor_to_float(y_true_center).numpy()
         pred_float   = tensor_to_float(y_pred_center).numpy()
         rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
@@ -346,6 +430,8 @@ def train_one(config, out_dir):
 
     # Cleanup to release memory before next run
     del X, Y, y_bits_flat, history, vae
+    if use_gnn:
+        del A
     gc.collect()
     try:
         tf.keras.backend.clear_session()
@@ -414,4 +500,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 

@@ -1,0 +1,25 @@
+# GNN + local temporal attention
+model_type: gnn_attn
+latent_dim: 16
+batch_size: 16
+epochs: 100
+ber_limit: 40
+receptive_field: 3600
+
+encoder:
+  gnn_num_layers: 2
+  gnn_hidden_dims: [64, 64]
+  gnn_activation: leaky_relu
+  gnn_dropout: 0.2
+  gnn_layer_norm: true
+  readout: mean
+
+attn:
+  window: 9          # must be odd
+  num_heads: 4
+  key_dim: 32
+  ff_dim: 64
+  dropout: 0.1
+
+learning_rate: 5.0e-4
+

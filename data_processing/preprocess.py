@@ -35,14 +35,29 @@ def create_rolling_tensor(df: pd.DataFrame, n: int) -> tf.Tensor:
     """
     Create zero-padded rolling windows of length n from a (N,D) DataFrame.
     Returns shape (N, n, D) as float32.
+
+    Handles even/odd n by padding asymmetrically:
+      left = n//2, right = n-1-left
     """
-    pad_width = (n - 1) // 2
-    padded = np.pad(df.values, ((pad_width, pad_width), (0, 0)), mode='constant')
-    windows = [padded[i:i + n] for i in range(len(df))]
-    return tf.convert_to_tensor(np.array(windows, dtype=np.float32), dtype=tf.float32)
+    X = df.to_numpy(dtype=np.float32, copy=False)  # (N, D)
+    N, D = X.shape
+    n = int(n)
+    if N == 0 or n <= 0:
+        raise ValueError(f"[create_rolling_tensor] Invalid shapes: N={N}, n={n}")
+
+    left = n // 2
+    right = n - 1 - left  # ensures full-length windows for even n
+
+    Xpad = np.pad(X, ((left, right), (0, 0)), mode='constant', constant_values=0.0)  # (N+left+right, D)
+
+    # Vectorized gather of all windows
+    idx = np.arange(N)[:, None] + np.arange(n)[None, :]  # (N, n)
+    windows = Xpad[idx]  # (N, n, D)
+
+    return tf.convert_to_tensor(windows, dtype=tf.float32)
 
 def dataframe_to_tensor(df: pd.DataFrame) -> tf.Tensor:
-    return tf.convert_to_tensor(df.values, dtype=tf.float32)
+    return tf.convert_to_tensor(df.to_numpy(dtype=np.float32, copy=False), dtype=tf.float32)
 
 def reformat_lat_only_bitmaps(noisy_df, clean_df, receptive_field):
     """
@@ -59,4 +74,5 @@ def reformat_lat_only_bitmaps(noisy_df, clean_df, receptive_field):
     clean_tensor = dataframe_to_tensor(clean_bits)                      # (N, 32)
 
     return noisy_tensor, clean_tensor
+
 

@@ -73,6 +73,8 @@ def variant_name(model_type: str) -> str:
         "cnn_attn": "cnn_attn",
         "cnn_gnn": "cnn_gnn",
         "cnn_gnn_attn": "cnn_gnn_attn",
+        "gnn": "gnn",                 # NEW
+        "gnn_attn": "gnn_attn",       # NEW
     }
     if model_type not in mapping:
         raise ValueError(f"Unknown model_type: {model_type}")
@@ -330,7 +332,7 @@ def train_one(config, out_dir):
     # ----------------------------------------------------
     # Build inter-layer adjacency for GNN variants
     # ----------------------------------------------------
-    use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn")
+    use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")  # UPDATED
     if use_gnn:
         adj_cfg = config.get("adjacency", {})
         bit_order = adj_cfg.get("bit_order", "msb_first")  # "msb_first" | "lsb_first"
@@ -370,7 +372,13 @@ def train_one(config, out_dir):
     monitor = str(config.get("monitor", "loss"))
     mode = str(config.get("monitor_mode", "min"))
     patience = int(config.get("early_stop_patience", 10))
-    gate_names = ["gate_gnn_seq"] + (["gate_fused_vec"] if use_attn else [])
+
+    # Only CNN+GNN variants expose these gates; avoid referencing them elsewhere
+    if config["model_type"] in ("cnn_gnn", "cnn_gnn_attn"):        # NEW
+        gate_names = ["gate_gnn_seq"] + (["gate_fused_vec"] if use_attn else [])
+    else:
+        gate_names = []                                            # NEW
+
     cbs = build_callbacks(
         run_dir=run_dir,
         monitor=monitor,

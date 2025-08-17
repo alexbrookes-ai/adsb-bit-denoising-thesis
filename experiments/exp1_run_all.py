@@ -7,16 +7,16 @@ from datetime import datetime
 
 VARIANTS = [
     "exp1_cnn.yaml",
+    "exp1_gnn.yaml",
     "exp1_cnn_attn.yaml",
-    "exp1_cnn_gnn.yaml",
-    "exp1_cnn_gnn_attn.yaml",
+    "exp1_gnn_attn.yaml",
 ]
 
 VARIANT_DIRNAME = {
     "exp1_cnn.yaml": "cnn",
+    "exp1_gnn.yaml": "gnn",
     "exp1_cnn_attn.yaml": "cnn_attn",
-    "exp1_cnn_gnn.yaml": "cnn_gnn",
-    "exp1_cnn_gnn_attn.yaml": "cnn_gnn_attn",
+    "exp1_gnn_attn.yaml": "gnn_attn",
 }
 
 def run_variant(python_bin, runner_path, config_path, extra_args):
@@ -44,7 +44,7 @@ def read_variant_result(out_root, variant_dir):
     return None
 
 def main():
-    parser = argparse.ArgumentParser(description="Run Experiment 1 for all encoder variants.")
+    parser = argparse.ArgumentParser(description="Run Experiment 1 for selected encoder variants.")
     parser.add_argument("--configs_dir", default="experiments/configs", help="Directory with exp1_* YAMLs.")
     parser.add_argument("--out_root", default="results/exp1", help="Output root for experiment results.")
     parser.add_argument("--python", default=sys.executable, help="Python interpreter to use.")
@@ -104,4 +104,5 @@ if __name__ == "__main__":
     # Early heartbeat to confirm we got this far before any heavy import
     print("[BOOT] exp1_run_all starting...", flush=True)
     main()
+
 

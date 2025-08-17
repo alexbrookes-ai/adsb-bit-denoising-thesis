@@ -1,7 +1,12 @@
-# GNN-only encoder (long context)
+# experiments/configs/exp1_gnn.yaml
+# GNN-only encoder (apples-to-apples with CNN/base)
 model_type: gnn
-receptive_field: 3600
-input_shape: [3600, 32]
+latent_dim: 16
+beta: 1.0
+
+# Match base/cnn settings
+receptive_field: 33
+input_shape: [33, 32]
 
 # GNN hyperparameters
 encoder:
@@ -12,13 +17,29 @@ encoder:
   gnn_layer_norm: true
   readout: mean          # mean | sum | attn
 
-# Training overrides for long sequences
-batch_size: 16
-epochs: 100
-ber_limit: 40
+# Training (parity with cnn)
+batch_size: 32
+epochs: 10
+ber_limit: 30
 
-# Optional LR override tuned for GNNs
-learning_rate: 5.0e-4
+# Fair apples-to-apples knobs (identical across variants)
+epochs: 30            # shared *cap*; gives ES room (use 10 if you must keep runtime)
+batch_size: 32
+ber_limit: 30
+receptive_field: 33
+latent_dim: 16
+beta: 1.0
+val_split: 0.20
+seed: 1337
 
-# Superwindow packing is OFF by default for non-*-attn types.
+early_stop:
+  enabled: true
+  patience: 3
+
+lr_plateau:
+  enabled: true
+  factor: 0.5
+  patience: 1
+  min_lr: 1.0e-5
+
 

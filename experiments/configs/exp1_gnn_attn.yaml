@@ -1,9 +1,12 @@
-# GNN + local temporal attention (long context)
+# experiments/configs/exp1_gnn_attn.yaml
 model_type: gnn_attn
-receptive_field: 3600
-input_shape: [3600, 32]
+latent_dim: 16
+beta: 1.0
 
-# GNN backbone hyperparameters
+# Parity with CNN/CNN+attn
+receptive_field: 33
+input_shape: [33, 32]
+
 encoder:
   gnn_num_layers: 2
   gnn_hidden_dims: [64, 64]
@@ -12,25 +15,42 @@ encoder:
   gnn_layer_norm: true
   readout: mean
 
-# Local temporal attention params (used by models/gnn.apply_local_attn)
 attn:
-  window: 9          # must be odd
+  window: 9
   num_heads: 4
   key_dim: 32
   ff_dim: 64
   dropout: 0.1
 
-# Training overrides for long sequences
-batch_size: 16
-epochs: 100
-ber_limit: 40
-learning_rate: 5.0e-4
+# Training parity
+batch_size: 32
+epochs: 10
+ber_limit: 30
 
-# Superwindow packing for attention variants (T=3600 so stride << T)
+# Force apples-to-apples: one window, no packing
 attn_superwindow:
-  num_windows: 4
-  stride: 128
+  num_windows: 1
+  stride: 33        # ignored when num_windows=1; keeps intent clear
   label_mode: center
   pad_mode: drop
 
+# Fair apples-to-apples knobs (identical across variants)
+epochs: 30            # shared *cap*; gives ES room (use 10 if you must keep runtime)
+batch_size: 32
+ber_limit: 30
+receptive_field: 33
+latent_dim: 16
+beta: 1.0
+val_split: 0.20
+seed: 1337
+
+early_stop:
+  enabled: true
+  patience: 3
+
+lr_plateau:
+  enabled: true
+  factor: 0.5
+  patience: 1
+  min_lr: 1.0e-5
 

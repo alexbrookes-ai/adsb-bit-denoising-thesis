@@ -213,7 +213,7 @@ def _propagate_input_shapes(config: dict, T: int, F: int):
     """
     Make sure any likely shape fields reflect the (possibly superwindowed) length.
     NOTE: Do NOT modify gnn_input_shape here; that is (T-1, 35, 35) and is set
-    after we build the inter-layer adjacency from X.
+    after we build the inter-layer adjacency from data.
     """
     config["receptive_field"] = T
     # Top-level common keys
@@ -237,12 +237,10 @@ def _make_feed(encoder_model: tf.keras.Model, X, A=None):
       - single input ('x_in' or 'inp_bits')
       - dual inputs ('x_in'/'inp_bits' + 'adj_in'/'inp_adj')
     """
-    # Keras Models expose .inputs (list of tensors). Names like 'x_in', 'inp_bits', 'adj_in', 'inp_adj'
     input_tensors = list(encoder_model.inputs) if isinstance(encoder_model.inputs, (list, tuple)) else [encoder_model.inputs]
     names = []
     for t in input_tensors:
-        # t.name looks like 'x_in:0' or 'model/x_in:0' — normalize to the last path part w/o ':0'
-        nm = t.name.split(":")[0].split("/")[-1]
+        nm = t.name.split(":")[0].split("/")[-1]  # '.../x_in:0' -> 'x_in'
         names.append(nm)
 
     # Map known aliases to actual arrays
@@ -301,6 +299,31 @@ def _evaluate_rmse_attention_centers(vae, X, A, Y, config):
     rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
     return rmse, target_float, pred_float
 
+def _idx_take(arr, idx):
+    if arr is None:
+        return None
+    if isinstance(arr, tf.Tensor):
+        return tf.gather(arr, tf.convert_to_tensor(idx, dtype=tf.int32), axis=0)
+    return arr[idx]
+
+def _train_val_split(X, Y, A, val_split: float, seed: int):
+    """
+    Deterministic sample split across X/Y/(optional)A by first axis.
+    Returns (X_tr, Y_tr, A_tr), (X_va, Y_va, A_va)
+    """
+    n = int(X.shape[0])
+    # Guarantee at least 1 validation sample if n>0
+    val_n = max(1, int(round(n * float(val_split)))) if n > 0 else 0
+    rng = np.random.RandomState(int(seed))
+    perm = rng.permutation(n) if n > 0 else np.array([], dtype=int)
+    val_idx = perm[:val_n] if n > 0 else []
+    tr_idx  = perm[val_n:] if n > 0 else []
+
+    X_tr, X_va = _idx_take(X, tr_idx), _idx_take(X, val_idx)
+    Y_tr, Y_va = _idx_take(Y, tr_idx), _idx_take(Y, val_idx)
+    A_tr, A_va = _idx_take(A, tr_idx), _idx_take(A, val_idx)
+    return (X_tr, Y_tr, A_tr), (X_va, Y_va, A_va)
+
 # ----------------------------
 # Optimizer factory (fair LR)
 # ----------------------------
@@ -343,6 +366,8 @@ def train_one(config, out_dir):
     # Fairness defaults
     config.setdefault("align_timelines_tminus1", True)     # let encoder trim CNN to T-1
     config.setdefault("use_superwindow_packing", False)    # explicit control; off by default
+    config.setdefault("val_split", 0.2)                    # shared validation fraction
+    config.setdefault("seed", 1337)
 
     # Set seeds
     set_seeds(config.get("seed", 1337))
@@ -358,51 +383,54 @@ def train_one(config, out_dir):
 
     # Optional cap to keep runs light/robust (edit in base.yaml)
     max_windows = int(config.get("max_train_windows", 256))
-    if X.shape[0] > max_windows:
+    orig_n = int(X.shape[0])
+    if orig_n > max_windows:
         X = X[:max_windows]
         Y = Y[:max_windows]
         y_bits_flat = y_bits_flat[:max_windows]
-        print(f"[INFO] Window cap applied: {max_windows} (from {X.shape[0]})")
+        print(f"[INFO] Window cap applied: {max_windows} (from {orig_n})")
 
-    # Repack into superwindows if enabled
+    # ----------------------------
+    # PACK FIRST (if attention or global), then adjust shapes
+    # ----------------------------
     var = variant_name(config["model_type"])
     (X, Y), new_input_shape = _maybe_pack_superwindows(
         X, Y, input_shape=(rf, 32), config=config, variant=var
     )
     new_T, bit_dim = int(new_input_shape[0]), int(new_input_shape[1])
-
-    # If the time length changed, propagate everywhere before building the model
     if new_T != rf:
         _propagate_input_shapes(config, new_T, bit_dim)
         rf = new_T
 
-    # ----------------------------------------------------
-    # Build inter-layer adjacency for GNN variants
-    # ----------------------------------------------------
+    # ----------------------------
+    # Build adjacency on the FINAL (possibly packed) X
+    # ----------------------------
     use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
     A = None
     if use_gnn:
         adj_cfg = config.get("adjacency", {})
-        bit_order = adj_cfg.get("bit_order", "msb_first")  # "msb_first" | "lsb_first"
-        add_id   = bool(adj_cfg.get("add_identity_for_unchanged", True))
-        bucket_p = float(adj_cfg.get("bucket_persistence", 1.0))
-        adj_dtype = np.dtype(config.get("adjacency_dtype", "float32"))
-
         cfg = AdjacencyConfig(
-            bit_order=bit_order,
-            add_identity_for_unchanged=add_id,
-            bucket_persistence=bucket_p,
-            dtype=adj_dtype,
+            bit_order=adj_cfg.get("bit_order", "msb_first"),
+            add_identity_for_unchanged=bool(adj_cfg.get("add_identity_for_unchanged", True)),
+            bucket_persistence=float(adj_cfg.get("bucket_persistence", 1.0)),
+            dtype=np.dtype(config.get("adjacency_dtype", "float32")),
         )
-
-        # X is (N, T, 32) -> A is (N, T-1, V, V)
         A = build_interlayer_adjacency(X, cfg=cfg)
         print(f"[INFO] Built inter-layer adjacency A with shape {A.shape} and dtype {A.dtype}")
-
-        # Tell the encoder what adjacency shape to expect (per-sample slice)
+        # Provide encoder gnn input shape
         enc_cfg = config.setdefault("encoder", {})
         enc_cfg["gnn_input_shape"] = list(A.shape[1:])
         print(f"[INFO] encoder.gnn_input_shape set to {enc_cfg['gnn_input_shape']}")
+
+    # ----------------------------
+    # Train/Val split (on packed arrays so val can't disappear)
+    # ----------------------------
+    val_split = float(config.get("val_split", 0.2))
+    seed = int(config.get("seed", 1337))
+    (X_tr, Y_tr, A_tr), (X_va, Y_va, A_va) = _train_val_split(X, Y, A, val_split, seed)
+    n_tr = int(X_tr.shape[0]) if X_tr is not None else 0
+    n_va = int(X_va.shape[0]) if X_va is not None else 0
+    print(f"[INFO] Train/Val split: {n_tr}/{n_va} (val_split={val_split})")
 
     # Build VAE
     vae = build_vae(config)
@@ -410,13 +438,18 @@ def train_one(config, out_dir):
     opt = _make_optimizer(config, use_attn=use_attn)
     vae.compile(optimizer=opt)
 
-    # Build the correct feed for this encoder
-    model_inputs = _make_feed(vae.encoder, X, A)
+    # Build the correct feeds for this encoder
+    train_inputs = _make_feed(vae.encoder, X_tr, A_tr)
+    has_val = n_va > 0
+    val_inputs = _make_feed(vae.encoder, X_va, A_va) if has_val else None
 
     # Callbacks (rich stack with LR schedule, TB, checkpoints, gate tracking)
     run_dir = os.path.join(out_dir)  # per-variant directory
     ensure_dirs(run_dir, os.path.join(run_dir, "ckpt"), os.path.join(run_dir, "tb"))
-    monitor = str(config.get("monitor", "loss"))
+
+    # Monitor: if no val, fall back to training loss
+    requested_monitor = str(config.get("monitor", "val_loss"))
+    monitor = "loss" if not has_val or requested_monitor.startswith("val_") and not has_val else requested_monitor
     mode = str(config.get("monitor_mode", "min"))
     patience = int(config.get("early_stop_patience", 10))
 
@@ -437,13 +470,29 @@ def train_one(config, out_dir):
         gate_names=gate_names,
     )
 
-    # Train
+    # Optional: add ReduceLROnPlateau (uniform policy for all variants)
+    lp_cfg = config.get("lr_plateau", {})
+    if bool(lp_cfg.get("enabled", True)):
+        cbs.append(
+            tf.keras.callbacks.ReduceLROnPlateau(
+                monitor=monitor,
+                mode=mode,
+                factor=float(lp_cfg.get("factor", 0.5)),
+                patience=int(lp_cfg.get("patience", 1)),
+                min_lr=float(lp_cfg.get("min_lr", 1e-5)),
+                verbose=1,
+            )
+        )
+
+    # Train (with or without validation)
     history = vae.fit(
-        model_inputs, Y,
+        train_inputs, Y_tr,
+        validation_data=(val_inputs, Y_va) if has_val else None,
         batch_size=config["batch_size"],
         epochs=config["epochs"],
         callbacks=cbs,
         verbose=1,
+        shuffle=True,
     )
 
     # Save encoder/decoder
@@ -453,28 +502,30 @@ def train_one(config, out_dir):
     vae.decoder.save(os.path.join(model_dir, "decoder.keras"))
 
     # ----------------------------
-    # Evaluate RMSE
+    # Evaluate RMSE (prefer validation, otherwise train)
     # ----------------------------
+    X_eval, Y_eval, A_eval = (X_va, Y_va, A_va) if has_val else (X_tr, Y_tr, A_tr)
+
     if use_attn or bool(config.get("use_superwindow_packing", False)):
-        res = _evaluate_rmse_attention_centers(vae, X, A, Y, config)
+        res = _evaluate_rmse_attention_centers(vae, X_eval, A_eval, Y_eval, config)
         if res is not None:
             rmse, target_float, pred_float = res
         else:
-            feed = _make_feed(vae.encoder, X, A)
+            feed = _make_feed(vae.encoder, X_eval, A_eval)
             y_pred_full = vae(feed, training=False)
             center_idx = rf // 2
             y_pred_center = y_pred_full[:, center_idx, :]
-            y_true_center = tf.convert_to_tensor(Y)[:, center_idx, :]
+            y_true_center = tf.convert_to_tensor(Y_eval)[:, center_idx, :]
             target_float = tensor_to_float(y_true_center).numpy()
             pred_float   = tensor_to_float(y_pred_center).numpy()
             rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
     else:
         # Non-attention baseline: center of the window
-        feed = _make_feed(vae.encoder, X, A)
+        feed = _make_feed(vae.encoder, X_eval, A_eval)
         y_pred_full = vae(feed, training=False)   # (N, rf, 32)
         center_idx = rf // 2
         y_pred_center = y_pred_full[:, center_idx, :]     # (N, 32)
-        y_true_center = Y[:, center_idx, :]               # (N, 32)
+        y_true_center = Y_eval[:, center_idx, :]          # (N, 32)
         target_float = tensor_to_float(y_true_center).numpy()
         pred_float   = tensor_to_float(y_pred_center).numpy()
         rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
@@ -486,9 +537,15 @@ def train_one(config, out_dir):
     save_plot(os.path.join(plots_dir, f"denoise_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"))
 
     # Cleanup to release memory before next run
-    del X, Y, y_bits_flat, history, vae
+    del X, Y, y_bits_flat, history, vae, X_tr, Y_tr
+    if X_va is not None:
+        del X_va, Y_va
     if A is not None:
         del A
+    if A_tr is not None:
+        del A_tr
+    if A_va is not None:
+        del A_va
     gc.collect()
     try:
         tf.keras.backend.clear_session()
@@ -515,6 +572,13 @@ def main():
     parser.add_argument("--gpu_memory_limit_mb", type=int, help="Cap GPU VRAM (MB)")
     parser.add_argument("--max_train_windows", type=int, help="Limit training windows for memory")
     parser.add_argument("--use_mixed_precision", action="store_true", help="Enable mixed_float16")
+
+    # Apples-to-oranges flags (attention-only longer context)
+    parser.add_argument("--ao_k", type=int,
+                        help="Apples-to-oranges: number of superwindows for ATTENTION variants only")
+    parser.add_argument("--ao_stride", type=int,
+                        help="Apples-to-oranges: stride between windows (default = base receptive field)")
+
     args = parser.parse_args()
 
     # Load base + variant, deep-merge
@@ -536,16 +600,33 @@ def main():
     if args.max_train_windows is not None: config["max_train_windows"] = args.max_train_windows
     if args.use_mixed_precision: config["use_mixed_precision"] = True
 
+    # ---- Apples-to-oranges attention context handling ----
+    # Only meaningful for attention variants; ignored otherwise.
+    model_type = config.get("model_type", "")
+    if args.ao_k is not None:
+        if "attn" in model_type:
+            sw = config.setdefault("attn_superwindow", {})
+            sw["num_windows"] = int(args.ao_k)
+            base_rf = int(config.get("receptive_field", 33))
+            sw["stride"] = int(args.ao_stride) if args.ao_stride else base_rf
+            # Tag outputs so AoA and AoO don't collide
+            config["_ao_suffix"] = f"_swx{sw['num_windows']}_s{sw['stride']}"
+            print(f"[INFO] AoO enabled for attention variant: k={sw['num_windows']} stride={sw['stride']}")
+        else:
+            print("[WARN] --ao_k provided but model is not an attention variant; ignoring AoO flags.")
+
     # Derived paths
     var = variant_name(config["model_type"])
     out_root = config["paths"]["out_root"]
-    out_dir = os.path.join(out_root, var)
+    ao_suffix = config.get("_ao_suffix", "")
+    var_with_suffix = var + ao_suffix
+    out_dir = os.path.join(out_root, var_with_suffix)
     ensure_dirs(out_dir, os.path.join(out_dir, "logs"))
 
     # Train & eval
-    print(f"[INFO] Running Experiment 1 variant: {var}")
+    print(f"[INFO] Running Experiment 1 variant: {var_with_suffix}")
     rmse = train_one(config, out_dir)
-    print(f"[RESULT] {var} RMSE: {rmse:.6f}")
+    print(f"[RESULT] {var_with_suffix} RMSE: {rmse:.6f}")
 
     # Logging
     global_log = os.path.join("results", "eval_log.csv")

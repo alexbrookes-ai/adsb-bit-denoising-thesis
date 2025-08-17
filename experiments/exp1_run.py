@@ -165,11 +165,17 @@ def save_plot(path):
 
 def _maybe_pack_superwindows(X, Y, input_shape, config, variant: str):
     """
-    If attention is enabled, pack (X,Y) windows into superwindows.
+    Optionally pack (X,Y) windows into superwindows.
+
+    Apples-to-apples switch:
+      - If config['use_superwindow_packing'] is True, pack for ALL variants.
+      - Otherwise, pack only if attention is requested.
     Returns: (X_sw, Y_sw), new_input_shape
     """
-    use_attn = config.get("use_cross_attention", False) or ("attn" in (variant or "").lower())
-    if not use_attn:
+    attn_on   = config.get("use_cross_attention", False) or ("attn" in (variant or "").lower())
+    pack_all  = bool(config.get("use_superwindow_packing", False))
+    use_pack  = pack_all or attn_on
+    if not use_pack:
         return (X, Y), input_shape
 
     sw_cfg   = config.get("attn_superwindow", {})
@@ -296,12 +302,11 @@ def _evaluate_rmse_attention_centers(vae, X, A, Y, config):
     return rmse, target_float, pred_float
 
 # ----------------------------
-# Optimizer factory
+# Optimizer factory (fair LR)
 # ----------------------------
 def _make_optimizer(config: dict, use_attn: bool):
-    # Slightly smaller LR when attention is on
-    default_lr = 5e-4 if use_attn else 1e-3
-    lr = float(config.get("learning_rate", default_lr))
+    # Apples-to-apples: single LR default for all variants
+    lr = float(config.get("learning_rate", 1e-3))
     clipnorm = float(config.get("clipnorm", 1.0))
 
     # Prefer AdamW if available; fall back to Adam
@@ -335,6 +340,10 @@ def train_one(config, out_dir):
     # Configure runtime BEFORE any tf tensors/models are created
     configure_runtime(config)
 
+    # Fairness defaults
+    config.setdefault("align_timelines_tminus1", True)     # let encoder trim CNN to T-1
+    config.setdefault("use_superwindow_packing", False)    # explicit control; off by default
+
     # Set seeds
     set_seeds(config.get("seed", 1337))
 
@@ -355,7 +364,7 @@ def train_one(config, out_dir):
         y_bits_flat = y_bits_flat[:max_windows]
         print(f"[INFO] Window cap applied: {max_windows} (from {X.shape[0]})")
 
-    # Repack into superwindows if attention is enabled
+    # Repack into superwindows if enabled
     var = variant_name(config["model_type"])
     (X, Y), new_input_shape = _maybe_pack_superwindows(
         X, Y, input_shape=(rf, 32), config=config, variant=var
@@ -446,7 +455,7 @@ def train_one(config, out_dir):
     # ----------------------------
     # Evaluate RMSE
     # ----------------------------
-    if use_attn:
+    if use_attn or bool(config.get("use_superwindow_packing", False)):
         res = _evaluate_rmse_attention_centers(vae, X, A, Y, config)
         if res is not None:
             rmse, target_float, pred_float = res
@@ -548,8 +557,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
-

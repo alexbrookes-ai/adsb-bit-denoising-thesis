@@ -1,11 +1,9 @@
-# GNN-only encoder (schema aligned with exp1_run.py & vae_builder.py)
+# GNN-only encoder (long context)
 model_type: gnn
-latent_dim: 16
-batch_size: 16
-epochs: 100
-ber_limit: 40
 receptive_field: 3600
+input_shape: [3600, 32]
 
+# GNN hyperparameters
 encoder:
   gnn_num_layers: 2
   gnn_hidden_dims: [64, 64]
@@ -14,11 +12,13 @@ encoder:
   gnn_layer_norm: true
   readout: mean          # mean | sum | attn
 
-# Optional adjacency tweaks (defaults are fine)
-# adjacency:
-#   bit_order: msb_first
-#   add_identity_for_unchanged: true
-#   bucket_persistence: 1.0
+# Training overrides for long sequences
+batch_size: 16
+epochs: 100
+ber_limit: 40
 
+# Optional LR override tuned for GNNs
 learning_rate: 5.0e-4
+
+# Superwindow packing is OFF by default for non-*-attn types.
 

@@ -1,11 +1,9 @@
-# GNN + local temporal attention
+# GNN + local temporal attention (long context)
 model_type: gnn_attn
-latent_dim: 16
-batch_size: 16
-epochs: 100
-ber_limit: 40
 receptive_field: 3600
+input_shape: [3600, 32]
 
+# GNN backbone hyperparameters
 encoder:
   gnn_num_layers: 2
   gnn_hidden_dims: [64, 64]
@@ -14,6 +12,7 @@ encoder:
   gnn_layer_norm: true
   readout: mean
 
+# Local temporal attention params (used by models/gnn.apply_local_attn)
 attn:
   window: 9          # must be odd
   num_heads: 4
@@ -21,5 +20,17 @@ attn:
   ff_dim: 64
   dropout: 0.1
 
+# Training overrides for long sequences
+batch_size: 16
+epochs: 100
+ber_limit: 40
 learning_rate: 5.0e-4
+
+# Superwindow packing for attention variants (T=3600 so stride << T)
+attn_superwindow:
+  num_windows: 4
+  stride: 128
+  label_mode: center
+  pad_mode: drop
+
 

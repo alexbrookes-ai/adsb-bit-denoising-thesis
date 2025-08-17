@@ -1,8 +1,10 @@
 # CNN + local attention encoder experiment
 model_type: cnn_attn
 use_cross_attention: true
+
+# For T=33, stride MUST be < 33
 attn_superwindow:
   num_windows: 4
-  stride: 64
+  stride: 16
   label_mode: center
   pad_mode: drop

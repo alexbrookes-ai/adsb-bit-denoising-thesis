@@ -1,9 +1,19 @@
-# CNN + GNN multi-head encoder with cross-modal attention experiment
+# CNN + GNN with cross-modal attention
 model_type: cnn_gnn_attn
-gnn_input_shape: [33, 27, 4]
 use_cross_attention: true
+
+# GNN backbone hyperparameters (shared with cnn_gnn)
+encoder:
+  gnn_num_layers: 2
+  gnn_hidden_dims: [64, 64]
+  gnn_activation: leaky_relu
+  gnn_dropout: 0.2
+  gnn_layer_norm: true
+  readout: mean
+
+# For T=33, stride MUST be < 33
 attn_superwindow:
   num_windows: 4
-  stride: 64
+  stride: 16
   label_mode: center
   pad_mode: drop

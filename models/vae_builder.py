@@ -3,14 +3,23 @@
 from tensorflow import keras
 from tensorflow.keras import layers
 
-from models.cnn_encoder import build_cnn_encoder
-from models.cnn_gnn_encoder import build_multi_encoder
 from models.vae_decoder import build_decoder
 from models.vae_model import VAE
-
-# NEW: imports for GNN variants
 from models.sampling import Sampling
-from models.gnn import build_gnn_backbone, apply_local_attn
+
+# Unified encoder factory (handles cnn / gnn / hybrids ± attention)
+from models.encoder_factory import build_encoder_inputs, build_encoder
+
+
+def _maybe_pool_time(x, name: str):
+    """
+    If x is (B, T, D) (rank-3), reduce over time to (B, D).
+    If x is already (B, D), return as-is.
+    """
+    r = getattr(x.shape, "rank", None)
+    if r == 3:
+        return layers.GlobalAveragePooling1D(name=name)(x)
+    return x
 
 
 def build_vae(config):
@@ -25,6 +34,14 @@ def build_vae(config):
           required for *cnn_gnn*, *cnn_gnn_attn*, *gnn*, *gnn_attn*
       - latent_dim: int (default 16)
       - beta: float (default 1.0)
+
+    Notes:
+      • All encoder variants are built via models.encoder_factory:
+            enc_inputs = build_encoder_inputs(config)        # dict of Keras Inputs
+            enc_seq, enc_meta = build_encoder(config, enc_inputs)
+        where enc_seq has shape (B, T, D) or (B, D).
+      • Any local/cross attention for *_attn models is applied inside the factory
+        for apples-to-apples parity.
     """
     model_type  = config["model_type"]
     input_shape = tuple(config["input_shape"])
@@ -32,60 +49,34 @@ def build_vae(config):
     beta        = float(config.get("beta", 1.0))
 
     # ---------------------------
-    # CNN-only variants
+    # Encoder (unified)
     # ---------------------------
-    if model_type == "cnn":
-        encoder = build_cnn_encoder(input_shape, latent_dim, use_attention=False)
-
-    elif model_type == "cnn_attn":
-        encoder = build_cnn_encoder(input_shape, latent_dim, use_attention=True)
+    enc_inputs = build_encoder_inputs(config)           # {"x_in": ..., "adj_in": ...} or {"x_in": ...}
+    enc_seq, _ = build_encoder(config, enc_inputs)      # (B,T,D) or (B,D)
 
     # ---------------------------
-    # CNN+GNN variants
+    # VAE latent head
     # ---------------------------
-    elif model_type in ("cnn_gnn", "cnn_gnn_attn"):
-        # Prefer encoder-scoped shape; fall back to top-level for back-compat
-        enc_cfg = dict(config.get("encoder", {}))
-        gshape = enc_cfg.get("gnn_input_shape") or config.get("gnn_input_shape")
-        if gshape is None:
-            raise ValueError(
-                "For model_type starting with 'cnn_gnn', provide "
-                "'encoder.gnn_input_shape' = (T-1, V, V)."
-            )
+    z_mean    = layers.Dense(latent_dim, name="z_mean")(enc_seq)
+    z_log_var = layers.Dense(latent_dim, name="z_log_var")(enc_seq)
 
-        encoder = build_multi_encoder(
-            cnn_input_shape=input_shape,
-            gnn_input_shape=tuple(gshape),
-            latent_dim=latent_dim,
-            use_cross_attention=(model_type == "cnn_gnn_attn"),
-        )
+    # Ensure vector latents regardless of encoder output rank
+    z_mean    = _maybe_pool_time(z_mean,    "z_mean_pool")
+    z_log_var = _maybe_pool_time(z_log_var, "z_log_var_pool")
 
-    # ---------------------------
-    # GNN-only variants
-    # ---------------------------
-    elif model_type in ("gnn", "gnn_attn"):
-        # GNN backbone returns (inputs, feature_vector)
-        # Inputs are [bits, adjacency] matching shapes prepared in exp1_run.py
-        enc_inputs, enc_feat = build_gnn_backbone(config)
+    z = Sampling(name="z")([z_mean, z_log_var])
 
-        if model_type == "gnn_attn":
-            # Optional local temporal attention over encoder features
-            enc_feat = apply_local_attn(enc_feat, config)
-
-        # Standard VAE head
-        z_mean    = layers.Dense(latent_dim, name="z_mean")(enc_feat)
-        z_log_var = layers.Dense(latent_dim, name="z_log_var")(enc_feat)
-        z         = Sampling()([z_mean, z_log_var])
-        encoder   = keras.Model(enc_inputs, [z_mean, z_log_var, z],
+    encoder_model = keras.Model(enc_inputs, [z_mean, z_log_var, z],
                                 name=f"encoder_{model_type}")
 
-    else:
-        raise ValueError(
-            "Invalid model_type. Must be one of: "
-            "cnn, cnn_attn, cnn_gnn, cnn_gnn_attn, gnn, gnn_attn."
-        )
-
-    # Decoder stays the same for all variants
+    # ---------------------------
+    # Decoder (shared across variants)
+    # ---------------------------
     decoder = build_decoder(output_shape=input_shape, latent_dim=latent_dim)
-    return VAE(encoder, decoder, beta=beta)
+
+    # ---------------------------
+    # Assemble VAE
+    # ---------------------------
+    return VAE(encoder_model, decoder, beta=beta)
+
 

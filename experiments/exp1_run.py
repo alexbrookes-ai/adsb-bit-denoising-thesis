@@ -39,8 +39,8 @@ from data_processing.bit_utils import tensor_to_float
 from utils.logger import log_result_csv
 from utils.visualization import plot_scatter_time_series
 from utils.attn_superwindow import pack_superwindows_dataset
-from models.callbacks import build_callbacks  # <— new
-from utils.adjacency_builder import AdjacencyConfig, build_interlayer_adjacency  # <— UPDATED
+from models.callbacks import build_callbacks
+from utils.adjacency_builder import AdjacencyConfig, build_interlayer_adjacency
 
 # ----------------------------
 # Helpers
@@ -73,8 +73,8 @@ def variant_name(model_type: str) -> str:
         "cnn_attn": "cnn_attn",
         "cnn_gnn": "cnn_gnn",
         "cnn_gnn_attn": "cnn_gnn_attn",
-        "gnn": "gnn",                 # NEW
-        "gnn_attn": "gnn_attn",       # NEW
+        "gnn": "gnn",
+        "gnn_attn": "gnn_attn",
     }
     if model_type not in mapping:
         raise ValueError(f"Unknown model_type: {model_type}")
@@ -88,8 +88,12 @@ def configure_runtime(config: dict):
     # CPU threading (tune to your node)
     intra = int(os.environ.get("TF_NUM_INTRAOP_THREADS", config.get("cpu_intra_threads", 8)))
     inter = int(os.environ.get("TF_NUM_INTEROP_THREADS", config.get("cpu_inter_threads", 8)))
-    tf.config.threading.set_intra_op_parallelism_threads(intra)
-    tf.config.threading.set_inter_op_parallelism_threads(inter)
+    try:
+        tf.config.threading.set_intra_op_parallelism_threads(intra)
+        tf.config.threading.set_inter_op_parallelism_threads(inter)
+        print(f"[INFO] Threads set: intra={intra} inter={inter}")
+    except RuntimeError as e:
+        print(f"[WARN] Threading already initialized; skipping set_intra/inter ({e})")
 
     # GPU VRAM cap (MB). If you set a cap, DO NOT enable memory growth.
     gpu_limit_mb = int(os.environ.get("GPU_MEMORY_LIMIT_MB", config.get("gpu_memory_limit_mb", 6144)))
@@ -100,10 +104,9 @@ def configure_runtime(config: dict):
                 gpus[0],
                 [tf.config.experimental.VirtualDeviceConfiguration(memory_limit=gpu_limit_mb)]
             )
-            logical = tf.config.list_logical_devices("GPU")
-            print(f"[INFO] Using GPU {logical[0].name} with VRAM cap = {gpu_limit_mb} MB")
-        except Exception as e:
-            print(f"[WARN] Could not set GPU memory cap ({gpu_limit_mb} MB): {e}")
+            print(f"[INFO] VRAM cap = {gpu_limit_mb} MB")
+        except RuntimeError as e:
+            print(f"[WARN] GPU already initialized; cannot set VRAM cap now ({e})")
     else:
         print("[INFO] No GPU detected; running on CPU.")
 
@@ -221,9 +224,45 @@ def _propagate_input_shapes(config: dict, T: int, F: int):
                 config[block]["cnn_input_shape"] = [T, F]
     # intentionally no writes to *.gnn_input_shape here
 
+def _make_feed(encoder_model: tf.keras.Model, X, A=None):
+    """
+    Build a feed object matching the encoder's declared input names/order.
+    Supports:
+      - single input ('x_in' or 'inp_bits')
+      - dual inputs ('x_in'/'inp_bits' + 'adj_in'/'inp_adj')
+    """
+    # Keras Models expose .inputs (list of tensors). Names like 'x_in', 'inp_bits', 'adj_in', 'inp_adj'
+    input_tensors = list(encoder_model.inputs) if isinstance(encoder_model.inputs, (list, tuple)) else [encoder_model.inputs]
+    names = []
+    for t in input_tensors:
+        # t.name looks like 'x_in:0' or 'model/x_in:0' — normalize to the last path part w/o ':0'
+        nm = t.name.split(":")[0].split("/")[-1]
+        names.append(nm)
 
+    # Map known aliases to actual arrays
+    bag = {
+        "x_in": X,
+        "inp_bits": X,
+        "adj_in": A,
+        "inp_adj": A,
+    }
 
-def _evaluate_rmse_attention_centers(vae, model_inputs, Y, config):
+    # If only one input: return that directly
+    if len(names) == 1:
+        key = names[0]
+        if bag.get(key) is None:
+            raise ValueError(f"Encoder expects input '{key}' but no data was provided.")
+        return bag[key]
+
+    # Multiple inputs: return a list in the same order
+    feed = []
+    for key in names:
+        if bag.get(key) is None:
+            raise ValueError(f"Encoder expects input '{key}' but no data was provided.")
+        feed.append(bag[key])
+    return feed
+
+def _evaluate_rmse_attention_centers(vae, X, A, Y, config):
     """
     Evaluate RMSE at subwindow centers (avoids unlabeled gaps).
     """
@@ -241,8 +280,9 @@ def _evaluate_rmse_attention_centers(vae, model_inputs, Y, config):
     if not centers:
         return None
 
-    y_pred_full = vae(model_inputs, training=False)  # tf.Tensor (N, new_T, 32)
-    y_true_full = tf.convert_to_tensor(Y)            # ensure tf.Tensor
+    feed = _make_feed(vae.encoder, X, A)
+    y_pred_full = vae(feed, training=False)             # tf.Tensor (N, new_T, 32)
+    y_true_full = tf.convert_to_tensor(Y)               # ensure tf.Tensor
 
     y_pred_c = tf.gather(y_pred_full, indices=centers, axis=1)  # (N, k, 32)
     y_true_c = tf.gather(y_true_full, indices=centers, axis=1)  # (N, k, 32)
@@ -253,8 +293,6 @@ def _evaluate_rmse_attention_centers(vae, model_inputs, Y, config):
     pred_float   = tensor_to_float(y_pred_flat).numpy()
     target_float = tensor_to_float(y_true_flat).numpy()
     rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
-
-    # For plotting convenience, return arrays too
     return rmse, target_float, pred_float
 
 # ----------------------------
@@ -332,7 +370,8 @@ def train_one(config, out_dir):
     # ----------------------------------------------------
     # Build inter-layer adjacency for GNN variants
     # ----------------------------------------------------
-    use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")  # UPDATED
+    use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
+    A = None
     if use_gnn:
         adj_cfg = config.get("adjacency", {})
         bit_order = adj_cfg.get("bit_order", "msb_first")  # "msb_first" | "lsb_first"
@@ -347,7 +386,7 @@ def train_one(config, out_dir):
             dtype=adj_dtype,
         )
 
-        # X is (N, T, 32) -> A is (N, T-1, 35, 35)
+        # X is (N, T, 32) -> A is (N, T-1, V, V)
         A = build_interlayer_adjacency(X, cfg=cfg)
         print(f"[INFO] Built inter-layer adjacency A with shape {A.shape} and dtype {A.dtype}")
 
@@ -356,15 +395,14 @@ def train_one(config, out_dir):
         enc_cfg["gnn_input_shape"] = list(A.shape[1:])
         print(f"[INFO] encoder.gnn_input_shape set to {enc_cfg['gnn_input_shape']}")
 
-        model_inputs = [X, A]
-    else:
-        model_inputs = X
-
     # Build VAE
     vae = build_vae(config)
     use_attn = config.get("use_cross_attention", False) or ("attn" in var.lower())
     opt = _make_optimizer(config, use_attn=use_attn)
     vae.compile(optimizer=opt)
+
+    # Build the correct feed for this encoder
+    model_inputs = _make_feed(vae.encoder, X, A)
 
     # Callbacks (rich stack with LR schedule, TB, checkpoints, gate tracking)
     run_dir = os.path.join(out_dir)  # per-variant directory
@@ -374,10 +412,10 @@ def train_one(config, out_dir):
     patience = int(config.get("early_stop_patience", 10))
 
     # Only CNN+GNN variants expose these gates; avoid referencing them elsewhere
-    if config["model_type"] in ("cnn_gnn", "cnn_gnn_attn"):        # NEW
+    if config["model_type"] in ("cnn_gnn", "cnn_gnn_attn"):
         gate_names = ["gate_gnn_seq"] + (["gate_fused_vec"] if use_attn else [])
     else:
-        gate_names = []                                            # NEW
+        gate_names = []
 
     cbs = build_callbacks(
         run_dir=run_dir,
@@ -409,11 +447,12 @@ def train_one(config, out_dir):
     # Evaluate RMSE
     # ----------------------------
     if use_attn:
-        res = _evaluate_rmse_attention_centers(vae, model_inputs, Y, config)
+        res = _evaluate_rmse_attention_centers(vae, X, A, Y, config)
         if res is not None:
             rmse, target_float, pred_float = res
         else:
-            y_pred_full = vae(model_inputs, training=False)
+            feed = _make_feed(vae.encoder, X, A)
+            y_pred_full = vae(feed, training=False)
             center_idx = rf // 2
             y_pred_center = y_pred_full[:, center_idx, :]
             y_true_center = tf.convert_to_tensor(Y)[:, center_idx, :]
@@ -422,7 +461,8 @@ def train_one(config, out_dir):
             rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
     else:
         # Non-attention baseline: center of the window
-        y_pred_full = vae(model_inputs, training=False)   # (N, rf, 32)
+        feed = _make_feed(vae.encoder, X, A)
+        y_pred_full = vae(feed, training=False)   # (N, rf, 32)
         center_idx = rf // 2
         y_pred_center = y_pred_full[:, center_idx, :]     # (N, 32)
         y_true_center = Y[:, center_idx, :]               # (N, 32)
@@ -438,7 +478,7 @@ def train_one(config, out_dir):
 
     # Cleanup to release memory before next run
     del X, Y, y_bits_flat, history, vae
-    if use_gnn:
+    if A is not None:
         del A
     gc.collect()
     try:
@@ -508,6 +548,8 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 
 
 

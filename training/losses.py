@@ -1,48 +1,75 @@
+# training/losses.py
 from keras.losses import binary_crossentropy
 from keras import ops
 
+
+def _reduce_over_time_and_bits(t):
+    """
+    Reduce a tensor over time and bit dimensions, returning per-sample scalars.
+    Accepts shapes like (B, T, 32) or (B, T) or (B, 32) or (B,).
+    """
+    ndim = ops.ndim(t)
+    if ndim is None:
+        # Fallback: try to sum over typical axes
+        return ops.sum(t, axis=(1, 2)) if hasattr(t, "shape") and len(t.shape) >= 3 else ops.sum(t, axis=1)
+    if ndim >= 3:
+        return ops.sum(t, axis=(1, 2))  # sum over time and bits -> (B,)
+    if ndim == 2:
+        return ops.sum(t, axis=1)       # sum over the remaining axis -> (B,)
+    # ndim == 1
+    return t                             # already (B,)
+
+
 def reconstruction_loss(y_true, y_pred):
     """
-    Computes binary crossentropy loss across time and bit dimensions.
+    Binary cross-entropy reconstruction loss.
 
     Args:
-        y_true: Tensor of shape (batch, time, 32)
-        y_pred: Same shape as y_true
+        y_true: (B, T, 32) or (B, 32) ground-truth bits in {0,1}
+        y_pred: same shape as y_true, probabilities in [0,1]
+                (if your decoder outputs logits, apply sigmoid there)
 
     Returns:
-        Mean per-batch reconstruction loss
+        Scalar mean reconstruction loss over the batch.
     """
-    bce = binary_crossentropy(y_true, y_pred)
-    return ops.mean(ops.sum(bce, axis=1))  # sum over time_steps, mean over batch
+    # Keras' binary_crossentropy returns per-sample loss; shape typically (B, T) for inputs (B, T, 32),
+    # but we handle both possibilities defensively.
+    bce = binary_crossentropy(y_true, y_pred)  # shape: (B, T) or (B, T, 32) or (B,)
+    per_sample = _reduce_over_time_and_bits(bce)  # (B,)
+    return ops.mean(per_sample)
+
 
 def kl_divergence(z_mean, z_log_var):
     """
-    Computes KL divergence for VAE latent space.
+    KL divergence term for diagonal Gaussian latents.
 
     Args:
-        z_mean: Tensor of shape (batch, latent_dim)
-        z_log_var: Same shape as z_mean
+        z_mean: (B, D) or (B, T, D)
+        z_log_var: same shape as z_mean
 
     Returns:
-        Mean per-batch KL divergence
+        Scalar mean KL over the batch (and time, if present).
     """
-    kl = -0.5 * (1 + z_log_var - ops.square(z_mean) - ops.exp(z_log_var))
-    return ops.mean(ops.sum(kl, axis=1))  # mean over batch
+    kl = -0.5 * (1.0 + z_log_var - ops.square(z_mean) - ops.exp(z_log_var))
+    per_sample = _reduce_over_time_and_bits(kl)  # (B,)
+    return ops.mean(per_sample)
 
-def vae_loss(y_true, y_pred, z_mean, z_log_var, beta=1.0):
+
+def vae_loss(y_true, y_pred, z_mean, z_log_var, beta: float = 1.0):
     """
     Combined VAE loss.
 
     Args:
-        y_true: Ground truth bits
-        y_pred: Predicted bits
-        z_mean: Latent mean
-        z_log_var: Latent log variance
+        y_true: ground-truth bits
+        y_pred: predicted bits (probabilities)
+        z_mean: latent mean
+        z_log_var: latent log-variance
         beta: KL weighting factor
 
     Returns:
-        Total loss
+        (total_loss, recon_loss, kl_loss) — all scalars
     """
     recon = reconstruction_loss(y_true, y_pred)
     kl = kl_divergence(z_mean, z_log_var)
-    return recon + beta * kl, recon, kl
+    total = recon + float(beta) * kl
+    return total, recon, kl

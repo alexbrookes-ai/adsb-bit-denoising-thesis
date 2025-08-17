@@ -80,3 +80,4 @@ def build_vae(config):
     return VAE(encoder_model, decoder, beta=beta)
 
 
+

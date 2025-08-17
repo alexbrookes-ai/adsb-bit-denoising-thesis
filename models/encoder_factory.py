@@ -45,8 +45,14 @@ def build_encoder_inputs(config: dict) -> List[tf.keras.Input]:
       [x_in] for CNN-only
       [x_in, adj_in] for GNN / hybrid
     """
-    T, F = tuple(config.get("input_shape") or (config["receptive_field"], 32))
-    x_in = keras.Input(shape=(int(T), int(F)), name="x_in")
+    # Resolve T, F from input_shape, fallback to receptive_field
+    if "input_shape" in config and config["input_shape"] is not None:
+        T, F = int(config["input_shape"][0]), int(config["input_shape"][1])
+    else:
+        T = int(config["receptive_field"])
+        F = 32
+
+    x_in = keras.Input(shape=(T, F), name="x_in")
 
     model_type = str(config["model_type"])
     if model_type in ("cnn", "cnn_attn"):
@@ -54,12 +60,12 @@ def build_encoder_inputs(config: dict) -> List[tf.keras.Input]:
 
     # GNN / hybrid needs adjacency
     # Try to use encoder.gnn_input_shape if present (set by runner after probing adjacency)
-    enc_cfg = config.get("encoder", {}) or {}
+    enc_cfg = (config.get("encoder", {}) or {})
     gshape = enc_cfg.get("gnn_input_shape")
     if gshape is None:
         # Fallback: (T-1, V, V) with a safe default for V
         V = int(enc_cfg.get("V", 35))
-        gshape = (int(T) - 1, V, V)
+        gshape = (T - 1, V, V)
     adj_in = keras.Input(shape=tuple(gshape), name="adj_in")
     return [x_in, adj_in]
 
@@ -76,7 +82,12 @@ def build_encoder(config: dict, inputs: List[tf.Tensor]) -> Tuple[tf.Tensor, Dic
     """
     model_type = str(config["model_type"])
     x_in = inputs[0]
-    T = int((x_in.shape[1] or config.get("receptive_field", 33)))
+
+    # Derive/record receptive_field defensively to satisfy downstream GNN code
+    T_from_input = int(x_in.shape[1]) if x_in.shape[1] is not None else int(config.get("receptive_field", 33))
+    if "receptive_field" not in config:
+        config["receptive_field"] = T_from_input
+    T = int(config["receptive_field"])
 
     meta: Dict[str, Any] = {"type": model_type, "timesteps": T}
 
@@ -164,3 +175,4 @@ def build_encoder(config: dict, inputs: List[tf.Tensor]) -> Tuple[tf.Tensor, Dic
         return h_fused, meta
 
     raise ValueError(f"Unknown model_type: {model_type}")
+

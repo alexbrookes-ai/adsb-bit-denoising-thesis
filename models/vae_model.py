@@ -26,20 +26,36 @@ def _as_named_inputs(x):
     return {"x_in": x}
 
 
+def _pool_time_if_sequence(t):
+    """If t is (B,T,D), average over time -> (B,D); else return as-is."""
+    # Prefer static rank when available
+    if getattr(t, "shape", None) is not None and t.shape.rank == 3:
+        return tf.reduce_mean(t, axis=1)
+    # Dynamic fallback
+    try:
+        return tf.cond(
+            tf.equal(tf.rank(t), 3),
+            lambda: tf.reduce_mean(t, axis=1),
+            lambda: t,
+        )
+    except Exception:
+        return t
+
+
 class VAE(Model):
     def __init__(self, encoder, decoder, beta=1.0, **kwargs):
         """
-        Variational Autoencoder model with custom training and evaluation logic.
-
-        Args:
-            encoder: Keras model that returns [z_mean, z_log_var, z]
-            decoder: Keras model that maps z → reconstruction
-            beta: Weighting factor for KL divergence
+        Variational Autoencoder with:
+          • Named-input normalization for encoders ({"x_in": ..., "adj_in": ...})
+          • Time pooling of latent parameters so decoder always gets (B, D)
         """
         super().__init__(**kwargs)
         self.encoder = encoder
         self.decoder = decoder
         self.beta = float(beta)
+
+        # Reparameterization (we'll resample from the pooled params)
+        self.reparam = Sampling(name="reparam")
 
         self.total_loss_tracker = Mean(name="total_loss")
         self.recon_loss_tracker = Mean(name="reconstruction_loss")
@@ -55,6 +71,17 @@ class VAE(Model):
         ]
 
     # -------------------------
+    # Internal helper
+    # -------------------------
+    def _encode_pool_and_sample(self, x, training: bool):
+        """Run encoder, pool latent params over time if needed, then sample a vector latent."""
+        z_mean, z_log_var, _z_raw = self.encoder(x, training=training)
+        z_mean_v = _pool_time_if_sequence(z_mean)
+        z_log_v  = _pool_time_if_sequence(z_log_var)
+        z_vec    = self.reparam([z_mean_v, z_log_v])  # (B, D)
+        return z_mean_v, z_log_v, z_vec
+
+    # -------------------------
     # Train / Test steps
     # -------------------------
     def train_step(self, data):
@@ -63,10 +90,10 @@ class VAE(Model):
         x = _as_named_inputs(x)
 
         with tf.GradientTape() as tape:
-            z_mean, z_log_var, z = self.encoder(x, training=True)
-            reconstruction = self.decoder(z, training=True)
+            z_mean_v, z_log_v, z_vec = self._encode_pool_and_sample(x, training=True)
+            reconstruction = self.decoder(z_vec, training=True)
             total_loss, recon_loss, kl_loss = vae_loss(
-                y, reconstruction, z_mean, z_log_var, beta=self.beta
+                y, reconstruction, z_mean_v, z_log_v, beta=self.beta
             )
 
         grads = tape.gradient(total_loss, self.trainable_variables)
@@ -83,14 +110,13 @@ class VAE(Model):
         }
 
     def test_step(self, data):
-        # Enables validation during fit(..., validation_data=...)
         x, y = data
         x = _as_named_inputs(x)
 
-        z_mean, z_log_var, z = self.encoder(x, training=False)
-        reconstruction = self.decoder(z, training=False)
+        z_mean_v, z_log_v, z_vec = self._encode_pool_and_sample(x, training=False)
+        reconstruction = self.decoder(z_vec, training=False)
         total_loss, recon_loss, kl_loss = vae_loss(
-            y, reconstruction, z_mean, z_log_var, beta=self.beta
+            y, reconstruction, z_mean_v, z_log_v, beta=self.beta
         )
 
         self.total_loss_tracker.update_state(total_loss)
@@ -112,28 +138,20 @@ class VAE(Model):
         Accepts dict or legacy tuple/list/raw tensor inputs.
         """
         inputs = _as_named_inputs(inputs)
-        z_mean, z_log_var, z = self.encoder(inputs, training=training)
-        return self.decoder(z, training=training)
+        _, _, z_vec = self._encode_pool_and_sample(inputs, training=training)
+        return self.decoder(z_vec, training=training)
 
     def eval(self, x, y):
-        """
-        Returns total loss (reconstruction + KL) for evaluation.
-        """
+        """Returns total loss (reconstruction + KL) for evaluation."""
         x = _as_named_inputs(x)
-        z_mean, z_log_var, z = self.encoder(x, training=False)
-        reconstruction = self.decoder(z, training=False)
-        total_loss, _, _ = vae_loss(
-            y, reconstruction, z_mean, z_log_var, beta=self.beta
-        )
+        z_mean_v, z_log_v, z_vec = self._encode_pool_and_sample(x, training=False)
+        reconstruction = self.decoder(z_vec, training=False)
+        total_loss, _, _ = vae_loss(y, reconstruction, z_mean_v, z_log_v, beta=self.beta)
         return total_loss
 
     def test_eval(self, x, y):
-        """
-        Returns RMSE for test-time reporting.
-        Shape assumptions: y and reconstruction are (N, rf, 32).
-        """
+        """Returns RMSE for test-time reporting. Assumes y & recon are (N, rf, 32)."""
         reconstruction = self(x, training=False)
-        # RMSE over (rf, 32) per sample, then mean across batch
         per_sample_mse = ops.mean(ops.square(y - reconstruction), axis=[1, 2])
         return ops.mean(ops.sqrt(per_sample_mse))
 
@@ -141,14 +159,5 @@ class VAE(Model):
     # Serialization notes
     # -------------------------
     def get_config(self):
-        # Only keep lightweight, serializable hyperparams here.
         return {"beta": float(self.beta)}
-
-    @classmethod
-    def from_config(cls, config):
-        # Encoder/decoder must be provided by the caller; this is a stub.
-        raise NotImplementedError(
-            "Use VAE(encoder, decoder, beta=...) directly; "
-            "save/load encoder and decoder separately."
-        )
 

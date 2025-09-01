@@ -1,29 +1,20 @@
-# experiments/exp1_compare.py
 # ----------------------------------------------------------------------
-# Paired apples-to-apples (AoA) vs apples-to-oranges (AoO) runner
-# for Experiment 1 using exp1_run.train_one.
+# experiments/exp1_compare.py
 #
-# AoA:  force NO superwindow packing for all variants (incl. *attn*)
-# AoO:  pack ONLY attention variants with --aoo-k / --aoo-stride
+# Paired AoA vs AoO runner with multi-BER and repeats support.
 #
-# Usage examples:
-#   python experiments/exp1_compare.py \
-#       --configs experiments/configs/exp1_cnn.yaml \
-#                 experiments/configs/exp1_cnn_attn.yaml \
-#                 experiments/configs/exp1_gnn.yaml \
-#                 experiments/configs/exp1_gnn_attn.yaml \
-#       --aoo-k 4 --aoo-stride 33 --seed 1337
-#
-#   # override common knobs:
-#   --epochs 30 --batch-size 64 --max-train-windows 256
-#   --clean-dir data/Clean_LLA --noise-dir data/Test
-#
-# Writes a compact summary CSV/JSON to results/exp1/ao_summary_*.*
-# and also appends per-run eval logs like exp1_run.main does.
+# What’s new:
+#   --bers 10 20 30 40     # exact BERs to evaluate
+#   --repeats 5            # N independent runs per BER per variant (seed bumps)
+# Each run writes to a unique dir via suffix:  *_berXX_rR
+# Outputs:
+#   - RAW summary: results/exp1/ao_summary_<ts>.{csv,json}
+#   - Aggregated:  results/exp1/ao_summary_agg_<ts>.csv  (mean±std over repeats)
 # ----------------------------------------------------------------------
 
 import os, sys, argparse, json, csv, copy
 from datetime import datetime
+import numpy as np
 
 # Ensure repo root is importable when run as a script
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -67,7 +58,7 @@ def _apply_common_overrides(cfg: dict, args):
     cfg.setdefault("paths", {}).setdefault("out_root", os.path.join("results", "exp1"))
 
 
-def _run_aoa(cfg_in: dict) -> tuple[float, int, str]:
+def _run_aoa(cfg_in: dict, extra_suffix: str = "") -> tuple[float, int, str]:
     """
     Run AoA: force NO packing for any variant (even *attn*).
     Returns: (rmse, effective_rf, out_dir)
@@ -75,17 +66,16 @@ def _run_aoa(cfg_in: dict) -> tuple[float, int, str]:
     cfg = copy.deepcopy(cfg_in)
 
     # Make sure base receptive_field is respected
-    # (If the YAML already has it, we keep it; otherwise default to 33.)
     base_rf = int(cfg.get("receptive_field", 33))
     cfg["receptive_field"] = base_rf
 
     # Disable AoO suffix
     cfg.pop("_ao_suffix", None)
 
-    # Compute out_dir (same convention as exp1_run.main for AoA)
+    # Compute out_dir (same convention as exp1_run.main for AoA), plus unique suffix
     var = variant_name(cfg["model_type"])
     out_root = cfg["paths"]["out_root"]
-    out_dir = os.path.join(out_root, var)
+    out_dir = os.path.join(out_root, var + extra_suffix)
     ensure_dirs(out_dir, os.path.join(out_dir, "logs"))
 
     # --- Monkey-patch packing OFF (attention or not) only for this call ---
@@ -107,7 +97,7 @@ def _run_aoa(cfg_in: dict) -> tuple[float, int, str]:
     return rmse, eff_rf, out_dir
 
 
-def _run_aoo(cfg_in: dict, k: int, stride: int) -> tuple[float, int, str]:
+def _run_aoo(cfg_in: dict, k: int, stride: int, extra_suffix: str = "") -> tuple[float, int, str]:
     """
     Run AoO: pack ONLY attention variants with (k, stride).
     Non-attn variants will naturally skip packing inside exp1_run.
@@ -125,7 +115,7 @@ def _run_aoo(cfg_in: dict, k: int, stride: int) -> tuple[float, int, str]:
 
     var = variant_name(cfg["model_type"])
     out_root = cfg["paths"]["out_root"]
-    var_with_suffix = var + cfg["_ao_suffix"]
+    var_with_suffix = var + cfg["_ao_suffix"] + extra_suffix
     out_dir = os.path.join(out_root, var_with_suffix)
     ensure_dirs(out_dir, os.path.join(out_dir, "logs"))
 
@@ -140,36 +130,67 @@ def _is_attn_model(model_type: str) -> bool:
     return "attn" in (model_type or "").lower()
 
 
-def _write_pair_summary(rows: list[dict], out_dir_root: str):
+def _write_pair_summary(rows: list[dict]):
     ensure_dirs(os.path.join("results", "exp1"))
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     csv_path = os.path.join("results", "exp1", f"ao_summary_{ts}.csv")
     json_path = os.path.join("results", "exp1", f"ao_summary_{ts}.json")
 
-    # Human-friendly console print
-    print("\n=== Apples-to-Apples / Apples-to-Oranges Summary ===")
-    print("Mode  Variant                    RF  AoK  Stride        RMSE  Dir")
-    print("-----------------------------------------------------------------")
+    # Human-friendly console print (RAW)
+    print("\n=== Apples-to-Apples / Apples-to-Oranges (RAW) ===")
+    print("Mode  Variant                    RF  AoK  Stride   BER  Rep        RMSE  Dir")
+    print("----------------------------------------------------------------------------")
     for r in rows:
         print(f"{r['mode']:<5} {r['variant']:<24} {r['rf']:>3} "
               f"{(r['k'] if r['k'] else '-'):>4} {(r['stride'] if r['stride'] else '-'):>7} "
-              f"{r['rmse']:>10.6f}  {r['dir']}")
+              f"{r['ber']:>4} {r['repeat']:>4} {r['rmse']:>10.6f}  {r['dir']}")
     print()
 
-    # CSV
-    fieldnames = ["mode", "variant", "rf", "k", "stride", "rmse", "dir"]
+    # CSV (RAW)
+    fieldnames = ["mode", "variant", "rf", "k", "stride", "ber", "repeat", "rmse", "dir"]
     with open(csv_path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
         w.writeheader()
         for r in rows:
             w.writerow(r)
 
-    # JSON
+    # JSON (RAW)
     with open(json_path, "w") as f:
         json.dump(rows, f, indent=2)
 
     print(f"[WROTE] {csv_path}")
     print(f"[WROTE] {json_path}")
+
+    # --- Aggregated (mean ± std over repeats) ---
+    from collections import defaultdict
+    groups = defaultdict(list)
+    for r in rows:
+        key = (r["mode"], r["variant"], r["ber"], r["k"], r["stride"], r["rf"])
+        groups[key].append(r["rmse"])
+
+    agg_rows = []
+    for (mode, variant, ber, k, stride, rf), vals in groups.items():
+        mu = float(np.mean(vals))
+        sd = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+        agg_rows.append({
+            "mode": mode, "variant": variant, "rf": rf,
+            "k": k, "stride": stride, "ber": ber,
+            "n": len(vals), "mean_rmse": mu, "std_rmse": sd
+        })
+
+    agg_csv = os.path.join("results", "exp1", f"ao_summary_agg_{ts}.csv")
+    with open(agg_csv, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["mode","variant","rf","k","stride","ber","n","mean_rmse","std_rmse"])
+        w.writeheader()
+        for a in agg_rows:
+            w.writerow(a)
+    print(f"[WROTE] {agg_csv}")
+
+    print("\n=== Aggregated (mean ± std) ===")
+    print("Mode  Variant                    BER   n      mean±std")
+    print("-----------------------------------------------")
+    for a in sorted(agg_rows, key=lambda x: (x["mode"], x["variant"], x["ber"])):
+        print(f"{a['mode']:<5} {a['variant']:<24} {a['ber']:>3}%  {a['n']:>3}   {a['mean_rmse']:.6f} ± {a['std_rmse']:.6f}")
 
 
 def main():
@@ -178,7 +199,7 @@ def main():
                    help="Variant YAMLs (e.g., experiments/configs/exp1_cnn.yaml ...)")
     p.add_argument("--aoo-k", type=int, default=4, help="AoO superwindows (k) for *attn* variants")
     p.add_argument("--aoo-stride", type=int, default=33, help="AoO stride for *attn* variants")
-    p.add_argument("--seed", type=int, default=1337, help="Seed applied to both runs to align data choice/split")
+    p.add_argument("--seed", type=int, default=1337, help="Base seed; repeats add +rep")
 
     # Common overrides (forwarded into config)
     p.add_argument("--epochs", type=int)
@@ -192,6 +213,12 @@ def main():
     p.add_argument("--clean-dir", type=str)
     p.add_argument("--noise-dir", type=str)
 
+    # NEW: multi-BER + repeats
+    p.add_argument("--bers", type=int, nargs="+", default=[40],
+                   help="Exact BER%% values to test (e.g., --bers 10 20 30 40)")
+    p.add_argument("--repeats", type=int, default=1,
+                   help="Independent runs per BER per variant (varying seed/file)")
+
     args = p.parse_args()
 
     rows = []
@@ -203,52 +230,65 @@ def main():
         base_cfg = _load_merged_config(cfg_path)
         _apply_common_overrides(base_cfg, args)
 
-        # Derive names/paths
+        # Identify variant label (no suffix here; suffix added per-run)
         variant = variant_name(base_cfg["model_type"])
 
-        # -----------------------
-        # AoA (force NO packing)
-        # -----------------------
-        rmse_aoa, rf_aoa, dir_aoa = _run_aoa(base_cfg)
+        for ber in args.bers:
+            for rep in range(1, args.repeats + 1):
+                # vary seed per repeat so random.choice picks different files
+                cfg_run = copy.deepcopy(base_cfg)
+                cfg_run["seed"] = int(args.seed or 1337) + rep
+                cfg_run["ber_exact"] = int(ber)
+                cfg_run["ber_limit"] = int(ber)  # for consistent logging fields
+                extra_suffix = f"_ber{int(ber)}_r{rep}"
 
-        # Log per-run just like exp1_run.main would
-        log_result_csv(os.path.join("results", "eval_log.csv"),
-                       base_cfg["model_type"], rf_aoa, base_cfg["ber_limit"], rmse_aoa)
-        log_result_csv(os.path.join(dir_aoa, "eval.csv"),
-                       base_cfg["model_type"], rf_aoa, base_cfg["ber_limit"], rmse_aoa)
+                # -----------------------
+                # AoA (force NO packing)
+                # -----------------------
+                rmse_aoa, rf_aoa, dir_aoa = _run_aoa(cfg_run, extra_suffix=extra_suffix)
 
-        rows.append({
-            "mode": "AoA",
-            "variant": variant,
-            "rf": rf_aoa,
-            "k": None,
-            "stride": None,
-            "rmse": rmse_aoa,
-            "dir": dir_aoa,
-        })
+                # Log per-run just like exp1_run.main would
+                log_result_csv(os.path.join("results", "eval_log.csv"),
+                               cfg_run["model_type"], rf_aoa, ber, rmse_aoa)
+                log_result_csv(os.path.join(dir_aoa, "eval.csv"),
+                               cfg_run["model_type"], rf_aoa, ber, rmse_aoa)
 
-        # -----------------------
-        # AoO (pack only *attn*)
-        # -----------------------
-        if _is_attn_model(base_cfg["model_type"]):
-            rmse_aoo, rf_aoo, dir_aoo = _run_aoo(base_cfg, args.aoo_k, args.aoo_stride)
+                rows.append({
+                    "mode": "AoA",
+                    "variant": variant,   # logical name (no AoO suffix)
+                    "rf": rf_aoa,
+                    "k": None,
+                    "stride": None,
+                    "ber": int(ber),
+                    "repeat": rep,
+                    "rmse": rmse_aoa,
+                    "dir": dir_aoa,
+                })
 
-            log_result_csv(os.path.join("results", "eval_log.csv"),
-                           base_cfg["model_type"], rf_aoo, base_cfg["ber_limit"], rmse_aoo)
-            log_result_csv(os.path.join(dir_aoo, "eval.csv"),
-                           base_cfg["model_type"], rf_aoo, base_cfg["ber_limit"], rmse_aoo)
+                # -----------------------
+                # AoO (pack only *attn*)
+                # -----------------------
+                if _is_attn_model(cfg_run["model_type"]):
+                    rmse_aoo, rf_aoo, dir_aoo = _run_aoo(cfg_run, args.aoo_k, args.aoo_stride, extra_suffix=extra_suffix)
 
-            rows.append({
-                "mode": "AoO",
-                "variant": f"{variant}_swx{args.aoo_k}_s{args.aoo_stride}",
-                "rf": rf_aoo,
-                "k": args.aoo_k,
-                "stride": args.aoo_stride,
-                "rmse": rmse_aoo,
-                "dir": dir_aoo,
-            })
+                    log_result_csv(os.path.join("results", "eval_log.csv"),
+                                   cfg_run["model_type"], rf_aoo, ber, rmse_aoo)
+                    log_result_csv(os.path.join(dir_aoo, "eval.csv"),
+                                   cfg_run["model_type"], rf_aoo, ber, rmse_aoo)
 
-    _write_pair_summary(rows, os.path.join("results", "exp1"))
+                    rows.append({
+                        "mode": "AoO",
+                        "variant": f"{variant}_swx{args.aoo_k}_s{args.aoo_stride}",
+                        "rf": rf_aoo,
+                        "k": args.aoo_k,
+                        "stride": args.aoo_stride,
+                        "ber": int(ber),
+                        "repeat": rep,
+                        "rmse": rmse_aoo,
+                        "dir": dir_aoo,
+                    })
+
+    _write_pair_summary(rows)
 
 
 if __name__ == "__main__":

@@ -4,16 +4,16 @@
 #  - Robust pairing of noisy files (<event>..._BERxx.*) to clean files
 #  - Supports .csv / .csv.gz / .gz / .gv as CSV-like sources
 #  - Optional exact BER selection (--ber_exact) with graceful fallbacks
-#  - Exposes helpers used by other orchestrators:
-#       deep_update, load_yaml, ensure_dirs, variant_name, train_one
+#  - Exposes helpers used by other orchestrators
 #  - Attention superwindow packing via _maybe_pack_superwindows
 #  - Post-train benchmark (no retrain) across BER {10,20,30,40} with N reps
 #  - Optional BER curriculum warmup (low → high BER) before main training
-#  - Safe saving with save_traces=True (no Lambda cloning)
-#  - **NEW**: OOM-safe batched evaluation + per-batch adjacency for GNNs
+#  - OOM-safe batched evaluation + per-batch adjacency for GNNs
+#  - Always saves: .keras + weights.h5 + config_resolved.json + bundle.meta.json
+#  - Side-effect imports register custom objects for Keras 3 deserialization
 # ----------------------------------------------------------------------
 
-import os, sys, json, re, gzip, yaml, argparse, random, gc
+import os, sys, json, re, gzip, yaml, argparse, random, gc, copy, platform
 from datetime import datetime
 from typing import Tuple, Optional, List, Dict, Any
 
@@ -26,10 +26,19 @@ import matplotlib.pyplot as plt
 
 import tensorflow as tf
 
-# Ensure repo root is importable when run as a script
+# ---- Ensure repo root on path
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
+
+# ---- Side-effect imports: register custom classes / lambda funcs for Keras 3
+# (These files are tiny and safe to import even if unused in a run.)
+try:
+    import models.registry       # registers SinePositionalEncoding, GraphConv, etc.
+    import models.lambda_ops     # registers _maybe_squeeze (Lambda output_shape helper)
+    print("[INFO] Custom class/function registry imported.")
+except Exception as _e:
+    print(f"[WARN] Custom registry import skipped/failed: {_e}")
 
 # ----------------------------
 # Repo modules
@@ -46,10 +55,9 @@ from models.callbacks import build_callbacks
 from utils.adjacency_builder import AdjacencyConfig, build_interlayer_adjacency
 
 # ----------------------------
-# Public helpers (used by other scripts)
+# Public helpers
 # ----------------------------
 def deep_update(base: dict, upd: dict) -> dict:
-    """Deep merge dict 'upd' into 'base' (in place) and return base."""
     for k, v in upd.items():
         if isinstance(v, dict) and isinstance(base.get(k), dict):
             deep_update(base[k], v)
@@ -84,11 +92,7 @@ def variant_name(model_type: str) -> str:
     return mapping[model_type]
 
 def configure_runtime(config: dict):
-    """
-    Configure GPU VRAM cap (if available), mixed precision (optional),
-    and CPU threading. Must be called BEFORE building any model / tensors.
-    """
-    # CPU threading (tune to your node)
+    # CPU threading
     intra = int(os.environ.get("TF_NUM_INTRAOP_THREADS", config.get("cpu_intra_threads", 8)))
     inter = int(os.environ.get("TF_NUM_INTEROP_THREADS", config.get("cpu_inter_threads", 8)))
     try:
@@ -98,7 +102,7 @@ def configure_runtime(config: dict):
     except RuntimeError as e:
         print(f"[WARN] Threading already initialized; skipping set_intra/inter ({e})")
 
-    # GPU VRAM cap (MB). If you set a cap, DO NOT enable memory growth.
+    # GPU VRAM cap
     gpu_limit_mb = int(os.environ.get("GPU_MEMORY_LIMIT_MB", config.get("gpu_memory_limit_mb", 6144)))
     gpus = tf.config.list_physical_devices("GPU")
     if gpus:
@@ -113,7 +117,7 @@ def configure_runtime(config: dict):
     else:
         print("[INFO] No GPU detected; running on CPU.")
 
-    # Optional: mixed precision (off by default)
+    # mixed precision (optional)
     if bool(config.get("use_mixed_precision", False)):
         try:
             from tensorflow.keras import mixed_precision
@@ -128,10 +132,6 @@ def configure_runtime(config: dict):
 ALLOWED_EXTS = (".csv.gz", ".csv", ".gz", ".gv")
 
 def _read_table_any(path: str) -> pd.DataFrame:
-    """
-    Read CSV-like table regardless of extension (.csv, .csv.gz, .gz, .gv).
-    Treats .gv as CSV text. Raises with a helpful message on failure.
-    """
     try:
         if path.endswith(".gz"):
             with gzip.open(path, "rt") as f:
@@ -143,36 +143,23 @@ def _read_table_any(path: str) -> pd.DataFrame:
         raise RuntimeError(f"Failed to read table from {path}: {e}")
 
 def _extract_ber_from_filename(fname: str) -> Optional[int]:
-    """Extract BER from names like ..._BER10.* (returns int or None)."""
     m = re.search(r'BER(\d+)(?=[^/]*$)', fname)
     return int(m.group(1)) if m else None
 
 def _derive_clean_prefixes(noise_name: str) -> List[str]:
-    """
-    Build candidate prefixes for the clean file from a noise filename.
-    Strips extension, '_BERxx' and optional '_uniform'/'_mixed'/'_burst' modifiers,
-    normalizes trailing '.csv' variants.
-    """
-    # strip one of the known extensions
     root = re.sub(r'\.(csv\.gz|csv|gz|gv)$', '', noise_name)
-
-    # drop _BERxx and anything after
     root_no_ber = re.sub(r'_BER\d+.*$', '', root)
-
-    # normalize modifiers to .csv where applicable (add 'burst' here)
     demod = re.sub(r'(?:\.csv)?_(uniform|mixed|burst)$', '.csv', root_no_ber)
 
-    prefixes = []
-    prefixes.append(root_no_ber)            # e.g., ..._1600.csv_burst
+    prefixes = [root_no_ber]
     if demod != root_no_ber:
-        prefixes.append(demod)              # e.g., ..._1600.csv
+        prefixes.append(demod)
     if demod.endswith(".csv"):
-        prefixes.append(demod[:-4])         # e.g., ..._1600
+        prefixes.append(demod[:-4])
     conservative = re.sub(r'(\.csv)?(_uniform|_mixed|_burst)?$', '', root_no_ber)
     if conservative not in prefixes:
         prefixes.append(conservative)
 
-    # de-dup keep order
     seen, out = set(), []
     for p in prefixes:
         if p not in seen:
@@ -180,7 +167,6 @@ def _derive_clean_prefixes(noise_name: str) -> List[str]:
     return out
 
 def _pick_best_by_ext(matches: List[str]) -> str:
-    """Prefer .csv.gz > .gz > .csv > .gv when multiple clean matches exist."""
     priority = {".csv.gz": 0, ".gz": 1, ".csv": 2, ".gv": 3}
     def score(name: str) -> int:
         for ext, pr in priority.items():
@@ -190,27 +176,21 @@ def _pick_best_by_ext(matches: List[str]) -> str:
     return sorted(matches, key=score)[0]
 
 def _find_clean_counterpart(clean_dir: str, noise_name: str) -> str:
-    """
-    Locate the clean file corresponding to a noise file by trying multiple prefixes.
-    """
     candidates = os.listdir(clean_dir)
     prefixes = _derive_clean_prefixes(noise_name)
 
-    # 1) Try only allowed extensions
     for pref in prefixes:
         matches = [f for f in candidates if f.startswith(pref) and f.endswith(ALLOWED_EXTS)]
         if matches:
             best = _pick_best_by_ext(matches)
             return os.path.join(clean_dir, best)
 
-    # 2) Fall back to ANY extension that startswith the prefix
     for pref in prefixes:
         matches = [f for f in candidates if f.startswith(pref)]
         if matches:
             best = _pick_best_by_ext(matches)
             return os.path.join(clean_dir, best)
 
-    # 3) Helpful error: show a few nearby names
     stem = re.sub(r'\.(csv\.gz|csv|gz|gv)$', '', noise_name)
     stem = re.sub(r'_BER\d+.*$', '', stem)
     nearby = [f for f in candidates if stem in f]
@@ -221,15 +201,6 @@ def _find_clean_counterpart(clean_dir: str, noise_name: str) -> str:
     )
 
 def load_one_pair(clean_dir, noise_dir, ber_limit, receptive_field, ber_exact=None):
-    """
-    Load a single (noisy, clean) pair, preprocess to tensors.
-
-    Supports noise filenames like <event>_..._BER<percent>.(gv|csv|csv.gz|gz).
-    If ber_exact is provided (e.g., 10/20/30/40), tries exact; if not present:
-      fallback 1: largest BER ≤ target; if none,
-      fallback 2: nearest BER overall.
-    """
-    # Path guards (fail fast)
     for p in (clean_dir, noise_dir):
         if not os.path.isdir(p):
             raise FileNotFoundError(f"[CONFIG] Missing directory: {p}")
@@ -237,7 +208,6 @@ def load_one_pair(clean_dir, noise_dir, ber_limit, receptive_field, ber_exact=No
     files = [f for f in os.listdir(noise_dir) if f.endswith(ALLOWED_EXTS)]
     avail = [(f, _extract_ber_from_filename(f)) for f in files]
     avail = [(f, b) for (f, b) in avail if b is not None]
-
     if not avail:
         raise FileNotFoundError(
             f"No files with a BER token found in {noise_dir}. "
@@ -249,8 +219,7 @@ def load_one_pair(clean_dir, noise_dir, ber_limit, receptive_field, ber_exact=No
         target = int(ber_exact)
         exact = [f for (f, b) in avail if b == target]
         if exact:
-            valid = exact
-            picked_desc = f"=={target}"
+            valid = exact; picked_desc = f"=={target}"
         else:
             leq = [(f, b) for (f, b) in avail if b <= target]
             if leq:
@@ -275,18 +244,15 @@ def load_one_pair(clean_dir, noise_dir, ber_limit, receptive_field, ber_exact=No
         raise FileNotFoundError(f"No noise files matching BER {picked_desc or 'criteria'} found in {noise_dir}.")
 
     chosen = random.choice(valid)
-
     print(f"[INFO] Selected noise file: {chosen} (mode {picked_desc})")
 
     noisy_path = os.path.join(noise_dir, chosen)
     noisy_df = _read_table_any(noisy_path)
 
-    # find paired clean by smart prefixing
     clean_path = _find_clean_counterpart(clean_dir, chosen)
     print(f"[INFO] Paired clean file: {os.path.basename(clean_path)}")
     clean_df = _read_table_any(clean_path)
 
-    # Convert to tensors (X noisy windows, Y clean windows)
     X, y_bits_flat = reformat_lat_only_bitmaps(noisy_df, clean_df, receptive_field)
     y_bits_df = pd.DataFrame(y_bits_flat.numpy(), columns=[f"bit_{i}" for i in range(32)])
     Y = create_rolling_tensor(y_bits_df, receptive_field)
@@ -300,14 +266,6 @@ def save_plot(path):
 # Superwindow packing & shapes
 # ----------------------------
 def _maybe_pack_superwindows(X, Y, input_shape, config, variant: str):
-    """
-    Optionally pack (X,Y) windows into superwindows.
-
-    Apples-to-apples switch:
-      - If config['use_superwindow_packing'] is True, pack for ALL variants.
-      - Otherwise, pack only if attention is requested.
-    Returns: (X_sw, Y_sw), new_input_shape
-    """
     attn_on   = config.get("use_cross_attention", False) or ("attn" in (variant or "").lower())
     pack_all  = bool(config.get("use_superwindow_packing", False))
     use_pack  = pack_all or attn_on
@@ -322,7 +280,6 @@ def _maybe_pack_superwindows(X, Y, input_shape, config, variant: str):
     label_at = sw_cfg.get("label_mode", "center")
     pad_mode = sw_cfg.get("pad_mode", "drop")
 
-    # Pack superwindows (arrays in, arrays out)
     (X_sw, Y_sw), new_T = pack_superwindows_dataset(
         (X, Y),
         window_len=base_T,
@@ -332,62 +289,36 @@ def _maybe_pack_superwindows(X, Y, input_shape, config, variant: str):
         pad_mode=pad_mode,
     )
 
-    # Stash meta for downstream eval
     config["_sw_meta"] = {
-        "base_T": base_T,
-        "bit_dim": bit_dim,
-        "k": k,
-        "stride": stride,
-        "label_mode": label_at,
-        "pad_mode": pad_mode,
-        "new_T": new_T,
+        "base_T": base_T, "bit_dim": bit_dim, "k": k, "stride": stride,
+        "label_mode": label_at, "pad_mode": pad_mode, "new_T": new_T,
     }
-
     return (X_sw, Y_sw), (new_T, bit_dim)
 
 def _propagate_input_shapes(config: dict, T: int, F: int):
-    """
-    Make sure any likely shape fields reflect the (possibly superwindowed) length.
-    NOTE: Do NOT modify gnn_input_shape here; that is (T-1, 35, 35) and is set
-    after we build the inter-layer adjacency from data.
-    """
     config["receptive_field"] = T
     config["input_shape"] = [T, F]
     if "cnn_input_shape" in config:
         config["cnn_input_shape"] = [T, F]
-
-    # Nested dicts that sometimes carry shapes
     for block in ("model", "encoder", "decoder"):
         if isinstance(config.get(block), dict):
             if "input_shape" in config[block]:
                 config[block]["input_shape"] = [T, F]
             if "cnn_input_shape" in config[block]:
                 config[block]["cnn_input_shape"] = [T, F]
-    # intentionally no writes to *.gnn_input_shape here
+    # gnn_input_shape set later from A
 
 # ----------------------------
 # Feeds & evaluation helpers
 # ----------------------------
 def _make_feed(encoder_model: tf.keras.Model, X, A=None):
-    """
-    Build a feed object matching the encoder's declared input names/order.
-    Supports:
-      - single input ('x_in' or 'inp_bits')
-      - dual inputs ('x_in'/'inp_bits' + 'adj_in'/'inp_adj')
-    """
-    input_tensors = list(encoder_model.inputs) if isinstance(encoder_model.inputs, (list, tuple)) else [encoder_model.inputs]
+    inputs = list(encoder_model.inputs) if isinstance(encoder_model.inputs, (list, tuple)) else [encoder_model.inputs]
     names = []
-    for t in input_tensors:
+    for t in inputs:
         nm = t.name.split(":")[0].split("/")[-1]
         names.append(nm)
 
-    # Map known aliases to actual arrays
-    bag = {
-        "x_in": X,
-        "inp_bits": X,
-        "adj_in": A,
-        "inp_adj": A,
-    }
+    bag = {"x_in": X, "inp_bits": X, "adj_in": A, "inp_adj": A}
 
     if len(names) == 1:
         key = names[0]
@@ -412,45 +343,26 @@ def _adj_cfg_from_config(config: dict) -> AdjacencyConfig:
     )
 
 def _center_indices_for_eval(config: dict) -> Optional[List[int]]:
-    """
-    Return list of time indices for attention superwindow center scoring,
-    or None if using simple window-center evaluation.
-    """
     meta = config.get("_sw_meta", None)
     if meta is None:
         return None
-    base_T = int(meta["base_T"])
-    k      = int(meta["k"])
-    stride = int(meta["stride"])
-    new_T  = int(meta["new_T"])
+    base_T = int(meta["base_T"]); k = int(meta["k"]); stride = int(meta["stride"]); new_T = int(meta["new_T"])
     centers = [j * stride + (base_T // 2) for j in range(k)]
     centers = [c for c in centers if 0 <= c < new_T]
     return centers if centers else None
 
 def _evaluate_rmse_batched(vae: VAE, X, Y, config: dict) -> Tuple[float, np.ndarray, np.ndarray]:
-    """
-    OOM-safe evaluation:
-      - streams predictions in mini-batches
-      - for GNN variants, builds adjacency **per batch**
-      - supports attention center indices if packing is enabled
-    """
     use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
     rf = int(config["receptive_field"])
-    centers = _center_indices_for_eval(config)  # None -> window center
-    bs = int(config.get("eval_batch_size", 128))
-    if bs <= 0:
-        bs = 128
+    centers = _center_indices_for_eval(config)
+    bs = int(config.get("eval_batch_size", 128)) or 128
     N = int(X.shape[0])
 
     if centers is None:
         center_idx = rf // 2
 
-    pred_bits_list = []
-    true_bits_list = []
-
+    pred_bits_list, true_bits_list = [], []
     adjc = _adj_cfg_from_config(config) if use_gnn else None
-
-    # Light note so we can see eval settings in logs
     print(f"[INFO] Eval: streaming in batches of {bs} (use_gnn={use_gnn}, centers={'multi' if centers is not None else 'single'})")
 
     for s in range(0, N, bs):
@@ -474,7 +386,6 @@ def _evaluate_rmse_batched(vae: VAE, X, Y, config: dict) -> Tuple[float, np.ndar
         pred_bits_list.append(y_pred)
         true_bits_list.append(y_true)
 
-        # Best-effort small cleanup each step
         del Xb, Yb, Ab, y_full
         gc.collect()
 
@@ -483,6 +394,10 @@ def _evaluate_rmse_batched(vae: VAE, X, Y, config: dict) -> Tuple[float, np.ndar
 
     pred_float   = tensor_to_float(y_pred_all).numpy()
     target_float = tensor_to_float(y_true_all).numpy()
+
+    if pred_float.shape != target_float.shape:
+        raise ValueError(f"Eval shape mismatch: pred={pred_float.shape} target={target_float.shape}")
+
     rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
     return rmse, target_float, pred_float
 
@@ -496,10 +411,6 @@ def _idx_take(arr, idx):
     return arr[idx]
 
 def _train_val_split(X, Y, A, val_split: float, seed: int):
-    """
-    Deterministic sample split across X/Y/(optional)A by first axis.
-    Returns (X_tr, Y_tr, A_tr), (X_va, Y_va, A_va)
-    """
     n = int(X.shape[0])
     val_n = max(1, int(round(n * float(val_split)))) if n > 0 else 0
     rng = np.random.RandomState(int(seed))
@@ -513,73 +424,87 @@ def _train_val_split(X, Y, A, val_split: float, seed: int):
     return (X_tr, Y_tr, A_tr), (X_va, Y_va, A_va)
 
 # ----------------------------
-# Optimizer factory (fair LR)
+# Optimizer
 # ----------------------------
 def _make_optimizer(config: dict, use_attn: bool):
     lr = float(config.get("learning_rate", 1e-3))
     clipnorm = float(config.get("clipnorm", 1.0))
-
     opt = None
     wd = float(config.get("weight_decay", 1e-4))
     for path in ("AdamW", "experimental.AdamW", "legacy.Adam"):
         try:
             if path == "AdamW":
-                opt = tf.keras.optimizers.AdamW(learning_rate=lr, weight_decay=wd, clipnorm=clipnorm)
-                break
+                opt = tf.keras.optimizers.AdamW(learning_rate=lr, weight_decay=wd, clipnorm=clipnorm); break
             elif path == "experimental.AdamW":
-                opt = tf.keras.optimizers.experimental.AdamW(learning_rate=lr, weight_decay=wd, clipnorm=clipnorm)
-                break
+                opt = tf.keras.optimizers.experimental.AdamW(learning_rate=lr, weight_decay=wd, clipnorm=clipnorm); break
             elif path == "legacy.Adam":
-                opt = tf.keras.optimizers.legacy.Adam(learning_rate=lr, clipnorm=clipnorm)
-                break
+                opt = tf.keras.optimizers.legacy.Adam(learning_rate=lr, clipnorm=clipnorm); break
         except Exception:
             continue
-
     if opt is None:
         opt = tf.keras.optimizers.Adam(learning_rate=lr, clipnorm=clipnorm)
-
     return opt
 
 # ----------------------------
-# Training / Eval
+# Saving helpers
 # ----------------------------
-def _save_models_safely(vae: VAE, out_dir: str):
+def _write_config_snapshot(out_dir: str, config: dict):
     """
-    Save encoder/decoder without cloning. Prefer .keras + traces; fallback to JSON+H5.
+    Persist resolved config and environment meta for future reloads.
     """
     model_dir = os.path.join(out_dir, "model")
     ensure_dirs(model_dir)
-    enc_path = os.path.join(model_dir, "encoder.keras")
-    dec_path = os.path.join(model_dir, "decoder.keras")
 
+    cfg = copy.deepcopy(config)
+    cfg_path = os.path.join(out_dir, "config_resolved.json")
+    with open(cfg_path, "w") as f:
+        json.dump(cfg, f, indent=2)
+
+    meta = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "python": platform.python_version(),
+        "tensorflow": tf.__version__,
+        "keras": getattr(tf.keras, "__version__", "tf.keras"),
+        "save_format": [".keras", ".weights.h5"],
+    }
+    with open(os.path.join(out_dir, "bundle.meta.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+
+    return cfg_path
+
+def _save_models_safely(vae: VAE, out_dir: str):
+    """
+    Save encoder/decoder to both .keras (with traces) and weights.h5 (fallback).
+    """
+    model_dir = os.path.join(out_dir, "model")
+    ensure_dirs(model_dir)
+    enc_keras = os.path.join(model_dir, "encoder.keras")
+    dec_keras = os.path.join(model_dir, "decoder.keras")
+    enc_w = os.path.join(model_dir, "encoder.weights.h5")
+    dec_w = os.path.join(model_dir, "decoder.weights.h5")
+
+    # 1) Try modern .keras with traces
     try:
-        vae.encoder.save(enc_path, save_traces=True, include_optimizer=False)
-        vae.decoder.save(dec_path, save_traces=True, include_optimizer=False)
-        print(f"[SAVED] {enc_path}")
-        print(f"[SAVED] {dec_path}")
+        vae.encoder.save(enc_keras, save_traces=True, include_optimizer=False)
+        vae.decoder.save(dec_keras, save_traces=True, include_optimizer=False)
+        print(f"[SAVED] {enc_keras}")
+        print(f"[SAVED] {dec_keras}")
     except Exception as e:
-        print(f"[WARN] .keras save failed ({e}); writing JSON+weights fallback.")
-        try:
-            with open(os.path.join(model_dir, "encoder.json"), "w") as f:
-                f.write(vae.encoder.to_json())
-            vae.encoder.save_weights(os.path.join(model_dir, "encoder.weights.h5"))
-            with open(os.path.join(model_dir, "decoder.json"), "w") as f:
-                f.write(vae.decoder.to_json())
-            vae.decoder.save_weights(os.path.join(model_dir, "decoder.weights.h5"))
-            print("[SAVED] encoder/decoder JSON + weights.h5 (fallback)")
-        except Exception as e2:
-            print(f"[ERROR] Fallback JSON+weights save failed: {e2}")
+        print(f"[WARN] .keras save failed ({e}); continuing with weights only.")
 
+    # 2) Always save weights (belt & suspenders)
+    try:
+        vae.encoder.save_weights(enc_w)
+        vae.decoder.save_weights(dec_w)
+        print(f"[SAVED] {enc_w}")
+        print(f"[SAVED] {dec_w}")
+    except Exception as e2:
+        print(f"[ERROR] Saving weights failed: {e2}")
+
+# ----------------------------
+# Curriculum warmup (optional)
+# ----------------------------
 def _maybe_curriculum_warmup(vae: VAE, config: dict, base_feed_builder):
-    """
-    Optional: warm up training across increasing BER stages before main training.
-
-    train_curriculum:
-      enabled: true
-      stages: [10, 20, 30, 40]
-      epochs_per_stage: 2
-      max_train_windows: 128
-    """
     cur = config.get("train_curriculum", {})
     if not bool(cur.get("enabled", False)):
         return
@@ -612,18 +537,14 @@ def _maybe_curriculum_warmup(vae: VAE, config: dict, base_feed_builder):
             A = build_interlayer_adjacency(Xc, cfg=_adj_cfg_from_config(config))
 
         feed = base_feed_builder(vae.encoder, Xc, A)
-        vae.fit(
-            feed, Yc,
-            validation_data=None,
-            batch_size=config["batch_size"],
-            epochs=ep_per,
-            verbose=1,
-            shuffle=True,
-        )
+        vae.fit(feed, Yc, validation_data=None,
+                batch_size=config["batch_size"], epochs=ep_per, verbose=1, shuffle=True)
         print(f"[INFO] Curriculum stage BER {stage_ber}: completed {ep_per} epochs.")
 
+# ----------------------------
+# Training / Eval
+# ----------------------------
 def train_one(config, out_dir) -> Tuple[float, VAE]:
-    # Configure runtime BEFORE any tf tensors/models are created
     configure_runtime(config)
 
     # Defaults
@@ -631,7 +552,7 @@ def train_one(config, out_dir) -> Tuple[float, VAE]:
     config.setdefault("use_superwindow_packing", False)
     config.setdefault("val_split", 0.2)
     config.setdefault("seed", 1337)
-    config.setdefault("eval_batch_size", 128)   # NEW: streaming eval batch size
+    config.setdefault("eval_batch_size", 128)
 
     # Set seeds
     set_seeds(config.get("seed", 1337))
@@ -641,7 +562,6 @@ def train_one(config, out_dir) -> Tuple[float, VAE]:
     noise_dir = config["data"]["noise_dir"]
     ber_limit = config["ber_limit"]
     rf = config["receptive_field"]
-
     ber_exact = config.get("_ber_exact", None)
 
     mode_str = f"ber=={ber_exact}" if ber_exact is not None else f"ber≤{ber_limit}"
@@ -649,30 +569,22 @@ def train_one(config, out_dir) -> Tuple[float, VAE]:
 
     X, Y, y_bits_flat = load_one_pair(clean_dir, noise_dir, ber_limit, rf, ber_exact=ber_exact)
 
-    # Optional cap to keep runs light/robust (edit in base.yaml)
+    # Optional cap
     max_windows = int(config.get("max_train_windows", 256))
     orig_n = int(X.shape[0])
     if orig_n > max_windows:
-        X = X[:max_windows]
-        Y = Y[:max_windows]
-        y_bits_flat = y_bits_flat[:max_windows]
+        X = X[:max_windows]; Y = Y[:max_windows]; y_bits_flat = y_bits_flat[:max_windows]
         print(f"[INFO] Window cap applied: {max_windows} (from {orig_n})")
 
-    # ----------------------------
-    # PACK FIRST (if attention or global), then adjust shapes
-    # ----------------------------
+    # Superwindow packing first
     var = variant_name(config["model_type"])
-    (X, Y), new_input_shape = _maybe_pack_superwindows(
-        X, Y, input_shape=(rf, 32), config=config, variant=var
-    )
+    (X, Y), new_input_shape = _maybe_pack_superwindows(X, Y, input_shape=(rf, 32), config=config, variant=var)
     new_T, bit_dim = int(new_input_shape[0]), int(new_input_shape[1])
     if new_T != rf:
         _propagate_input_shapes(config, new_T, bit_dim)
         rf = new_T
 
-    # ----------------------------
-    # Build adjacency on the FINAL (possibly packed) X
-    # ----------------------------
+    # Build adjacency on final X
     use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
     A = None
     if use_gnn:
@@ -682,9 +594,7 @@ def train_one(config, out_dir) -> Tuple[float, VAE]:
         enc_cfg["gnn_input_shape"] = list(A.shape[1:])
         print(f"[INFO] encoder.gnn_input_shape set to {enc_cfg['gnn_input_shape']}")
 
-    # ----------------------------
-    # Train/Val split (on packed arrays so val can't disappear)
-    # ----------------------------
+    # Train/Val split
     val_split = float(config.get("val_split", 0.2))
     seed = int(config.get("seed", 1337))
     (X_tr, Y_tr, A_tr), (X_va, Y_va, A_va) = _train_val_split(X, Y, A, val_split, seed)
@@ -698,10 +608,13 @@ def train_one(config, out_dir) -> Tuple[float, VAE]:
     opt = _make_optimizer(config, use_attn=use_attn)
     vae.compile(optimizer=opt)
 
+    # Save resolved config + env meta early
+    _write_config_snapshot(out_dir, config)
+
     # Curriculum warmup (optional)
     _maybe_curriculum_warmup(vae, config, _make_feed)
 
-    # Build the correct feeds for this encoder
+    # Feeds
     train_inputs = _make_feed(vae.encoder, X_tr, A_tr)
     has_val = n_va > 0
     val_inputs = _make_feed(vae.encoder, X_va, A_va) if has_val else None
@@ -721,22 +634,15 @@ def train_one(config, out_dir) -> Tuple[float, VAE]:
         gate_names = []
 
     cbs = build_callbacks(
-        run_dir=run_dir,
-        monitor=monitor,
-        mode=mode,
-        patience=patience,
-        save_best=True,
-        tensorboard=True,
-        log_lr=True,
-        gate_names=gate_names,
+        run_dir=run_dir, monitor=monitor, mode=mode, patience=patience,
+        save_best=True, tensorboard=True, log_lr=True, gate_names=gate_names,
     )
 
     lp_cfg = config.get("lr_plateau", {})
     if bool(lp_cfg.get("enabled", True)):
         cbs.append(
             tf.keras.callbacks.ReduceLROnPlateau(
-                monitor=monitor,
-                mode=mode,
+                monitor=monitor, mode=mode,
                 factor=float(lp_cfg.get("factor", 0.5)),
                 patience=int(lp_cfg.get("patience", 1)),
                 min_lr=float(lp_cfg.get("min_lr", 1e-5)),
@@ -755,16 +661,14 @@ def train_one(config, out_dir) -> Tuple[float, VAE]:
         shuffle=True,
     )
 
-    # Save encoder/decoder (no cloning)
+    # Save models
     _save_models_safely(vae, out_dir)
 
-    # ----------------------------
-    # Evaluate RMSE (prefer validation, otherwise train) — batched
-    # ----------------------------
-    X_eval, Y_eval, _ = (X_va, Y_va, A_va) if has_val else (X_tr, Y_tr, A_tr)
+    # Evaluate RMSE (prefer validation)
+    X_eval, Y_eval = (X_va, Y_va) if has_val else (X_tr, Y_tr)
     rmse, target_float, pred_float = _evaluate_rmse_batched(vae, X_eval, Y_eval, config)
 
-    # Plot & save
+    # Plot
     plots_dir = os.path.join(out_dir, "plots")
     ensure_dirs(plots_dir)
     plot_scatter_time_series(target_float, pred_float, label="Latitude")
@@ -772,14 +676,10 @@ def train_one(config, out_dir) -> Tuple[float, VAE]:
 
     # Cleanup
     del X, Y, y_bits_flat, history, X_tr, Y_tr
-    if X_va is not None:
-        del X_va, Y_va
-    if A is not None:
-        del A
-    if A_tr is not None:
-        del A_tr
-    if A_va is not None:
-        del A_va
+    if X_va is not None: del X_va, Y_va
+    if A is not None: del A
+    if A_tr is not None: del A_tr
+    if A_va is not None: del A_va
     gc.collect()
 
     return rmse, vae
@@ -789,12 +689,6 @@ def train_one(config, out_dir) -> Tuple[float, VAE]:
 # ----------------------------
 def _benchmark_variant(vae: VAE, config: dict, out_dir: str, variant: str,
                        bers: List[int] = [10, 20, 30, 40], reps: int = 5):
-    """
-    Evaluate a trained VAE over randomly sampled files at requested BERs.
-    Writes CSV/JSON summary in <out_dir>/benchmarks/.
-
-    **OOM-safe**: uses batched eval and builds adjacency per-batch.
-    """
     clean_dir = config["data"]["clean_dir"]
     noise_dir = config["data"]["noise_dir"]
     rf = int(config["receptive_field"])
@@ -803,43 +697,26 @@ def _benchmark_variant(vae: VAE, config: dict, out_dir: str, variant: str,
     max_eval_windows = config.get("max_eval_windows", None)
 
     for ber in bers:
-        rmses = []
-        ok, fail = 0, 0
+        rmses = []; ok = 0; fail = 0
         for r in range(1, reps + 1):
             try:
                 Xb, Yb, _ = load_one_pair(clean_dir, noise_dir, config["ber_limit"], rf, ber_exact=ber)
-
-                # Optional cap to avoid very long files in eval
                 if max_eval_windows is not None and int(Xb.shape[0]) > int(max_eval_windows):
                     Xb, Yb = Xb[:int(max_eval_windows)], Yb[:int(max_eval_windows)]
                     print(f"[INFO] Eval cap applied at BER {ber} rep {r}: {int(max_eval_windows)} windows")
 
-                # Respect superwindow packing like training
                 (Xb, Yb), _ = _maybe_pack_superwindows(Xb, Yb, input_shape=(rf, 32), config=config, variant=variant)
-
-                # OOM-safe batched evaluation (adjacency built per-batch if needed)
                 rmse_b, _, _ = _evaluate_rmse_batched(vae, Xb, Yb, config)
-                rmses.append(rmse_b)
-                ok += 1
+                rmses.append(rmse_b); ok += 1
             except Exception as e:
                 fail += 1
                 print(f"[WARN] Eval failure at BER {ber} rep {r}: {e}")
 
-        if rmses:
-            rmse_mean = float(np.mean(rmses))
-            rmse_std  = float(np.std(rmses))
-        else:
-            rmse_mean = float("nan")
-            rmse_std  = float("nan")
-
+        rmse_mean = float(np.mean(rmses)) if rmses else float("nan")
+        rmse_std  = float(np.std(rmses)) if rmses else float("nan")
         rows.append({
-            "variant": variant,
-            "ber": ber,
-            "reps_requested": reps,
-            "reps_ok": ok,
-            "reps_failed": fail,
-            "rmse_mean": rmse_mean,
-            "rmse_std": rmse_std,
+            "variant": variant, "ber": ber, "reps_requested": reps,
+            "reps_ok": ok, "reps_failed": fail, "rmse_mean": rmse_mean, "rmse_std": rmse_std,
         })
 
     print("\n=== Exp1 Evaluation Benchmark (No Retraining) ===")
@@ -882,10 +759,8 @@ def main():
     parser.add_argument("--ber_limit", type=int, help="Override ber_limit (≤ selection)")
     parser.add_argument("--ber_exact", type=int, help="Use exactly this BER% file (tries exact, then ≤, then nearest)")
     # Apples-to-oranges flags (attention-only longer context)
-    parser.add_argument("--ao_k", type=int,
-                        help="Apples-to-oranges: number of superwindows for ATTENTION variants only")
-    parser.add_argument("--ao_stride", type=int,
-                        help="Apples-to-oranges: stride between windows (default = base receptive field)")
+    parser.add_argument("--ao_k", type=int, help="AoO: number of superwindows for ATTENTION variants only")
+    parser.add_argument("--ao_stride", type=int, help="AoO: stride between windows (default = base receptive field)")
     # Benchmark controls
     parser.add_argument("--bench_reps", type=int, default=5, help="Benchmark repetitions per BER")
     parser.add_argument("--bench_bers", type=int, nargs="*", default=[10,20,30,40], help="BERs to test in benchmark")
@@ -902,7 +777,7 @@ def main():
     var_cfg = load_yaml(args.config)
     config = deep_update(base_cfg, var_cfg)
 
-    # Apply CLI overrides if provided
+    # Apply CLI overrides
     if args.epochs is not None: config["epochs"] = args.epochs
     if args.batch_size is not None: config["batch_size"] = args.batch_size
     if args.model_type is not None: config["model_type"] = args.model_type

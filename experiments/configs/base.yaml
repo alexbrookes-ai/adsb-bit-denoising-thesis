@@ -26,17 +26,46 @@ paths:
   out_root: results/exp1        # main results directory
 
 data:
-  clean_dir: data/Clean_LLA     # adjust to your FS
-  noise_dir: data/Test          # adjust to your FS
+  clean_dir: data/Clean_LLA
+  train_noise_dir: data/Train_Validation   # USED FOR TRAINING
+  test_noise_dir:  data/Test               # USED FOR EVAL/BENCHMARK
+  noise_dir:       data/Train_Validation   # legacy fallback for older code
 
-max_train_windows: 256          # raise to 512/1024 once stable
-gpu_memory_limit_mb: 6144       # 4096/6144/8192 depending on headroom
-use_mixed_precision: false      # set true if you want FP16 on GPU
+# Splits & batching
+val_split: 0.2
+eval_batch_size: 128
+max_train_windows: 256
+max_eval_windows: 1024   # cap per eval file during benchmarks (optional)
+
+# Runtime
+gpu_memory_limit_mb: 6144  # 4096/6144/8192 depending on headroom
+use_mixed_precision: false # set true if you want FP16 on GPU
 cpu_intra_threads: 8
 cpu_inter_threads: 8
+
+# Training curriculum (epoch-wise random file reload; low → high BER)
+train_curriculum:
+  enabled: true
+  per_epoch: true          # reload a new random file each epoch
+  mode: stair              # "stair" or "linear"
+  stages: [10, 20, 30]     # target BERs by stage (capped by ber_limit)
+  epochs_per_stage: 1
+  start_ber: 10            # used if mode="linear"
+  end_ber: 30              # used if mode="linear"
+
+# Optimization monitors
+monitor: val_loss
+monitor_mode: min
+early_stop_patience: 10
+lr_plateau:
+  enabled: true
+  factor: 0.5
+  patience: 1
+  min_lr: 1.0e-5
 
 # Optional adjacency defaults (safe to omit; we auto-configure)
 # adjacency:
 #   bit_order: msb_first
 #   add_identity_for_unchanged: true
 #   bucket_persistence: 1.0
+# adjacency_dtype: float32

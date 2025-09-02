@@ -7,9 +7,10 @@
 #      • pulls k/stride from <out_root>/<variant>/config_resolved.json when present
 #      • else uses values from exp1_*_attn.yaml if present
 #      • else enables safe defaults (k=3, stride=receptive_field) and warns
-#  - Adds AoA support by registering models.attn.CrossAttentionBlock
+#  - Adds AoA support by registering models.attn.CrossAttentionBlock (with fallback
+#    to models.transformer_layers.CrossAttentionBlock if models.attn is absent)
 #  - Chooses latent rank to match decoder BEFORE first call (prevents bad build)
-#  - Crops/pads eval time length to the encoder's fixed T
+#  - Crops/pads eval time length to the encoder's fixed T (robustly obtains T)
 #  - Registers missing Lambda helper '_ensure_3d' (and aliases) for Keras 3
 #  - Registers models.registry (SinePositionalEncoding) + lambda_ops for Keras 3
 #  - Adds weights-fallback if .keras fails (rebuild from config_resolved.json)
@@ -17,6 +18,8 @@
 #    (fixes "layer was never built" for attn FF/LayerNorm sublayers)
 #  - FIX: properly unflatten time when decoder output is 2D (no more pred=B*T)
 #  - Keeps streamed evaluation + per-batch adjacency
+#  - **Uses data.test_noise_dir for evaluation** (falls back to data.noise_dir)
+#  - NEW: If superwindow-packed length != encoder T, repack safely (k=1, stride=T)
 # ----------------------------------------------------------------------
 
 import os, sys, re, json, glob, argparse, random
@@ -105,7 +108,7 @@ def _force_register_repo_layers():
         "models.transformer_layers",
         "models.layers",
         "models.fusion",
-        "models.attn",               # <-- AoA / CrossAttentionBlock
+        "models.attn",               # <-- AoA / CrossAttentionBlock (may not exist)
         "models.vae_model",
         "models.vae_builder",
     ]:
@@ -133,7 +136,10 @@ def _custom_objects() -> dict:
     _maybe_register(co, "GraphTemporalConv", "models.gnn", "GraphTemporalConv")
     _maybe_register(co, "GNNBlock", "models.gnn", "GNNBlock")
     _maybe_register(co, "GatedFusion", "models.fusion", "GatedFusion")
-    _maybe_register(co, "CrossAttentionBlock", "models.attn", "CrossAttentionBlock")  # <-- AoA
+    # Primary path
+    _maybe_register(co, "CrossAttentionBlock", "models.attn", "CrossAttentionBlock")
+    # Fallback path if models.attn does not exist
+    _maybe_register(co, "CrossAttentionBlock", "models.transformer_layers", "CrossAttentionBlock")
     _maybe_register(co, "LocalSelfAttention1D", "models.gnn", "LocalSelfAttention1D")
     _maybe_register(co, "LocalCrossAttention1D", "models.gnn", "LocalCrossAttention1D")
     try:
@@ -260,6 +266,7 @@ def discover_variants(out_root: str, include_suffixed: bool) -> List[str]:
 # ----------------------------
 # Adjacency helpers
 # ----------------------------
+
 def _adj_cfg_from_config(config: dict) -> AdjacencyConfig:
     adj_cfg = config.get("adjacency", {})
     return AdjacencyConfig(
@@ -278,6 +285,7 @@ def maybe_build_adjacency_batch(config: dict, X_np: np.ndarray):
 # ----------------------------
 # Shape adapters
 # ----------------------------
+
 def _encoder_expected_T(encoder: keras.Model) -> Optional[int]:
     shp = encoder.input_shape
     if isinstance(shp, (list, tuple)):
@@ -303,6 +311,43 @@ def _pad_or_crop_time(X: np.ndarray, Y: np.ndarray, T_target: int):
     X_pad = np.pad(X, ((0,0),(left,right),(0,0)), mode="edge")
     Y_pad = np.pad(Y, ((0,0),(left,right),(0,0)), mode="edge")
     return X_pad, Y_pad
+
+# ---------- NEW: robust encoder T detection and SW reconciliation ----------
+
+def _all_input_shapes(model: keras.Model):
+    shp = model.input_shape
+    return shp if isinstance(shp, (list, tuple)) else [shp]
+
+def _encoder_expected_T_robust(encoder: keras.Model, rf_fallback: int) -> int:
+    """
+    Try to read time length T from any input whose feature dim looks like 'bits'=32.
+    If unknown (None), force-build once, then try again. Finally fall back to rf.
+    """
+    def _probe() -> Optional[int]:
+        for s in _all_input_shapes(encoder):
+            if not (isinstance(s, (list, tuple)) and len(s) >= 3):
+                continue
+            T, F = s[-2], s[-1]
+            if F == 32 and T is not None:
+                return int(T)
+        # Fallback: any 3D input with known T (avoid adjacency shapes when possible)
+        for s in _all_input_shapes(encoder):
+            if isinstance(s, (list, tuple)) and len(s) >= 3 and s[-2] is not None and s[-2] != 32:
+                return int(s[-2])
+        return None
+
+    T = _probe()
+    if T is None:
+        _call_model_to_build(encoder)  # materialize shapes
+        T = _probe()
+    return int(T) if T is not None else int(rf_fallback)
+
+def _sw_new_T(rf: int, k: int, stride: int) -> int:
+    return int(rf + (max(k,1) - 1) * stride)
+
+# ----------------------------
+# Encoder feed assembly
+# ----------------------------
 
 def _make_encoder_feed(encoder: keras.Model, Xb, Ab):
     # Always pass tensors
@@ -345,6 +390,10 @@ def _make_encoder_feed(encoder: keras.Model, Xb, Ab):
         feed.append(val)
     return feed
 
+# ----------------------------
+# Latent selection & decoder adapters
+# ----------------------------
+
 def _pick_z_from_encoder_outputs(encoder_out):
     if isinstance(encoder_out, dict):
         if "z" in encoder_out: return encoder_out["z"]
@@ -359,6 +408,7 @@ def _pick_z_from_encoder_outputs(encoder_out):
         raise ValueError("Encoder returned a list but no tensor-like outputs.")
     return encoder_out
 
+
 def _decoder_input_rank(decoder: keras.Model) -> int:
     ins = decoder.inputs
     if not isinstance(ins, (list, tuple)):
@@ -370,6 +420,7 @@ def _decoder_input_rank(decoder: keras.Model) -> int:
         return 2
 
 # ---------- FIXED: robust unflatten / normalization ----------
+
 def _decode_sequence(decoder: keras.Model, z, expected_T: int, out_bits: int):
     """
     Normalize decoder outputs to (N, T, out_bits).
@@ -475,6 +526,7 @@ def _decode_sequence(decoder: keras.Model, z, expected_T: int, out_bits: int):
 # ----------------------------
 # RMSE helpers
 # ----------------------------
+
 def _center_indices_from_meta(meta: Optional[dict]) -> Optional[List[int]]:
     if not meta:
         return None
@@ -482,6 +534,7 @@ def _center_indices_from_meta(meta: Optional[dict]) -> Optional[List[int]]:
     centers = [j * stride + (base_T // 2) for j in range(k)]
     centers = [c for c in centers if 0 <= c < new_T]
     return centers if centers else None
+
 
 def _rmse_streaming(encoder: keras.Model, decoder: keras.Model, X: np.ndarray, Y: np.ndarray,
                     config: dict, batch_size: int) -> float:
@@ -543,6 +596,7 @@ def _rmse_streaming(encoder: keras.Model, decoder: keras.Model, X: np.ndarray, Y
 # ----------------------------
 # Superwindow enforcement helpers
 # ----------------------------
+
 def _read_run_dir_superwindow(out_root: str, var_label: str):
     """Return (use_sw, sw_dict, source_path|None) from run_dir/config_resolved.json if present."""
     cfg_path = os.path.join(out_root, var_label, "config_resolved.json")
@@ -574,23 +628,18 @@ def _ensure_superwindow_for_attention(cfg: dict, base_variant: str, var_label: s
     stride = sw_cfg.get("stride", None)
 
     # 3) If anything is still missing, enable safe defaults and warn.
-    changed = False
     if not cfg.get("use_superwindow_packing", False):
         cfg["use_superwindow_packing"] = True
-        changed = True
     if k is None or stride is None:
         rf = int(cfg.get("receptive_field", 33))
         cfg.setdefault("attn_superwindow", {})
         cfg["attn_superwindow"].setdefault("num_windows", 3)
         cfg["attn_superwindow"].setdefault("stride", rf)
-        changed = True
-        print(f"[WARN] Attention variant {var_label} had no superwindow config; "
-              f"enabled defaults k={cfg['attn_superwindow']['num_windows']} "
-              f"stride={cfg['attn_superwindow']['stride']} (source=defaults)")
+        print(f"[WARN] Attention variant {var_label} had no superwindow config; enabled defaults "
+              f"k={cfg['attn_superwindow']['num_windows']} stride={cfg['attn_superwindow']['stride']} (source=defaults)")
         return "defaults", None
 
     if src and cfg.get("use_superwindow_packing", False):
-        # Will print precise centers later once _sw_meta is produced
         print(f"[INFO] Superwindow parameters for {var_label} sourced from run_dir: {src} "
               f"(k={k} stride={stride})")
         return "run_dir", src
@@ -599,12 +648,14 @@ def _ensure_superwindow_for_attention(cfg: dict, base_variant: str, var_label: s
 # ----------------------------
 # Config loaders
 # ----------------------------
+
 def load_variant_config(config_dir: str, base_variant: str) -> dict:
     base_path = os.path.join(config_dir, "base.yaml")
     var_path  = os.path.join(config_dir, f"exp1_{base_variant}.yaml")
     base_cfg = load_yaml(base_path)
     var_cfg  = load_yaml(var_path)
     return deep_update(base_cfg, var_cfg)
+
 
 def apply_suffix_into_config(cfg: dict, base_variant: str, k: Optional[int], stride: Optional[int]):
     cfg["model_type"] = base_variant
@@ -614,6 +665,7 @@ def apply_suffix_into_config(cfg: dict, base_variant: str, k: Optional[int], str
         sw["stride"] = int(stride)
         cfg["use_superwindow_packing"] = True
 
+
 def variant_model_paths(out_root: str, var_label: str):
     model_dir = os.path.join(out_root, var_label, "model")
     return os.path.join(model_dir, "encoder.keras"), os.path.join(model_dir, "decoder.keras")
@@ -621,6 +673,7 @@ def variant_model_paths(out_root: str, var_label: str):
 # ----------------------------
 # Evaluate a single variant across BER
 # ----------------------------
+
 def evaluate_variant_on_ber(var_label: str, cfg: dict, out_root: str, ber: int, reps: int,
                             eval_batch_size: int, max_eval_windows: Optional[int] = None):
     errors, rmses = [], []
@@ -632,22 +685,27 @@ def evaluate_variant_on_ber(var_label: str, cfg: dict, out_root: str, ber: int, 
         errors.append(err)
         return [], errors
 
-    clean_dir = cfg["data"]["clean_dir"]; noise_dir = cfg["data"]["noise_dir"]
+    clean_dir = cfg["data"]["clean_dir"]
+    # Prefer test_noise_dir, fall back to noise_dir
+    noise_dir = cfg["data"].get("test_noise_dir", cfg["data"].get("noise_dir"))
     rf = int(cfg["receptive_field"])
-    enc_T = _encoder_expected_T(encoder)
 
     printed_sw_info = False
 
+    # >>> Get encoder T robustly (build if needed; fallback to rf)
+    enc_T = _encoder_expected_T_robust(encoder, rf_fallback=rf)
+
     for r in range(reps):
         try:
-            X, Y, _ = load_one_pair(clean_dir, noise_dir, cfg["ber_limit"], rf, ber_exact=int(ber))
+            X_raw, Y_raw, _ = load_one_pair(clean_dir, noise_dir, cfg["ber_limit"], rf, ber_exact=int(ber))
 
-            if max_eval_windows is not None and int(X.shape[0]) > int(max_eval_windows):
-                X = X[:int(max_eval_windows)]; Y = Y[:int(max_eval_windows)]
+            if max_eval_windows is not None and int(X_raw.shape[0]) > int(max_eval_windows):
+                X_raw = X_raw[:int(max_eval_windows)]; Y_raw = Y_raw[:int(max_eval_windows)]
                 print(f"[INFO] Eval cap applied at BER {ber} rep {r+1}: {int(max_eval_windows)} windows")
 
+            # First pack using current cfg (may create new_T != enc_T)
             (X_sw, Y_sw), _new_input_shape = _maybe_pack_superwindows(
-                X, Y, input_shape=(rf, 32), config=cfg, variant=variant_name(cfg["model_type"])
+                X_raw, Y_raw, input_shape=(rf, 32), config=cfg, variant=variant_name(cfg["model_type"])
             )
 
             # One-time SW info print (after _maybe_pack_superwindows populates _sw_meta)
@@ -663,7 +721,29 @@ def evaluate_variant_on_ber(var_label: str, cfg: dict, out_root: str, ber: int, 
                           f"Check attn_superwindow settings.")
                 printed_sw_info = True
 
-            if enc_T is not None:
+            # If SW-packed length doesn't match encoder T, repack neuter-SW (k=1, stride=enc_T)
+            k_cfg = int(cfg.get("attn_superwindow", {}).get("num_windows", 1))
+            stride_cfg = int(cfg.get("attn_superwindow", {}).get("stride", rf))
+            new_T = _sw_new_T(rf, k_cfg, stride_cfg) if cfg.get("use_superwindow_packing", False) else rf
+            if cfg.get("use_superwindow_packing", False) and int(X_sw.shape[1]) != enc_T:
+                print(f"[WARN] {var_label}: superwindow new_T={new_T} != encoder T={enc_T}; "
+                      f"forcing k=1, stride={enc_T} to match.")
+                cfg.setdefault("attn_superwindow", {})
+                cfg["attn_superwindow"]["num_windows"] = 1
+                cfg["attn_superwindow"]["stride"] = int(enc_T)
+                (X_sw, Y_sw), _ = _maybe_pack_superwindows(
+                    X_raw, Y_raw, input_shape=(rf, 32), config=cfg, variant=variant_name(cfg["model_type"])  # repack from raw
+                )
+                # After repack, cfg['_sw_meta'] reflects new centers
+                meta = cfg.get("_sw_meta", None)
+                if meta:
+                    centers = _center_indices_from_meta(meta) or []
+                    print(f"[INFO] Superwindow (adjusted) for {var_label}: "
+                          f"k={meta.get('k')} stride={meta.get('stride')} "
+                          f"(new_T={meta.get('new_T')}) centers={centers}")
+
+            # As a last resort, crop/pad to enc_T
+            if int(X_sw.shape[1]) != enc_T:
                 X_sw, Y_sw = _pad_or_crop_time(X_sw, Y_sw, enc_T)
 
             rmse = _rmse_streaming(encoder, decoder, X_sw, Y_sw, cfg, batch_size=eval_batch_size)
@@ -680,6 +760,7 @@ def evaluate_variant_on_ber(var_label: str, cfg: dict, out_root: str, ber: int, 
 # ----------------------------
 # Output table & files
 # ----------------------------
+
 def summarize_results(rows: List[dict]) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame(columns=["variant","ber","reps_requested","reps_ok","reps_failed","rmse_mean","rmse_std"])
@@ -688,6 +769,7 @@ def summarize_results(rows: List[dict]) -> pd.DataFrame:
     for c in cols:
         if c not in df.columns: df[c] = np.nan
     return df[cols]
+
 
 def write_outputs(df: pd.DataFrame):
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -704,6 +786,7 @@ def write_outputs(df: pd.DataFrame):
 # ----------------------------
 # Main
 # ----------------------------
+
 def main():
     parser = argparse.ArgumentParser(description="Experiment 1 – Evaluation Benchmark (No Retraining)")
     parser.add_argument("--config_dir", default=os.path.join("experiments","configs"),
@@ -753,7 +836,7 @@ def main():
         apply_suffix_into_config(cfg, base_variant, k, stride)
 
         # Ensure SW is ON for attention variants; prefer run_dir config for k/stride
-        sw_src, _ = _ensure_superwindow_for_attention(cfg, base_variant, var_label, out_root)
+        _ensure_superwindow_for_attention(cfg, base_variant, var_label, out_root)
 
         for ber in args.bers:
             rmses, errors = evaluate_variant_on_ber(
@@ -769,7 +852,7 @@ def main():
                 "reps_ok": len(rmses),
                 "reps_failed": args.reps - len(rmses),
                 "rmse_mean": float(np.mean(rmses)) if rmses else float("nan"),
-                "rmse_std":  float(np.std(rmses))  if rmses else float("nan"),
+                "rmse_std":  float(np.std(rmses)) if rmses else float("nan"),
             }
             all_rows.append(row)
 

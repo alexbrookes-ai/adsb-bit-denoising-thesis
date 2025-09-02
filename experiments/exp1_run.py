@@ -1,144 +1,119 @@
 # experiments/exp1_run.py
 # ----------------------------------------------------------------------
-# Experiment 1 single-variant runner
-#  - Robust pairing of noisy files (<event>..._BERxx.*) to clean files
-#  - Supports .csv / .csv.gz / .gz / .gv as CSV-like sources
-#  - Optional exact BER selection (--ber_exact) with graceful fallbacks
-#  - Exposes helpers used by other orchestrators
-#  - Attention superwindow packing via _maybe_pack_superwindows
-#  - Post-train benchmark (no retrain) across BER {10,20,30,40} with N reps
-#  - Optional BER curriculum warmup (low → high BER) before main training
-#  - OOM-safe batched evaluation + per-batch adjacency for GNNs
-#  - Always saves: .keras + weights.h5 + config_resolved.json + bundle.meta.json
-#  - Side-effect imports register custom objects for Keras 3 deserialization
+# Experiment 1 training/eval runner
+# - Robust BER pairing (noise ↔ clean) with multiple extensions
+# - Targets are ALWAYS 32-bit latitude bitfields from CLEAN CSV
+# - Optional GNN adjacency, curriculum warmup, and superwindow packing
+# - OOM-safe batched eval; decodes bits → float via tensor_to_float
 # ----------------------------------------------------------------------
 
-import os, sys, json, re, gzip, yaml, argparse, random, gc, copy, platform
+import os, sys, re, glob, json, time, random, argparse, subprocess
 from datetime import datetime
-from typing import Tuple, Optional, List, Dict, Any
+from typing import Tuple, Optional, Dict, Any, List
 
-import pandas as pd
 import numpy as np
-
-import matplotlib
-matplotlib.use("Agg")  # headless plotting
-import matplotlib.pyplot as plt
+import pandas as pd
 
 import tensorflow as tf
+import keras
+from keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
 
-# ---- Ensure repo root on path
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-# ---- Side-effect imports: register custom classes / lambda funcs for Keras 3
-# (These files are tiny and safe to import even if unused in a run.)
-try:
-    import models.registry       # registers SinePositionalEncoding, GraphConv, etc.
-    import models.lambda_ops     # registers _maybe_squeeze (Lambda output_shape helper)
-    print("[INFO] Custom class/function registry imported.")
-except Exception as _e:
-    print(f"[WARN] Custom registry import skipped/failed: {_e}")
+# ----------------------------------------------------------------------
+# Optional registry imports (best-effort)
+# ----------------------------------------------------------------------
+def _try_import(modname):
+    try:
+        __import__(modname)
+        return True
+    except Exception:
+        return False
 
-# ----------------------------
-# Repo modules
-# ----------------------------
+def _import_custom_registry():
+    mods = [
+        "models.registry",
+        "models.lambda_ops",
+        "models.sampling",
+        "models.gnn",
+        "models.transformer_layers",
+        "models.layers",
+        "models.fusion",
+        "models.attn",
+        "models.vae_model",
+        "models.vae_builder",
+    ]
+    ok = sum(1 for m in mods if _try_import(m))
+    print("[INFO] Custom class/function registry imported." if ok else "[WARN] Custom registry modules not found (proceeding).")
+
+_import_custom_registry()
+
 from models.vae_builder import build_vae
-from models.vae_model import VAE
-from models.sampling import Sampling
-from data_processing.preprocess import reformat_lat_only_bitmaps, create_rolling_tensor
-from data_processing.bit_utils import tensor_to_float
-from utils.logger import log_result_csv
-from utils.visualization import plot_scatter_time_series
-from utils.attn_superwindow import pack_superwindows_dataset
-from models.callbacks import build_callbacks
 from utils.adjacency_builder import AdjacencyConfig, build_interlayer_adjacency
+from data_processing.bit_utils import tensor_to_float
+from data_processing.preprocess import reformat_lat_only_bitmaps, create_rolling_tensor
 
-# ----------------------------
-# Public helpers
-# ----------------------------
+# ----------------------------------------------------------------------
+# YAML / config helpers
+# ----------------------------------------------------------------------
+def ensure_dirs(*paths):
+    for p in paths:
+        os.makedirs(p, exist_ok=True)
+
+def load_yaml(path: str) -> dict:
+    import yaml
+    with open(path, "r") as f:
+        return yaml.safe_load(f) or {}
+
 def deep_update(base: dict, upd: dict) -> dict:
-    for k, v in upd.items():
+    for k, v in (upd or {}).items():
         if isinstance(v, dict) and isinstance(base.get(k), dict):
             deep_update(base[k], v)
         else:
             base[k] = v
     return base
 
-def load_yaml(path):
-    with open(path, "r") as f:
-        return yaml.safe_load(f)
+def variant_name(model_type_or_config_path: str) -> str:
+    bn = os.path.basename(model_type_or_config_path)
+    m = re.match(r"exp1_(.+?)\.ya?ml$", bn)
+    return m.group(1) if m else model_type_or_config_path
 
-def ensure_dirs(*paths):
-    for p in paths:
-        os.makedirs(p, exist_ok=True)
-
-def set_seeds(seed: int):
-    random.seed(seed)
-    np.random.seed(seed)
-    tf.random.set_seed(seed)
-
-def variant_name(model_type: str) -> str:
-    mapping = {
-        "cnn": "cnn",
-        "cnn_attn": "cnn_attn",
-        "cnn_gnn": "cnn_gnn",
-        "cnn_gnn_attn": "cnn_gnn_attn",
-        "gnn": "gnn",
-        "gnn_attn": "gnn_attn",
-    }
-    if model_type not in mapping:
-        raise ValueError(f"Unknown model_type: {model_type}")
-    return mapping[model_type]
-
-def configure_runtime(config: dict):
-    # CPU threading
-    intra = int(os.environ.get("TF_NUM_INTRAOP_THREADS", config.get("cpu_intra_threads", 8)))
-    inter = int(os.environ.get("TF_NUM_INTEROP_THREADS", config.get("cpu_inter_threads", 8)))
+# ----------------------------------------------------------------------
+# Performance knobs
+# ----------------------------------------------------------------------
+def _set_threads_and_memory(config: dict):
+    perf = config.get("performance", {}) or {}
+    intra = int(perf.get("intra_threads", 8))
+    inter = int(perf.get("inter_threads", 8))
     try:
         tf.config.threading.set_intra_op_parallelism_threads(intra)
         tf.config.threading.set_inter_op_parallelism_threads(inter)
         print(f"[INFO] Threads set: intra={intra} inter={inter}")
-    except RuntimeError as e:
-        print(f"[WARN] Threading already initialized; skipping set_intra/inter ({e})")
+    except Exception as e:
+        print(f"[WARN] Could not set TF threads: {e}")
 
-    # GPU VRAM cap
-    gpu_limit_mb = int(os.environ.get("GPU_MEMORY_LIMIT_MB", config.get("gpu_memory_limit_mb", 6144)))
-    gpus = tf.config.list_physical_devices("GPU")
-    if gpus:
-        try:
-            tf.config.experimental.set_virtual_device_configuration(
+    mem_mb = int(perf.get("gpu_mem_cap_mb", 6144))
+    print(f"[INFO] VRAM cap = {mem_mb} MB")
+    try:
+        gpus = tf.config.list_physical_devices('GPU')
+        if gpus:
+            tf.config.set_logical_device_configuration(
                 gpus[0],
-                [tf.config.experimental.VirtualDeviceConfiguration(memory_limit=gpu_limit_mb)]
+                [tf.config.LogicalDeviceConfiguration(memory_limit=mem_mb)]
             )
-            print(f"[INFO] VRAM cap = {gpu_limit_mb} MB")
-        except RuntimeError as e:
-            print(f"[WARN] GPU already initialized; cannot set VRAM cap now ({e})")
-    else:
-        print("[INFO] No GPU detected; running on CPU.")
+    except Exception as e:
+        print(f"[WARN] Could not set GPU memory limit: {e}")
 
-    # mixed precision (optional)
-    if bool(config.get("use_mixed_precision", False)):
-        try:
-            from tensorflow.keras import mixed_precision
-            mixed_precision.set_global_policy("mixed_float16")
-            print("[INFO] Mixed precision enabled: mixed_float16")
-        except Exception as e:
-            print(f"[WARN] Could not enable mixed precision: {e}")
-
-# ----------------------------
-# File helpers (robust BER pairing)
-# ----------------------------
+# ----------------------------------------------------------------------
+# Data discovery & robust pairing (BER-aware)
+# ----------------------------------------------------------------------
 ALLOWED_EXTS = (".csv.gz", ".csv", ".gz", ".gv")
 
 def _read_table_any(path: str) -> pd.DataFrame:
     try:
-        if path.endswith(".gz"):
-            with gzip.open(path, "rt") as f:
-                return pd.read_csv(f)
-        else:
-            with open(path, "r") as f:
-                return pd.read_csv(f)
+        return pd.read_csv(path, compression="infer")
     except Exception as e:
         raise RuntimeError(f"Failed to read table from {path}: {e}")
 
@@ -150,7 +125,6 @@ def _derive_clean_prefixes(noise_name: str) -> List[str]:
     root = re.sub(r'\.(csv\.gz|csv|gz|gv)$', '', noise_name)
     root_no_ber = re.sub(r'_BER\d+.*$', '', root)
     demod = re.sub(r'(?:\.csv)?_(uniform|mixed|burst)$', '.csv', root_no_ber)
-
     prefixes = [root_no_ber]
     if demod != root_no_ber:
         prefixes.append(demod)
@@ -159,7 +133,6 @@ def _derive_clean_prefixes(noise_name: str) -> List[str]:
     conservative = re.sub(r'(\.csv)?(_uniform|_mixed|_burst)?$', '', root_no_ber)
     if conservative not in prefixes:
         prefixes.append(conservative)
-
     seen, out = set(), []
     for p in prefixes:
         if p not in seen:
@@ -178,19 +151,16 @@ def _pick_best_by_ext(matches: List[str]) -> str:
 def _find_clean_counterpart(clean_dir: str, noise_name: str) -> str:
     candidates = os.listdir(clean_dir)
     prefixes = _derive_clean_prefixes(noise_name)
-
     for pref in prefixes:
         matches = [f for f in candidates if f.startswith(pref) and f.endswith(ALLOWED_EXTS)]
         if matches:
             best = _pick_best_by_ext(matches)
             return os.path.join(clean_dir, best)
-
     for pref in prefixes:
         matches = [f for f in candidates if f.startswith(pref)]
         if matches:
             best = _pick_best_by_ext(matches)
             return os.path.join(clean_dir, best)
-
     stem = re.sub(r'\.(csv\.gz|csv|gz|gv)$', '', noise_name)
     stem = re.sub(r'_BER\d+.*$', '', stem)
     nearby = [f for f in candidates if stem in f]
@@ -200,141 +170,99 @@ def _find_clean_counterpart(clean_dir: str, noise_name: str) -> str:
         .format(noise_name, ", ".join(prefixes), clean_dir, hint)
     )
 
-def load_one_pair(clean_dir, noise_dir, ber_limit, receptive_field, ber_exact=None):
-    for p in (clean_dir, noise_dir):
-        if not os.path.isdir(p):
-            raise FileNotFoundError(f"[CONFIG] Missing directory: {p}")
-
+def _pick_noise_file(noise_dir: str, ber_limit: int, ber_exact: Optional[int] = None) -> str:
     files = [f for f in os.listdir(noise_dir) if f.endswith(ALLOWED_EXTS)]
-    avail = [(f, _extract_ber_from_filename(f)) for f in files]
-    avail = [(f, b) for (f, b) in avail if b is not None]
-    if not avail:
+    with_ber = [(f, _extract_ber_from_filename(f)) for f in files]
+    with_ber = [(f, b) for (f, b) in with_ber if b is not None]
+    if not with_ber:
         raise FileNotFoundError(
             f"No files with a BER token found in {noise_dir}. "
             f"Expected pattern like <event>_BER40.gv / .gz / .csv(.gz)"
         )
-
     picked_desc = ""
     if ber_exact is not None:
         target = int(ber_exact)
-        exact = [f for (f, b) in avail if b == target]
+        exact = [f for (f, b) in with_ber if b == target]
         if exact:
             valid = exact; picked_desc = f"=={target}"
         else:
-            leq = [(f, b) for (f, b) in avail if b <= target]
+            leq = [(f, b) for (f, b) in with_ber if b <= target]
             if leq:
                 best_b = max(b for (_, b) in leq)
                 valid = [f for (f, b) in leq if b == best_b]
                 picked_desc = f"fallback ≤{target} (picked {best_b})"
             else:
-                closest_b = min((b for (_, b) in avail), key=lambda b: abs(b - target))
-                valid = [f for (f, b) in avail if b == closest_b]
+                closest_b = min((b for (_, b) in with_ber), key=lambda b: abs(b - target))
+                valid = [f for (f, b) in with_ber if b == closest_b]
                 picked_desc = f"fallback nearest to {target} (picked {closest_b})"
     else:
-        limit = int(ber_limit)
-        valid = [f for (f, b) in avail if b <= limit]
+        valid = [f for (f, b) in with_ber if b <= int(ber_limit)]
         if not valid:
-            min_b = min(b for (_, b) in avail)
-            valid = [f for (f, b) in avail if b == min_b]
-            picked_desc = f"(none ≤{limit}; picked {min_b})"
+            min_b = min(b for (_, b) in with_ber)
+            valid = [f for (f, b) in with_ber if b == min_b]
+            picked_desc = f"(none ≤{ber_limit}; picked {min_b})"
         else:
-            picked_desc = f"≤{limit}"
-
-    if not valid:
-        raise FileNotFoundError(f"No noise files matching BER {picked_desc or 'criteria'} found in {noise_dir}.")
-
+            picked_desc = f"≤{ber_limit}"
     chosen = random.choice(valid)
     print(f"[INFO] Selected noise file: {chosen} (mode {picked_desc})")
+    return os.path.join(noise_dir, chosen)
 
-    noisy_path = os.path.join(noise_dir, chosen)
-    noisy_df = _read_table_any(noisy_path)
+# ----------------------------------------------------------------------
+# Superwindow packing (edge-pad to longer T; centers are computed)
+# ----------------------------------------------------------------------
+def _compute_superwindow_T(base_T: int, k: int, stride: int) -> int:
+    return int(base_T + (k - 1) * stride)
 
-    clean_path = _find_clean_counterpart(clean_dir, chosen)
-    print(f"[INFO] Paired clean file: {os.path.basename(clean_path)}")
-    clean_df = _read_table_any(clean_path)
+def _pack_superwindow_single(x: np.ndarray, base_T: int, k: int, stride: int) -> np.ndarray:
+    new_T = _compute_superwindow_T(base_T, k, stride)
+    pad = new_T - base_T
+    left = pad // 2
+    right = pad - left
+    return np.pad(x, ((left, right), (0, 0)), mode="edge")
 
-    X, y_bits_flat = reformat_lat_only_bitmaps(noisy_df, clean_df, receptive_field)
-    y_bits_df = pd.DataFrame(y_bits_flat.numpy(), columns=[f"bit_{i}" for i in range(32)])
-    Y = create_rolling_tensor(y_bits_df, receptive_field)
-    return X, Y, y_bits_flat
-
-def save_plot(path):
-    plt.savefig(path, bbox_inches="tight")
-    plt.close("all")
-
-# ----------------------------
-# Superwindow packing & shapes
-# ----------------------------
-def _maybe_pack_superwindows(X, Y, input_shape, config, variant: str):
-    attn_on   = config.get("use_cross_attention", False) or ("attn" in (variant or "").lower())
-    pack_all  = bool(config.get("use_superwindow_packing", False))
-    use_pack  = pack_all or attn_on
-    if not use_pack:
+def _maybe_pack_superwindows(
+    X: np.ndarray,
+    Y: np.ndarray,
+    input_shape: Tuple[int, int],
+    config: dict,
+    variant: str
+) -> Tuple[Tuple[np.ndarray, np.ndarray], Tuple[int, int]]:
+    use_sw = bool(config.get("use_superwindow_packing", False))
+    if not (use_sw and variant.endswith("_attn")):
         return (X, Y), input_shape
 
-    sw_cfg   = config.get("attn_superwindow", {})
-    base_T   = int(input_shape[0])
-    bit_dim  = int(input_shape[1])
-    k        = int(sw_cfg.get("num_windows", 4))
-    stride   = int(sw_cfg.get("stride", base_T))
-    label_at = sw_cfg.get("label_mode", "center")
-    pad_mode = sw_cfg.get("pad_mode", "drop")
+    sw = config.get("attn_superwindow", {}) or {}
+    k = int(sw.get("num_windows", 3))
+    stride = int(sw.get("stride", config.get("receptive_field", input_shape[0])))
 
-    (X_sw, Y_sw), new_T = pack_superwindows_dataset(
-        (X, Y),
-        window_len=base_T,
-        num_windows=k,
-        stride=stride,
-        label_mode=label_at,
-        pad_mode=pad_mode,
-    )
+    base_T = int(input_shape[0])
+    new_T = _compute_superwindow_T(base_T, k, stride)
 
-    config["_sw_meta"] = {
-        "base_T": base_T, "bit_dim": bit_dim, "k": k, "stride": stride,
-        "label_mode": label_at, "pad_mode": pad_mode, "new_T": new_T,
-    }
-    return (X_sw, Y_sw), (new_T, bit_dim)
+    config["_sw_meta"] = {"base_T": base_T, "k": k, "stride": stride, "new_T": new_T}
 
-def _propagate_input_shapes(config: dict, T: int, F: int):
-    config["receptive_field"] = T
-    config["input_shape"] = [T, F]
-    if "cnn_input_shape" in config:
-        config["cnn_input_shape"] = [T, F]
-    for block in ("model", "encoder", "decoder"):
-        if isinstance(config.get(block), dict):
-            if "input_shape" in config[block]:
-                config[block]["input_shape"] = [T, F]
-            if "cnn_input_shape" in config[block]:
-                config[block]["cnn_input_shape"] = [T, F]
-    # gnn_input_shape set later from A
+    X_sw = np.stack([_pack_superwindow_single(x, base_T, k, stride) for x in X], axis=0)
+    Y_sw = np.stack([_pack_superwindow_single(y, base_T, k, stride) for y in Y], axis=0)
 
-# ----------------------------
-# Feeds & evaluation helpers
-# ----------------------------
-def _make_feed(encoder_model: tf.keras.Model, X, A=None):
-    inputs = list(encoder_model.inputs) if isinstance(encoder_model.inputs, (list, tuple)) else [encoder_model.inputs]
-    names = []
-    for t in inputs:
-        nm = t.name.split(":")[0].split("/")[-1]
-        names.append(nm)
+    print(f"[INFO] Superwindow ON ({variant}): k={k} stride={stride} -> new_T={new_T}")
+    return (X_sw.astype(np.float32), Y_sw.astype(np.float32)), (new_T, input_shape[1])
 
-    bag = {"x_in": X, "inp_bits": X, "adj_in": A, "inp_adj": A}
+# ----------------------------------------------------------------------
+# Datasets
+# ----------------------------------------------------------------------
+def _make_tf_dataset(X: np.ndarray, Y: np.ndarray, A: Optional[np.ndarray], batch: int, shuffle: bool):
+    if A is None:
+        ds = tf.data.Dataset.from_tensor_slices((X, Y))
+    else:
+        ds = tf.data.Dataset.from_tensor_slices(((X, A), Y))
+    if shuffle and len(X) > 0:
+        ds = ds.shuffle(min(len(X), 4096), reshuffle_each_iteration=True)
+    return ds.batch(batch).prefetch(tf.data.AUTOTUNE)
 
-    if len(names) == 1:
-        key = names[0]
-        if bag.get(key) is None:
-            raise ValueError(f"Encoder expects input '{key}' but no data was provided.")
-        return bag[key]
-
-    feed = []
-    for key in names:
-        if bag.get(key) is None:
-            raise ValueError(f"Encoder expects input '{key}' but no data was provided.")
-        feed.append(bag[key])
-    return feed
-
+# ----------------------------------------------------------------------
+# GNN helpers
+# ----------------------------------------------------------------------
 def _adj_cfg_from_config(config: dict) -> AdjacencyConfig:
-    adj_cfg = config.get("adjacency", {})
+    adj_cfg = config.get("adjacency", {}) or {}
     return AdjacencyConfig(
         bit_order=adj_cfg.get("bit_order", "msb_first"),
         add_identity_for_unchanged=bool(adj_cfg.get("add_identity_for_unchanged", True)),
@@ -342,501 +270,421 @@ def _adj_cfg_from_config(config: dict) -> AdjacencyConfig:
         dtype=np.dtype(config.get("adjacency_dtype", "float32")),
     )
 
-def _center_indices_for_eval(config: dict) -> Optional[List[int]]:
-    meta = config.get("_sw_meta", None)
-    if meta is None:
+def _maybe_build_adjacency_batch(config: dict, X_np: np.ndarray):
+    var = config["model_type"]
+    use_gnn = var in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
+    if not use_gnn:
         return None
-    base_T = int(meta["base_T"]); k = int(meta["k"]); stride = int(meta["stride"]); new_T = int(meta["new_T"])
-    centers = [j * stride + (base_T // 2) for j in range(k)]
-    centers = [c for c in centers if 0 <= c < new_T]
-    return centers if centers else None
+    A = build_interlayer_adjacency(X_np, cfg=_adj_cfg_from_config(config))
+    print(f"[INFO] Built inter-layer adjacency A with shape {A.shape} and dtype {A.dtype}")
+    enc = config.setdefault("encoder", {})
+    enc["gnn_input_shape"] = list(A.shape[1:])
+    print(f"[INFO] encoder.gnn_input_shape set to {enc['gnn_input_shape']}")
+    return A
 
-def _evaluate_rmse_batched(vae: VAE, X, Y, config: dict) -> Tuple[float, np.ndarray, np.ndarray]:
-    use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
-    rf = int(config["receptive_field"])
-    centers = _center_indices_for_eval(config)
-    bs = int(config.get("eval_batch_size", 128)) or 128
-    N = int(X.shape[0])
+# ----------------------------------------------------------------------
+# Callbacks & Optimizer
+# ----------------------------------------------------------------------
+def _make_callbacks(out_dir: str):
+    ckpt_dir = os.path.join(out_dir, "ckpt")
+    ensure_dirs(ckpt_dir)
+    ckpt_path = os.path.join(ckpt_dir, "best.keras")
+    return [
+        ModelCheckpoint(ckpt_path, monitor="val_loss", mode="min",
+                        save_best_only=True, save_weights_only=False, verbose=1),
+        EarlyStopping(monitor="val_loss", mode="min", patience=8, restore_best_weights=True, verbose=1),
+        ReduceLROnPlateau(monitor="val_loss", mode="min", factor=0.5, patience=1, verbose=1, min_lr=1e-6),
+    ]
 
-    if centers is None:
-        center_idx = rf // 2
+def _make_optimizer(config: dict):
+    opt_cfg = config.get("optimizer", {}) or {}
+    name = str(opt_cfg.get("name", "adam")).lower()
+    lr = float(opt_cfg.get("lr", 1e-3))
+    weight_decay = float(opt_cfg.get("weight_decay", 0.0))
+    clipnorm = opt_cfg.get("clipnorm")
+    clipvalue = opt_cfg.get("clipvalue")
 
-    pred_bits_list, true_bits_list = [], []
-    adjc = _adj_cfg_from_config(config) if use_gnn else None
-    print(f"[INFO] Eval: streaming in batches of {bs} (use_gnn={use_gnn}, centers={'multi' if centers is not None else 'single'})")
-
-    for s in range(0, N, bs):
-        e = min(N, s + bs)
-        Xb = _idx_take(X, slice(s, e))
-        Yb = _idx_take(Y, slice(s, e))
-        Ab = build_interlayer_adjacency(Xb, cfg=adjc) if use_gnn else None
-
-        feed = _make_feed(vae.encoder, Xb, Ab)
-        y_full = vae(feed, training=False)  # (B, T, 32)
-
-        if centers is not None:
-            y_pred = tf.gather(y_full, indices=centers, axis=1)     # (B, k, 32)
-            y_true = tf.gather(tf.convert_to_tensor(Yb), indices=centers, axis=1)
-            y_pred = tf.reshape(y_pred, (-1, 32))
-            y_true = tf.reshape(y_true, (-1, 32))
-        else:
-            y_pred = y_full[:, center_idx, :]                        # (B, 32)
-            y_true = tf.convert_to_tensor(Yb)[:, center_idx, :]
-
-        pred_bits_list.append(y_pred)
-        true_bits_list.append(y_true)
-
-        del Xb, Yb, Ab, y_full
-        gc.collect()
-
-    y_pred_all = tf.concat(pred_bits_list, axis=0)
-    y_true_all = tf.concat(true_bits_list, axis=0)
-
-    pred_float   = tensor_to_float(y_pred_all).numpy()
-    target_float = tensor_to_float(y_true_all).numpy()
-
-    if pred_float.shape != target_float.shape:
-        raise ValueError(f"Eval shape mismatch: pred={pred_float.shape} target={target_float.shape}")
-
-    rmse = float(np.sqrt(np.mean((target_float - pred_float) ** 2)))
-    return rmse, target_float, pred_float
-
-def _idx_take(arr, idx):
-    if arr is None:
-        return None
-    if isinstance(idx, slice):
-        return arr[idx]
-    if isinstance(arr, tf.Tensor):
-        return tf.gather(arr, tf.convert_to_tensor(idx, dtype=tf.int32), axis=0)
-    return arr[idx]
-
-def _train_val_split(X, Y, A, val_split: float, seed: int):
-    n = int(X.shape[0])
-    val_n = max(1, int(round(n * float(val_split)))) if n > 0 else 0
-    rng = np.random.RandomState(int(seed))
-    perm = rng.permutation(n) if n > 0 else np.array([], dtype=int)
-    val_idx = perm[:val_n] if n > 0 else []
-    tr_idx  = perm[val_n:] if n > 0 else []
-
-    X_tr, X_va = _idx_take(X, tr_idx), _idx_take(X, val_idx)
-    Y_tr, Y_va = _idx_take(Y, tr_idx), _idx_take(Y, val_idx)
-    A_tr, A_va = _idx_take(A, tr_idx), _idx_take(A, val_idx)
-    return (X_tr, Y_tr, A_tr), (X_va, Y_va, A_va)
-
-# ----------------------------
-# Optimizer
-# ----------------------------
-def _make_optimizer(config: dict, use_attn: bool):
-    lr = float(config.get("learning_rate", 1e-3))
-    clipnorm = float(config.get("clipnorm", 1.0))
-    opt = None
-    wd = float(config.get("weight_decay", 1e-4))
-    for path in ("AdamW", "experimental.AdamW", "legacy.Adam"):
-        try:
-            if path == "AdamW":
-                opt = tf.keras.optimizers.AdamW(learning_rate=lr, weight_decay=wd, clipnorm=clipnorm); break
-            elif path == "experimental.AdamW":
-                opt = tf.keras.optimizers.experimental.AdamW(learning_rate=lr, weight_decay=wd, clipnorm=clipnorm); break
-            elif path == "legacy.Adam":
-                opt = tf.keras.optimizers.legacy.Adam(learning_rate=lr, clipnorm=clipnorm); break
-        except Exception:
-            continue
-    if opt is None:
-        opt = tf.keras.optimizers.Adam(learning_rate=lr, clipnorm=clipnorm)
-    return opt
-
-# ----------------------------
-# Saving helpers
-# ----------------------------
-def _write_config_snapshot(out_dir: str, config: dict):
-    """
-    Persist resolved config and environment meta for future reloads.
-    """
-    model_dir = os.path.join(out_dir, "model")
-    ensure_dirs(model_dir)
-
-    cfg = copy.deepcopy(config)
-    cfg_path = os.path.join(out_dir, "config_resolved.json")
-    with open(cfg_path, "w") as f:
-        json.dump(cfg, f, indent=2)
-
-    meta = {
-        "timestamp": datetime.now().isoformat(timespec="seconds"),
-        "python": platform.python_version(),
-        "tensorflow": tf.__version__,
-        "keras": getattr(tf.keras, "__version__", "tf.keras"),
-        "save_format": [".keras", ".weights.h5"],
+    mapping = {
+        "adam": keras.optimizers.Adam,
+        "adamw": keras.optimizers.AdamW,
+        "sgd": keras.optimizers.SGD,
+        "rmsprop": keras.optimizers.RMSprop,
+        "adagrad": keras.optimizers.Adagrad,
+        "adadelta": keras.optimizers.Adadelta,
+        "adamax": keras.optimizers.Adamax,
+        "nadam": keras.optimizers.Nadam,
     }
-    with open(os.path.join(out_dir, "bundle.meta.json"), "w") as f:
-        json.dump(meta, f, indent=2)
+    cls = mapping.get(name, keras.optimizers.Adam)
+    kwargs = {"learning_rate": lr}
+    if weight_decay and getattr(cls, "__name__", "") == "AdamW":
+        kwargs["weight_decay"] = weight_decay
+    if clipnorm is not None:
+        kwargs["clipnorm"] = float(clipnorm)
+    if clipvalue is not None:
+        kwargs["clipvalue"] = float(clipvalue)
+    return cls(**kwargs)
 
-    return cfg_path
-
-def _save_models_safely(vae: VAE, out_dir: str):
-    """
-    Save encoder/decoder to both .keras (with traces) and weights.h5 (fallback).
-    """
-    model_dir = os.path.join(out_dir, "model")
-    ensure_dirs(model_dir)
-    enc_keras = os.path.join(model_dir, "encoder.keras")
-    dec_keras = os.path.join(model_dir, "decoder.keras")
-    enc_w = os.path.join(model_dir, "encoder.weights.h5")
-    dec_w = os.path.join(model_dir, "decoder.weights.h5")
-
-    # 1) Try modern .keras with traces
+# ----------------------------------------------------------------------
+# Encoder input feeding & latent normalization (for eval/priming)
+# ----------------------------------------------------------------------
+def _input_names(model) -> List[str]:
     try:
-        vae.encoder.save(enc_keras, save_traces=True, include_optimizer=False)
-        vae.decoder.save(dec_keras, save_traces=True, include_optimizer=False)
-        print(f"[SAVED] {enc_keras}")
-        print(f"[SAVED] {dec_keras}")
-    except Exception as e:
-        print(f"[WARN] .keras save failed ({e}); continuing with weights only.")
+        return [t.name.split(":")[0] for t in model.inputs]
+    except Exception:
+        return []
 
-    # 2) Always save weights (belt & suspenders)
-    try:
-        vae.encoder.save_weights(enc_w)
-        vae.decoder.save_weights(dec_w)
-        print(f"[SAVED] {enc_w}")
-        print(f"[SAVED] {dec_w}")
-    except Exception as e2:
-        print(f"[ERROR] Saving weights failed: {e2}")
+def _make_encoder_feed(encoder, Xb: np.ndarray, Ab: Optional[np.ndarray]):
+    names = _input_names(encoder)
+    if not names:
+        return (Xb if Ab is None else [Xb, Ab])
+    if Ab is None:
+        return {names[0]: Xb} if len(names) >= 1 else Xb
+    else:
+        if len(names) >= 2:
+            return {names[0]: Xb, names[1]: Ab}
+        return [Xb, Ab]
 
-# ----------------------------
-# Curriculum warmup (optional)
-# ----------------------------
-def _maybe_curriculum_warmup(vae: VAE, config: dict, base_feed_builder):
+def _normalize_latent(z: tf.Tensor, centers: List[int]) -> tf.Tensor:
+    z = tf.convert_to_tensor(z)
+    if len(z.shape) == 3:
+        t = centers[0] if centers else int(z.shape[1]) // 2
+        z = z[:, t, :]
+    return z
+
+# ----------------------------------------------------------------------
+# TRUE bitfield loader (noise→X, clean→Y bits)
+# ----------------------------------------------------------------------
+def _to_numpy(x, dtype=np.float32):
+    """Return a NumPy array (dtype) regardless of tf.Tensor / list / np array input."""
+    if isinstance(x, tf.Tensor):
+        x = x.numpy()
+    return np.asarray(x, dtype=dtype)
+
+def _cap_windows(X: np.ndarray, Y: np.ndarray, cap: Optional[int]) -> Tuple[np.ndarray, np.ndarray]:
+    if cap is None:
+        return X, Y
+    if X.shape[0] > cap:
+        print(f"[INFO] Window cap applied: {cap} (from {X.shape[0]})")
+        return X[:cap], Y[:cap]
+    return X, Y
+
+def load_one_pair(clean_dir: str, noise_dir: str, ber_limit: int, rf: int, ber_exact: Optional[int]=None
+                  ) -> Tuple[np.ndarray, np.ndarray, Dict[str, str]]:
+    """
+    Choose a noise file by BER, pair to a clean CSV, and build:
+      - X: windows from NOISY data (N, T=rf, 32)
+      - Y: windows from CLEAN LATITUDE bitfield (N, T=rf, 32)
+    Uses repo's reformat_lat_only_bitmaps → create_rolling_tensor to guarantee a
+    32-bit target representation consistent with tensor_to_float().
+    """
+    noise_path = _pick_noise_file(noise_dir, ber_limit, ber_exact=ber_exact)
+    clean_path = _find_clean_counterpart(clean_dir, os.path.basename(noise_path))
+    print(f"[INFO] Paired clean file: {os.path.basename(clean_path)}")
+
+    noisy_df = _read_table_any(noise_path)
+    clean_df = _read_table_any(clean_path)
+
+    # X (noisy windows) + flat clean bits → roll to Y windows
+    X_tf, y_bits_flat_tf = reformat_lat_only_bitmaps(noisy_df, clean_df, rf)
+    # Normalize to NumPy early
+    X = _to_numpy(X_tf, dtype=np.float32)
+
+    y_bits_df = pd.DataFrame(_to_numpy(y_bits_flat_tf), columns=[f"bit_{i}" for i in range(32)])
+    Y_tf = create_rolling_tensor(y_bits_df, rf)
+    Y = _to_numpy(Y_tf, dtype=np.float32)
+
+    return X, Y, {"noise_path": noise_path, "clean_path": clean_path}
+
+# ----------------------------------------------------------------------
+# Curriculum warmup
+# ----------------------------------------------------------------------
+def _maybe_curriculum_warmup(vae, config: dict, var_label: str):
     cur = config.get("train_curriculum", {})
-    if not bool(cur.get("enabled", False)):
+    if not cur or not cur.get("enabled", False):
+        print("[INFO] Per-epoch curriculum enabled; skipping fixed warmup." if cur.get("per_epoch", False)
+              else "[INFO] Curriculum warmup disabled.")
         return
 
     print("[INFO] Curriculum warmup enabled.")
-    stages = list(cur.get("stages", [10, 20, 30, 40]))
-    ep_per = int(cur.get("epochs_per_stage", 1))
-    cap_override = cur.get("max_train_windows", None)
-
-    for stage_ber in stages:
-        try:
-            Xc, Yc, _ = load_one_pair(
-                config["data"]["clean_dir"], config["data"]["noise_dir"],
-                config["ber_limit"], config["receptive_field"], ber_exact=stage_ber
-            )
-        except Exception as e:
-            print(f"[WARN] Curriculum stage BER {stage_ber} skipped: {e}")
-            continue
-
-        max_windows = int(cap_override) if cap_override is not None else int(config.get("max_train_windows", 256))
-        if int(Xc.shape[0]) > max_windows:
-            Xc, Yc = Xc[:max_windows], Yc[:max_windows]
-            print(f"[INFO] Curriculum stage BER {stage_ber}: window cap {max_windows}")
-
-        var = variant_name(config["model_type"])
-        (Xc, Yc), _ = _maybe_pack_superwindows(Xc, Yc, input_shape=(config["receptive_field"], 32), config=config, variant=var)
-
-        A = None
-        if config["model_type"] in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn"):
-            A = build_interlayer_adjacency(Xc, cfg=_adj_cfg_from_config(config))
-
-        feed = base_feed_builder(vae.encoder, Xc, A)
-        vae.fit(feed, Yc, validation_data=None,
-                batch_size=config["batch_size"], epochs=ep_per, verbose=1, shuffle=True)
-        print(f"[INFO] Curriculum stage BER {stage_ber}: completed {ep_per} epochs.")
-
-# ----------------------------
-# Training / Eval
-# ----------------------------
-def train_one(config, out_dir) -> Tuple[float, VAE]:
-    configure_runtime(config)
-
-    # Defaults
-    config.setdefault("align_timelines_tminus1", True)
-    config.setdefault("use_superwindow_packing", False)
-    config.setdefault("val_split", 0.2)
-    config.setdefault("seed", 1337)
-    config.setdefault("eval_batch_size", 128)
-
-    # Set seeds
-    set_seeds(config.get("seed", 1337))
-
-    # Data
     clean_dir = config["data"]["clean_dir"]
-    noise_dir = config["data"]["noise_dir"]
-    ber_limit = config["ber_limit"]
-    rf = config["receptive_field"]
-    ber_exact = config.get("_ber_exact", None)
+    train_noise_dir = config["data"].get("train_noise_dir", config["data"]["noise_dir"])
+    rf0 = int(config.get("_rf0", config["receptive_field"]))
+    bs = int(config.get("batch_size", 32))
 
-    mode_str = f"ber=={ber_exact}" if ber_exact is not None else f"ber≤{ber_limit}"
-    print(f"[INFO] clean_dir={clean_dir}  noise_dir={noise_dir}  rf={rf}  {mode_str}")
+    stages = cur.get("bers", [10, 20, 30])
+    cap = int(cur.get("window_cap", 256))
 
-    X, Y, y_bits_flat = load_one_pair(clean_dir, noise_dir, ber_limit, rf, ber_exact=ber_exact)
+    for ber in stages:
+        Xc, Yc, _ = load_one_pair(clean_dir, train_noise_dir, config["ber_limit"], rf0, ber_exact=int(ber))
+        Xc, Yc = _cap_windows(Xc, Yc, cap)
+        (Xc, Yc), _ = _maybe_pack_superwindows(Xc, Yc, input_shape=(rf0, 32), config=config, variant=var_label)
+        print(f"[INFO] Curriculum stage BER {ber}: window cap {cap}")
+        A = _maybe_build_adjacency_batch(config, Xc)
+        ds = _make_tf_dataset(Xc, Yc, A, batch=bs, shuffle=True)
+        vae.fit(ds, epochs=1, verbose=0)
+        print(f"[INFO] Curriculum stage BER {ber}: completed 1 epochs.")
 
-    # Optional cap
-    max_windows = int(config.get("max_train_windows", 256))
-    orig_n = int(X.shape[0])
-    if orig_n > max_windows:
-        X = X[:max_windows]; Y = Y[:max_windows]; y_bits_flat = y_bits_flat[:max_windows]
-        print(f"[INFO] Window cap applied: {max_windows} (from {orig_n})")
+# ----------------------------------------------------------------------
+# Single-run eval RMSE (bit-aware)
+# ----------------------------------------------------------------------
+def _single_run_rmse(vae, config: dict, var_label: str) -> float:
+    clean_dir = config["data"]["clean_dir"]
+    noise_dir = config["data"].get("test_noise_dir", config["data"]["noise_dir"])
+    rf0 = int(config.get("_rf0", config["receptive_field"]))
 
-    # Superwindow packing first
-    var = variant_name(config["model_type"])
-    (X, Y), new_input_shape = _maybe_pack_superwindows(X, Y, input_shape=(rf, 32), config=config, variant=var)
-    new_T, bit_dim = int(new_input_shape[0]), int(new_input_shape[1])
-    if new_T != rf:
-        _propagate_input_shapes(config, new_T, bit_dim)
-        rf = new_T
+    X, Y, _ = load_one_pair(clean_dir, noise_dir, config["ber_limit"], rf0, ber_exact=None)
+    X, Y = _cap_windows(X, Y, int(config.get("eval_cap_single_run", 1024)))
+    (X, Y), _ = _maybe_pack_superwindows(X, Y, input_shape=(rf0, 32), config=config, variant=var_label)
 
-    # Build adjacency on final X
-    use_gnn = config["model_type"] in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
-    A = None
-    if use_gnn:
-        A = build_interlayer_adjacency(X, cfg=_adj_cfg_from_config(config))
-        print(f"[INFO] Built inter-layer adjacency A with shape {A.shape} and dtype {A.dtype}")
-        enc_cfg = config.setdefault("encoder", {})
-        enc_cfg["gnn_input_shape"] = list(A.shape[1:])
-        print(f"[INFO] encoder.gnn_input_shape set to {enc_cfg['gnn_input_shape']}")
+    use_gnn = var_label in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
+    A = _maybe_build_adjacency_batch(config, X) if use_gnn else None
 
-    # Train/Val split
-    val_split = float(config.get("val_split", 0.2))
-    seed = int(config.get("seed", 1337))
-    (X_tr, Y_tr, A_tr), (X_va, Y_va, A_va) = _train_val_split(X, Y, A, val_split, seed)
-    n_tr = int(X_tr.shape[0]) if X_tr is not None else 0
-    n_va = int(X_va.shape[0]) if X_va is not None else 0
-    print(f"[INFO] Train/Val split: {n_tr}/{n_va} (val_split={val_split})")
-
-    # Build VAE
-    vae = build_vae(config)
-    use_attn = config.get("use_cross_attention", False) or ("attn" in var.lower())
-    opt = _make_optimizer(config, use_attn=use_attn)
-    vae.compile(optimizer=opt)
-
-    # Save resolved config + env meta early
-    _write_config_snapshot(out_dir, config)
-
-    # Curriculum warmup (optional)
-    _maybe_curriculum_warmup(vae, config, _make_feed)
-
-    # Feeds
-    train_inputs = _make_feed(vae.encoder, X_tr, A_tr)
-    has_val = n_va > 0
-    val_inputs = _make_feed(vae.encoder, X_va, A_va) if has_val else None
-
-    # Callbacks
-    run_dir = os.path.join(out_dir)
-    ensure_dirs(run_dir, os.path.join(run_dir, "ckpt"), os.path.join(run_dir, "tb"))
-
-    requested_monitor = str(config.get("monitor", "val_loss"))
-    monitor = "loss" if not has_val or (requested_monitor.startswith("val_") and not has_val) else requested_monitor
-    mode = str(config.get("monitor_mode", "min"))
-    patience = int(config.get("early_stop_patience", 10))
-
-    if config["model_type"] in ("cnn_gnn", "cnn_gnn_attn"):
-        gate_names = ["gate_gnn_seq"] + (["gate_fused_vec"] if use_attn else [])
+    meta = config.get("_sw_meta")
+    if meta and config.get("use_superwindow_packing", False):
+        base_T = int(meta["base_T"]); k = int(meta["k"]); stride = int(meta["stride"]); new_T = int(meta["new_T"])
+        centers = [j * stride + (base_T // 2) for j in range(k)]
+        centers = [c for c in centers if 0 <= c < new_T] or [new_T // 2]
     else:
-        gate_names = []
+        centers = [X.shape[1] // 2]
 
-    cbs = build_callbacks(
-        run_dir=run_dir, monitor=monitor, mode=mode, patience=patience,
-        save_best=True, tensorboard=True, log_lr=True, gate_names=gate_names,
-    )
+    print(f"[INFO] Eval: streaming in batches of {config.get('eval_batch_size', 128)} "
+          f"(use_gnn={use_gnn}, centers={'single' if len(centers)==1 else centers})")
 
-    lp_cfg = config.get("lr_plateau", {})
-    if bool(lp_cfg.get("enabled", True)):
-        cbs.append(
-            tf.keras.callbacks.ReduceLROnPlateau(
-                monitor=monitor, mode=mode,
-                factor=float(lp_cfg.get("factor", 0.5)),
-                patience=int(lp_cfg.get("patience", 1)),
-                min_lr=float(lp_cfg.get("min_lr", 1e-5)),
-                verbose=1,
-            )
-        )
+    bs = int(config.get("eval_batch_size", 128))
+    sse_acc = 0.0
+    n_acc = 0
 
-    # Train
-    history = vae.fit(
-        train_inputs, Y_tr,
-        validation_data=(val_inputs, Y_va) if has_val else None,
-        batch_size=config["batch_size"],
-        epochs=config["epochs"],
-        callbacks=cbs,
-        verbose=1,
-        shuffle=True,
-    )
+    encoder = vae.encoder
+    decoder = vae.decoder
 
-    # Save models
-    _save_models_safely(vae, out_dir)
+    for i in range(0, X.shape[0], bs):
+        j = min(X.shape[0], i + bs)
+        xb = X[i:j]
+        yb = Y[i:j]
+        Ab = A[i:j] if A is not None else None
 
-    # Evaluate RMSE (prefer validation)
-    X_eval, Y_eval = (X_va, Y_va) if has_val else (X_tr, Y_tr)
-    rmse, target_float, pred_float = _evaluate_rmse_batched(vae, X_eval, Y_eval, config)
-
-    # Plot
-    plots_dir = os.path.join(out_dir, "plots")
-    ensure_dirs(plots_dir)
-    plot_scatter_time_series(target_float, pred_float, label="Latitude")
-    save_plot(os.path.join(plots_dir, f"denoise_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"))
-
-    # Cleanup
-    del X, Y, y_bits_flat, history, X_tr, Y_tr
-    if X_va is not None: del X_va, Y_va
-    if A is not None: del A
-    if A_tr is not None: del A_tr
-    if A_va is not None: del A_va
-    gc.collect()
-
-    return rmse, vae
-
-# ----------------------------
-# Benchmark (no retraining)
-# ----------------------------
-def _benchmark_variant(vae: VAE, config: dict, out_dir: str, variant: str,
-                       bers: List[int] = [10, 20, 30, 40], reps: int = 5):
-    clean_dir = config["data"]["clean_dir"]
-    noise_dir = config["data"]["noise_dir"]
-    rf = int(config["receptive_field"])
-
-    rows = []
-    max_eval_windows = config.get("max_eval_windows", None)
-
-    for ber in bers:
-        rmses = []; ok = 0; fail = 0
-        for r in range(1, reps + 1):
-            try:
-                Xb, Yb, _ = load_one_pair(clean_dir, noise_dir, config["ber_limit"], rf, ber_exact=ber)
-                if max_eval_windows is not None and int(Xb.shape[0]) > int(max_eval_windows):
-                    Xb, Yb = Xb[:int(max_eval_windows)], Yb[:int(max_eval_windows)]
-                    print(f"[INFO] Eval cap applied at BER {ber} rep {r}: {int(max_eval_windows)} windows")
-
-                (Xb, Yb), _ = _maybe_pack_superwindows(Xb, Yb, input_shape=(rf, 32), config=config, variant=variant)
-                rmse_b, _, _ = _evaluate_rmse_batched(vae, Xb, Yb, config)
-                rmses.append(rmse_b); ok += 1
-            except Exception as e:
-                fail += 1
-                print(f"[WARN] Eval failure at BER {ber} rep {r}: {e}")
-
-        rmse_mean = float(np.mean(rmses)) if rmses else float("nan")
-        rmse_std  = float(np.std(rmses)) if rmses else float("nan")
-        rows.append({
-            "variant": variant, "ber": ber, "reps_requested": reps,
-            "reps_ok": ok, "reps_failed": fail, "rmse_mean": rmse_mean, "rmse_std": rmse_std,
-        })
-
-    print("\n=== Exp1 Evaluation Benchmark (No Retraining) ===")
-    header = ["variant", "ber", "reps_requested", "reps_ok", "reps_failed", "rmse_mean", "rmse_std"]
-    df = pd.DataFrame(rows, columns=header)
-    with pd.option_context('display.max_rows', None, 'display.max_colwidth', None):
-        print(df.to_string(index=False))
-
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    bench_dir = os.path.join(out_dir, "benchmarks")
-    ensure_dirs(bench_dir)
-    csv_path = os.path.join(bench_dir, f"exp1_eval_{ts}.csv")
-    json_path = os.path.join(bench_dir, f"exp1_eval_{ts}.json")
-    df.to_csv(csv_path, index=False)
-    with open(json_path, "w") as f:
-        json.dump(rows, f, indent=2)
-    print(f"\n[WROTE] {csv_path}")
-    print(f"[WROTE] {json_path}\n")
-
-# ----------------------------
-# Main
-# ----------------------------
-def main():
-    parser = argparse.ArgumentParser(description="Experiment 1 runner (encoder comparison)")
-    parser.add_argument("--config", required=True, help="Path to variant YAML (e.g., experiments/configs/exp1_cnn.yaml)")
-    # Optional quick overrides
-    parser.add_argument("--epochs", type=int, help="Override epochs")
-    parser.add_argument("--batch_size", type=int, help="Override batch size")
-    parser.add_argument("--model_type", type=str, help="Override model type")
-    parser.add_argument("--latent_dim", type=int, help="Override latent dim")
-    parser.add_argument("--beta", type=float, help="Override beta")
-    # Optional runtime/data overrides
-    parser.add_argument("--clean_dir", type=str, help="Override clean_dir")
-    parser.add_argument("--noise_dir", type=str, help="Override noise_dir")
-    parser.add_argument("--gpu_memory_limit_mb", type=int, help="Cap GPU VRAM (MB)")
-    parser.add_argument("--max_train_windows", type=int, help="Limit training windows for memory")
-    parser.add_argument("--use_mixed_precision", action="store_true", help="Enable mixed_float16")
-    # Repro + BER control
-    parser.add_argument("--seed", type=int, help="Override seed for data selection/split")
-    parser.add_argument("--ber_limit", type=int, help="Override ber_limit (≤ selection)")
-    parser.add_argument("--ber_exact", type=int, help="Use exactly this BER% file (tries exact, then ≤, then nearest)")
-    # Apples-to-oranges flags (attention-only longer context)
-    parser.add_argument("--ao_k", type=int, help="AoO: number of superwindows for ATTENTION variants only")
-    parser.add_argument("--ao_stride", type=int, help="AoO: stride between windows (default = base receptive field)")
-    # Benchmark controls
-    parser.add_argument("--bench_reps", type=int, default=5, help="Benchmark repetitions per BER")
-    parser.add_argument("--bench_bers", type=int, nargs="*", default=[10,20,30,40], help="BERs to test in benchmark")
-    # Eval memory controls
-    parser.add_argument("--eval_batch_size", type=int, help="Override eval batch size")
-    parser.add_argument("--max_eval_windows", type=int, help="Cap windows used per eval file")
-
-    args = parser.parse_args()
-
-    # Load base + variant, deep-merge
-    cfg_dir = os.path.dirname(args.config)
-    base_path = os.path.join(cfg_dir, "base.yaml")
-    base_cfg = load_yaml(base_path)
-    var_cfg = load_yaml(args.config)
-    config = deep_update(base_cfg, var_cfg)
-
-    # Apply CLI overrides
-    if args.epochs is not None: config["epochs"] = args.epochs
-    if args.batch_size is not None: config["batch_size"] = args.batch_size
-    if args.model_type is not None: config["model_type"] = args.model_type
-    if args.latent_dim is not None: config["latent_dim"] = args.latent_dim
-    if args.beta is not None: config["beta"] = args.beta
-    if args.clean_dir is not None: config["data"]["clean_dir"] = args.clean_dir
-    if args.noise_dir is not None: config["data"]["noise_dir"] = args.noise_dir
-    if args.gpu_memory_limit_mb is not None: config["gpu_memory_limit_mb"] = args.gpu_memory_limit_mb
-    if args.max_train_windows is not None: config["max_train_windows"] = args.max_train_windows
-    if args.use_mixed_precision: config["use_mixed_precision"] = True
-    if args.seed is not None: config["seed"] = int(args.seed)
-    if args.ber_limit is not None: config["ber_limit"] = int(args.ber_limit)
-    if args.ber_exact is not None: config["_ber_exact"] = int(args.ber_exact)
-    if args.eval_batch_size is not None: config["eval_batch_size"] = int(args.eval_batch_size)
-    if args.max_eval_windows is not None: config["max_eval_windows"] = int(args.max_eval_windows)
-
-    # ---- Apples-to-oranges attention context handling ----
-    model_type = config.get("model_type", "")
-    if args.ao_k is not None:
-        if "attn" in model_type:
-            sw = config.setdefault("attn_superwindow", {})
-            sw["num_windows"] = int(args.ao_k)
-            base_rf = int(config.get("receptive_field", 33))
-            sw["stride"] = int(args.ao_stride) if args.ao_stride else base_rf
-            config["_ao_suffix"] = f"_swx{sw['num_windows']}_s{sw['stride']}"
-            print(f"[INFO] AoO enabled for attention variant: k={sw['num_windows']} stride={sw['stride']}")
+        enc_feed = _make_encoder_feed(encoder, xb, Ab)
+        enc_out = encoder(enc_feed, training=False)
+        if isinstance(enc_out, dict) and "z" in enc_out:
+            z = enc_out["z"]
+        elif isinstance(enc_out, (list, tuple)):
+            z = enc_out[-1]
         else:
-            print("[WARN] --ao_k provided but model is not an attention variant; ignoring AoO flags.")
+            z = enc_out
 
-    # Derived paths
-    var = variant_name(config["model_type"])
-    out_root = config["paths"]["out_root"]
-    ao_suffix = config.get("_ao_suffix", "")
-    var_with_suffix = var + ao_suffix
-    out_dir = os.path.join(out_root, var_with_suffix)
-    ensure_dirs(out_dir, os.path.join(out_dir, "logs"))
+        z = _normalize_latent(z, centers)
+        y_hat = decoder(z, training=False)  # (B,T,32) or (B,32)
 
-    # Train & eval (single run)
-    print(f"[INFO] Running Experiment 1 variant: {var_with_suffix}")
-    rmse, vae = train_one(config, out_dir)
-    print(f"[RESULT] {var_with_suffix} RMSE (single-run): {rmse:.6f}")
+        y_hat_t = tf.convert_to_tensor(y_hat)
+        if len(y_hat_t.shape) == 2:
+            y_hat_t = tf.reshape(y_hat_t, (int(y_hat_t.shape[0]), 1, int(y_hat_t.shape[-1])))
 
-    # Post-train benchmark (no retraining)
-    _benchmark_variant(vae, config, out_dir, variant=var_with_suffix,
-                       bers=args.bench_bers, reps=args.bench_reps)
+        y_pred_c = tf.gather(y_hat_t, indices=centers, axis=1)
+        y_true_c = tf.gather(tf.convert_to_tensor(yb), indices=centers, axis=1)
 
-    # Logging simple per-run RMSE
-    global_log = os.path.join("results", "eval_log.csv")
-    log_result_csv(global_log, config["model_type"], config["receptive_field"], config["ber_limit"], rmse)
-    per_log = os.path.join(out_dir, "eval.csv")
-    log_result_csv(per_log, config["model_type"], config["receptive_field"], config["ber_limit"], rmse)
-    print(f"[LOGGED] {global_log}")
-    print(f"[LOGGED] {per_log}")
+        y_pred_flat = tf.reshape(y_pred_c, (-1, int(y_hat_t.shape[-1])))
+        y_true_flat = tf.reshape(y_true_c, (-1, int(y_hat_t.shape[-1])))
 
+        # Decode bits -> float for RMSE
+        pred_float = np.asarray(tensor_to_float(y_pred_flat)).reshape(-1, 1)
+        true_float = np.asarray(tensor_to_float(y_true_flat)).reshape(-1, 1)
+
+        # Guard: if all-zero (shouldn't happen now), bail with NaN
+        if np.std(true_float) <= 1e-12:
+            print("[EVAL GUARD] Ground-truth columns are constant across the batch "
+                  "(likely CSV parsing/padding). Returning NaN.")
+            return float("nan")
+
+        d = pred_float - true_float
+        sse_acc += float(np.sum(d * d))
+        n_acc += int(d.size)
+
+        max_abs = float(np.max(np.abs(pred_float - true_float)))
+        exact_frac = float(np.mean(np.isclose(pred_float, true_float, atol=1e-12)))
+        print(f"[DEBUG] Eval max|pred-true|={max_abs:.6g}, exact_equal_frac={exact_frac:.3f}")
+
+    rmse = float(np.sqrt(sse_acc / n_acc)) if n_acc > 0 else float("nan")
+    return rmse
+
+# ----------------------------------------------------------------------
+# Training
+# ----------------------------------------------------------------------
+def train_one(config: dict, out_dir: str):
+    random.seed(config.get("seed", 1337))
+    np.random.seed(config.get("seed", 1337))
+    tf.random.set_seed(config.get("seed", 1337))
+
+    var = config["model_type"]
+    _set_threads_and_memory(config)
+
+    clean_dir = config["data"]["clean_dir"]
+    train_noise_dir = config["data"].get("train_noise_dir", config["data"]["noise_dir"])
+
+    rf = int(config["receptive_field"])
+    ber_limit = int(config["ber_limit"])
+    print(f"[INFO] clean_dir={clean_dir}  train_noise_dir={train_noise_dir}  rf={rf}  ber≤{ber_limit}")
+
+    # Build initial pair using TRUE bitfield path
+    X, Y, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf, ber_exact=None)
+    X, Y = _cap_windows(X, Y, int(config.get("max_train_windows", 256)))
+
+    # Freeze original rf for all packing
+    config["_rf0"] = int(rf)
+
+    (X, Y), input_shape = _maybe_pack_superwindows(X, Y, input_shape=(config["_rf0"], 32), config=config, variant=var)
+
+    # GNN adjacency
+    A = _maybe_build_adjacency_batch(config, X)
+
+    # Split (deterministic front/back for simplicity)
+    val_split = float(config.get("val_split", 0.2))
+    n = X.shape[0]
+    n_val = max(1, int(round(n * val_split)))
+    n_tr = max(0, n - n_val)
+    print(f"[INFO] Train/Val split: {n_tr}/{n_val} (val_split={val_split})")
+
+    X_tr, X_val = X[:n_tr], X[n_tr:]
+    Y_tr, Y_val = Y[:n_tr], Y[n_tr:]
+    A_tr, A_val = (None, None) if A is None else (A[:n_tr], A[n_tr:])
+
+    # Build + compile
+    vae = build_vae(config)
+    optimizer = _make_optimizer(config)
+    vae.compile(
+        optimizer=optimizer,
+        run_eagerly=bool(config.get("run_eagerly", False)),
+        jit_compile=bool(config.get("jit_compile", False)),
+    )
+    print("[INFO] VAE compiled.")
+
+    # Prime shapes
     try:
-        tf.keras.backend.clear_session()
+        feed0 = _make_encoder_feed(vae.encoder, X_tr[:1], A_tr[:1] if A_tr is not None else None)
+        _ = vae.encoder(feed0, training=False)
     except Exception:
         pass
-    gc.collect()
+
+    # Warmup (optional)
+    _maybe_curriculum_warmup(vae, config, var)
+
+    # Train
+    bs = int(config.get("batch_size", 32))
+    epochs = int(config.get("epochs", 30))
+    cbs = _make_callbacks(out_dir)
+
+    ds_tr = _make_tf_dataset(X_tr, Y_tr, A_tr, batch=bs, shuffle=True)
+    ds_val = _make_tf_dataset(X_val, Y_val, A_val, batch=bs, shuffle=False)
+
+    per_epoch_cur = config.get("train_curriculum", {}).get("per_epoch", False)
+    if per_epoch_cur:
+        print("[INFO] Using per-epoch curriculum (random file reload each epoch).")
+        for ep in range(epochs):
+            stage_bers = config.get("train_curriculum", {}).get("bers", [10, 20, 30])
+            target_ber = stage_bers[min(ep % len(stage_bers), len(stage_bers)-1)]
+            print(f"[CURRICULUM] epoch={ep} target_ber={target_ber} (cap ≤{ber_limit})")
+
+            Xe, Ye, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf=config["_rf0"], ber_exact=target_ber)
+            Xe, Ye = _cap_windows(Xe, Ye, int(config.get("max_train_windows", 256)))
+            (Xe, Ye), _ = _maybe_pack_superwindows(Xe, Ye, input_shape=(config["_rf0"], 32), config=config, variant=var)
+            Ae = _maybe_build_adjacency_batch(config, Xe) if (var in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")) else None
+
+            n_e = Xe.shape[0]
+            n_val_e = max(1, int(round(n_e * val_split)))
+            n_tr_e = max(0, n_e - n_val_e)
+            Xe_tr, Xe_val = Xe[:n_tr_e], Xe[n_tr_e:]
+            Ye_tr, Ye_val = Ye[:n_tr_e], Ye[n_tr_e:]
+            Ae_tr, Ae_val = (None, None) if Ae is None else (Ae[:n_tr_e], Ae[n_tr_e:])
+
+            ds_tr_e = _make_tf_dataset(Xe_tr, Ye_tr, Ae_tr, batch=bs, shuffle=True)
+            ds_val_e = _make_tf_dataset(Xe_val, Ye_val, Ae_val, batch=bs, shuffle=False)
+
+            vae.fit(ds_tr_e, validation_data=ds_val_e, epochs=1, verbose=0)
+        history = None
+    else:
+        history = vae.fit(ds_tr, validation_data=ds_val, epochs=epochs, callbacks=cbs, verbose=1)
+
+    # Save
+    model_dir = os.path.join(out_dir, "model")
+    ensure_dirs(model_dir)
+    try:
+        vae.encoder.save(os.path.join(model_dir, "encoder.keras"))
+        vae.decoder.save(os.path.join(model_dir, "decoder.keras"))
+    except Exception as e:
+        print(f"[WARN] .keras save failed ({e}); continuing with weights only. ")
+    vae.encoder.save_weights(os.path.join(model_dir, "encoder.weights.h5"))
+    vae.decoder.save_weights(os.path.join(model_dir, "decoder.weights.h5"))
+    print("[SAVED] " + os.path.join(model_dir, "encoder.keras"))
+    print("[SAVED] " + os.path.join(model_dir, "decoder.keras"))
+    print("[SAVED] " + os.path.join(model_dir, "encoder.weights.h5"))
+    print("[SAVED] " + os.path.join(model_dir, "decoder.weights.h5"))
+
+    # Eval
+    rmse = _single_run_rmse(vae, config, var)
+    print(f"[RESULT] {var} RMSE (single-run): {rmse:.6f}")
+    return rmse, vae
+
+# ----------------------------------------------------------------------
+# Optional benchmark kick
+# ----------------------------------------------------------------------
+def _kick_benchmark(config_dir: str, variant: str):
+    try:
+        cmd = [sys.executable, os.path.join("experiments", "exp1_eval_benchmark.py"),
+               "--config_dir", config_dir, "--variants", variant]
+        subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError as e:
+        print(f"[WARN] Benchmark invocation failed: {e}")
+
+# ----------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="Experiment 1 – Training Runner")
+    parser.add_argument("--config", required=True, help="Path to exp1_<variant>.yaml")
+    parser.add_argument("--kick_benchmark", action="store_true", help="Run evaluation benchmark after training")
+    args = parser.parse_args()
+
+    cfg_path = args.config
+    base_dir = os.path.dirname(cfg_path)
+    cfg = load_yaml(cfg_path)
+
+    var = cfg.get("model_type") or variant_name(cfg_path)
+    cfg["model_type"] = var
+
+    cfg.setdefault("paths", {}).setdefault("out_root", os.path.join("results", "exp1"))
+    out_root = cfg["paths"]["out_root"]
+    out_dir = os.path.join(out_root, var)
+    ensure_dirs(out_dir)
+
+    base_yaml = os.path.join(base_dir, "base.yaml")
+    if os.path.isfile(base_yaml):
+        cfg = deep_update(load_yaml(base_yaml), cfg)
+
+    print(f"[INFO] Running Experiment 1 variant: {var}")
+
+    rmse, _ = train_one(cfg, out_dir)
+
+    # results logs (write both rmse_single and rmse for compatibility)
+    ensure_dirs("results")
+    row = {"timestamp": datetime.now().isoformat(timespec="seconds"), "variant": var,
+           "rmse_single": rmse, "rmse": rmse}
+    eval_log_path = os.path.join("results", "eval_log.csv")
+    if os.path.isfile(eval_log_path):
+        try:
+            df = pd.read_csv(eval_log_path)
+        except Exception:
+            df = pd.DataFrame(columns=row.keys())
+        df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
+    else:
+        df = pd.DataFrame([row])
+    df.to_csv(eval_log_path, index=False)
+    print("[LOGGED] results/eval_log.csv")
+
+    v_log = os.path.join(out_dir, "eval.csv")
+    pd.DataFrame([row]).to_csv(v_log, index=False)
+    print(f"[LOGGED] {v_log}")
+
+    if args.kick_benchmark:
+        _kick_benchmark(config_dir=os.path.dirname(cfg_path), variant=var)
 
 if __name__ == "__main__":
     main()

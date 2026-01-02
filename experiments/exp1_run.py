@@ -228,23 +228,35 @@ def _maybe_pack_superwindows(
     variant: str
 ) -> Tuple[Tuple[np.ndarray, np.ndarray], Tuple[int, int]]:
     use_sw = bool(config.get("use_superwindow_packing", False))
-    if not (use_sw and variant.endswith("_attn")):
+    is_attn = ("attn" in str(variant))
+    is_gnn_variant = ("gnn" in str(variant))
+    if not (use_sw and is_attn) or is_gnn_variant:
         return (X, Y), input_shape
 
     sw = config.get("attn_superwindow", {}) or {}
     k = int(sw.get("num_windows", 3))
     stride = int(sw.get("stride", config.get("receptive_field", input_shape[0])))
 
-    base_T = int(input_shape[0])
+    base_T = int(input_shape[0])  # original rf (usually config["_rf0"])
     new_T = _compute_superwindow_T(base_T, k, stride)
 
+    # Record meta for eval/centers
     config["_sw_meta"] = {"base_T": base_T, "k": k, "stride": stride, "new_T": new_T}
+
+    # IMPORTANT: update encoder-side receptive field so the encoder expects new_T
+    # We keep base_T in config["_rf0"] for data generation / curriculum.
+    if int(config.get("receptive_field", base_T)) != new_T:
+        config["receptive_field"] = new_T
+        enc_cfg = config.setdefault("encoder", {})
+        # This key name is generic, but safe; encoder code can read it if it wants.
+        enc_cfg["input_length"] = new_T
 
     X_sw = np.stack([_pack_superwindow_single(x, base_T, k, stride) for x in X], axis=0)
     Y_sw = np.stack([_pack_superwindow_single(y, base_T, k, stride) for y in Y], axis=0)
 
     print(f"[INFO] Superwindow ON ({variant}): k={k} stride={stride} -> new_T={new_T}")
     return (X_sw.astype(np.float32), Y_sw.astype(np.float32)), (new_T, input_shape[1])
+
 
 # ----------------------------------------------------------------------
 # Datasets
@@ -271,16 +283,32 @@ def _adj_cfg_from_config(config: dict) -> AdjacencyConfig:
     )
 
 def _maybe_build_adjacency_batch(config: dict, X_np: np.ndarray):
-    var = config["model_type"]
-    use_gnn = var in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
+    # Model type may have suffixes (e.g., "gnn_attn_swx4_s33"), so use substring checks.
+    var = str(config.get("model_type", ""))
+    use_gnn = any(tag in var for tag in ("cnn_gnn", "gnn"))
+
     if not use_gnn:
         return None
-    A = build_interlayer_adjacency(X_np, cfg=_adj_cfg_from_config(config))
+
+    # If superwindow packing is enabled, build adjacency on the "base" RF
+    # (config["_rf0"]) so the GNN time dimension stays consistent with GraphConv.
+    X_for_adj = X_np
+    base_T = int(config.get("_rf0", 0))
+
+    if config.get("use_superwindow_packing", False) and base_T > 0 and X_np.shape[1] != base_T:
+        # Slice to the first base_T frames: shape (B, base_T, D)
+        X_for_adj = X_np[:, :base_T, :]
+        print(f"[INFO] GNN adjacency: using base_T={base_T} from superwindow T={X_np.shape[1]}")
+
+    A = build_interlayer_adjacency(X_for_adj, cfg=_adj_cfg_from_config(config))
     print(f"[INFO] Built inter-layer adjacency A with shape {A.shape} and dtype {A.dtype}")
+
     enc = config.setdefault("encoder", {})
     enc["gnn_input_shape"] = list(A.shape[1:])
     print(f"[INFO] encoder.gnn_input_shape set to {enc['gnn_input_shape']}")
+
     return A
+
 
 # ----------------------------------------------------------------------
 # Callbacks & Optimizer
@@ -431,13 +459,17 @@ def _single_run_rmse(vae, config: dict, var_label: str) -> float:
     clean_dir = config["data"]["clean_dir"]
     noise_dir = config["data"].get("test_noise_dir", config["data"]["noise_dir"])
     rf0 = int(config.get("_rf0", config["receptive_field"]))
+    ber_limit = int(config["ber_limit"])
+    ber_exact = config.get("ber_exact", None)
 
-    X, Y, _ = load_one_pair(clean_dir, noise_dir, config["ber_limit"], rf0, ber_exact=None)
+    X, Y, _ = load_one_pair(clean_dir, noise_dir, ber_limit, rf0, ber_exact=ber_exact)
     X, Y = _cap_windows(X, Y, int(config.get("eval_cap_single_run", 1024)))
     (X, Y), _ = _maybe_pack_superwindows(X, Y, input_shape=(rf0, 32), config=config, variant=var_label)
 
-    use_gnn = var_label in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")
+    
+    use_gnn = any(tag in str(var_label) for tag in ("cnn_gnn", "gnn"))
     A = _maybe_build_adjacency_batch(config, X) if use_gnn else None
+
 
     meta = config.get("_sw_meta")
     if meta and config.get("use_superwindow_packing", False):
@@ -517,15 +549,27 @@ def train_one(config: dict, out_dir: str):
     var = config["model_type"]
     _set_threads_and_memory(config)
 
+    # Optional mixed precision
+    if config.get("use_mixed_precision", False):
+        try:
+            from keras import mixed_precision
+        except Exception:
+            # Fallback if keras is standalone
+            from keras import mixed_precision
+        policy_name = config.get("mixed_precision_policy", "mixed_float16")
+        mixed_precision.set_global_policy(policy_name)
+        print(f"[INFO] Mixed precision ON (policy={policy_name})")
+
     clean_dir = config["data"]["clean_dir"]
     train_noise_dir = config["data"].get("train_noise_dir", config["data"]["noise_dir"])
 
     rf = int(config["receptive_field"])
     ber_limit = int(config["ber_limit"])
+    ber_exact = config.get("ber_exact", None)
     print(f"[INFO] clean_dir={clean_dir}  train_noise_dir={train_noise_dir}  rf={rf}  ber≤{ber_limit}")
 
     # Build initial pair using TRUE bitfield path
-    X, Y, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf, ber_exact=None)
+    X, Y, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf, ber_exact=ber_exact)
     X, Y = _cap_windows(X, Y, int(config.get("max_train_windows", 256)))
 
     # Freeze original rf for all packing
@@ -533,19 +577,32 @@ def train_one(config: dict, out_dir: str):
 
     (X, Y), input_shape = _maybe_pack_superwindows(X, Y, input_shape=(config["_rf0"], 32), config=config, variant=var)
 
+    # Force encoder builder to use the effective time length
+    enc = config.setdefault("encoder", {})
+    enc["input_shape"] = [int(config["receptive_field"]), 32]
+    enc["input_length"] = int(config["receptive_field"])
+    config["input_shape"] = [int(config["receptive_field"]), 32]
+
     # GNN adjacency
     A = _maybe_build_adjacency_batch(config, X)
 
     # Split (deterministic front/back for simplicity)
     val_split = float(config.get("val_split", 0.2))
     n = X.shape[0]
-    n_val = max(1, int(round(n * val_split)))
-    n_tr = max(0, n - n_val)
+
+    if n <= 1:
+        # For tiny datasets, use all windows for training and skip validation
+        n_tr = n
+        n_val = 0
+    else:
+        n_val = max(1, int(round(n * val_split)))
+        n_tr = max(1, n - n_val)
+
     print(f"[INFO] Train/Val split: {n_tr}/{n_val} (val_split={val_split})")
 
-    X_tr, X_val = X[:n_tr], X[n_tr:]
-    Y_tr, Y_val = Y[:n_tr], Y[n_tr:]
-    A_tr, A_val = (None, None) if A is None else (A[:n_tr], A[n_tr:])
+    X_tr, X_val = X[:n_tr], X[n_tr:n_tr + n_val]
+    Y_tr, Y_val = Y[:n_tr], Y[n_tr:n_tr + n_val]
+    A_tr, A_val = (None, None) if A is None else (A[:n_tr], A[n_tr:n_tr + n_val])
 
     # Build + compile
     vae = build_vae(config)
@@ -589,11 +646,16 @@ def train_one(config: dict, out_dir: str):
             Ae = _maybe_build_adjacency_batch(config, Xe) if (var in ("cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn")) else None
 
             n_e = Xe.shape[0]
-            n_val_e = max(1, int(round(n_e * val_split)))
-            n_tr_e = max(0, n_e - n_val_e)
-            Xe_tr, Xe_val = Xe[:n_tr_e], Xe[n_tr_e:]
-            Ye_tr, Ye_val = Ye[:n_tr_e], Ye[n_tr_e:]
-            Ae_tr, Ae_val = (None, None) if Ae is None else (Ae[:n_tr_e], Ae[n_tr_e:])
+            if n_e <= 1:
+                n_tr_e = n_e
+                n_val_e = 0
+            else:
+                n_val_e = max(1, int(round(n_e * val_split)))
+                n_tr_e = max(1, n_e - n_val_e)
+
+            Xe_tr, Xe_val = Xe[:n_tr_e], Xe[n_tr_e:n_tr_e + n_val_e]
+            Ye_tr, Ye_val = Ye[:n_tr_e], Ye[n_tr_e:n_tr_e + n_val_e]
+            Ae_tr, Ae_val = (None, None) if Ae is None else (Ae[:n_tr_e], Ae[n_tr_e:n_tr_e + n_val_e])
 
             ds_tr_e = _make_tf_dataset(Xe_tr, Ye_tr, Ae_tr, batch=bs, shuffle=True)
             ds_val_e = _make_tf_dataset(Xe_val, Ye_val, Ae_val, batch=bs, shuffle=False)
@@ -641,32 +703,133 @@ def main():
     parser = argparse.ArgumentParser(description="Experiment 1 – Training Runner")
     parser.add_argument("--config", required=True, help="Path to exp1_<variant>.yaml")
     parser.add_argument("--kick_benchmark", action="store_true", help="Run evaluation benchmark after training")
+
+    # New: knobs used by exp1_run_aoa_aoo.py
+    parser.add_argument("--seed", type=int, default=None, help="Random seed override")
+    parser.add_argument("--ber_exact", type=int, default=None,
+                        help="Exact BER%% to use when pairing noise/clean (also logged as ber_limit)")
+    parser.add_argument("--epochs", type=int, default=None, help="Override epochs from YAML")
+    parser.add_argument("--batch_size", type=int, default=None, help="Override batch_size from YAML")
+    parser.add_argument("--gpu_memory_limit_mb", type=int, default=None,
+                        help="Override performance.gpu_mem_cap_mb")
+    parser.add_argument("--max_train_windows", type=int, default=None,
+                        help="Override max_train_windows from YAML")
+    parser.add_argument("--use_mixed_precision", action="store_true", default=False,
+                        help="Enable Keras mixed_float16 policy")
+    parser.add_argument("--clean_dir", type=str, default=None, help="Override data.clean_dir")
+    parser.add_argument("--noise_dir", type=str, default=None, help="Override data.noise_dir (train+test)")
+    # AoO-specific: superwindow packing
+    parser.add_argument("--ao_k", type=int, default=None,
+                        help="Number of superwindows (k) for attention AoO runs")
+    parser.add_argument("--ao_stride", type=int, default=None,
+                        help="Stride for superwindows; default = receptive_field")
+
     args = parser.parse_args()
 
     cfg_path = args.config
     base_dir = os.path.dirname(cfg_path)
     cfg = load_yaml(cfg_path)
 
-    var = cfg.get("model_type") or variant_name(cfg_path)
-    cfg["model_type"] = var
-
-    cfg.setdefault("paths", {}).setdefault("out_root", os.path.join("results", "exp1"))
-    out_root = cfg["paths"]["out_root"]
-    out_dir = os.path.join(out_root, var)
-    ensure_dirs(out_dir)
-
+    # Merge with base.yaml *first*
     base_yaml = os.path.join(base_dir, "base.yaml")
     if os.path.isfile(base_yaml):
         cfg = deep_update(load_yaml(base_yaml), cfg)
 
-    print(f"[INFO] Running Experiment 1 variant: {var}")
+    # Model type / variant name
+    var = cfg.get("model_type") or variant_name(cfg_path)
+    cfg["model_type"] = var
 
+    # CLI overrides ---------------------------------------------------
+    if args.seed is not None:
+        cfg["seed"] = int(args.seed)
+
+    if args.ber_exact is not None:
+        cfg["ber_exact"] = int(args.ber_exact)
+        # keep ber_limit consistent for logging/grouping
+        cfg["ber_limit"] = int(args.ber_exact)
+
+    if args.epochs is not None:
+        cfg["epochs"] = int(args.epochs)
+
+    if args.batch_size is not None:
+        cfg["batch_size"] = int(args.batch_size)
+
+    if args.max_train_windows is not None:
+        cfg["max_train_windows"] = int(args.max_train_windows)
+
+    if args.gpu_memory_limit_mb is not None:
+        perf = cfg.setdefault("performance", {})
+        perf["gpu_mem_cap_mb"] = int(args.gpu_memory_limit_mb)
+
+    if args.clean_dir is not None:
+        cfg.setdefault("data", {})["clean_dir"] = args.clean_dir
+
+    if args.noise_dir is not None:
+        d = cfg.setdefault("data", {})
+        d["noise_dir"] = args.noise_dir
+        # reasonable default: use same for train/test unless explicitly set
+        d.setdefault("train_noise_dir", args.noise_dir)
+        d.setdefault("test_noise_dir", args.noise_dir)
+
+    if args.use_mixed_precision:
+        try:
+            from keras import mixed_precision
+            mixed_precision.set_global_policy("mixed_float16")
+            cfg.setdefault("performance", {})["mixed_precision"] = True
+            print("[INFO] Mixed precision: mixed_float16")
+        except Exception as e:
+            print(f"[WARN] Could not enable mixed precision: {e}")
+
+    # AoO / superwindow override -------------------------------------
+    if args.ao_k is not None:
+        ao_k = int(args.ao_k)
+        ao_stride = int(args.ao_stride) if args.ao_stride is not None else int(cfg.get("receptive_field", 33))
+
+        cfg["use_superwindow_packing"] = True
+        sw = cfg.setdefault("attn_superwindow", {})
+        sw["num_windows"] = ao_k
+        sw["stride"] = ao_stride
+
+        # Keep architecture selector clean:
+        base_model_type = cfg["model_type"]  # e.g., "cnn_attn" or "gnn_attn"
+
+        # Use this ONLY for output dir + logging:
+        suffix = f"_swx{ao_k}_s{ao_stride}"
+        cfg["_run_name"] = base_model_type + suffix
+    else:
+        cfg["_run_name"] = cfg["model_type"]
+
+
+    # Paths -----------------------------------------------------------
+    cfg.setdefault("paths", {}).setdefault("out_root", os.path.join("results", "exp1"))
+    out_root = cfg["paths"]["out_root"]
+    out_dir = os.path.join(out_root, cfg["_run_name"])
+    ensure_dirs(out_dir)
+
+    print(f"[INFO] Running Experiment 1 variant: {cfg['_run_name']}")
+
+    # Train + eval ----------------------------------------------------
     rmse, _ = train_one(cfg, out_dir)
 
     # results logs (write both rmse_single and rmse for compatibility)
     ensure_dirs("results")
-    row = {"timestamp": datetime.now().isoformat(timespec="seconds"), "variant": var,
-           "rmse_single": rmse, "rmse": rmse}
+    now_ts = datetime.now().isoformat(timespec="seconds")
+
+    # Figure out effective BER
+    ber_limit = cfg.get("ber_exact", cfg.get("ber_limit", None))
+    rf_val = cfg.get("receptive_field", "")
+
+    row = {
+        "timestamp": now_ts,
+        "variant": cfg["_run_name"],
+        "model_type": cfg.get("model_type", ""),
+        "receptive_field": rf_val,
+        "ber_limit": ber_limit,
+        "rmse_single": rmse,
+        "rmse": rmse,
+    }
+
+    # Global log (append)
     eval_log_path = os.path.join("results", "eval_log.csv")
     if os.path.isfile(eval_log_path):
         try:
@@ -679,12 +842,21 @@ def main():
     df.to_csv(eval_log_path, index=False)
     print("[LOGGED] results/eval_log.csv")
 
+    # Per-variant log (append, NOT overwrite) for AoA/AoO harvesting
     v_log = os.path.join(out_dir, "eval.csv")
-    pd.DataFrame([row]).to_csv(v_log, index=False)
+    if os.path.isfile(v_log):
+        try:
+            df_v = pd.read_csv(v_log)
+        except Exception:
+            df_v = pd.DataFrame(columns=row.keys())
+        df_v = pd.concat([df_v, pd.DataFrame([row])], ignore_index=True)
+    else:
+        df_v = pd.DataFrame([row])
+    df_v.to_csv(v_log, index=False)
     print(f"[LOGGED] {v_log}")
 
     if args.kick_benchmark:
-        _kick_benchmark(config_dir=os.path.dirname(cfg_path), variant=var)
+        _kick_benchmark(config_dir=os.path.dirname(cfg_path), variant=cfg["model_type"])
 
 if __name__ == "__main__":
     main()

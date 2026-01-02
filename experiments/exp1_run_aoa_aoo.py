@@ -90,15 +90,13 @@ def run_cmd(cmd_list, env=None, cwd=None):
 
 
 def exp1_run_supports_ao_flags(run_one_path):
-    """Detect whether exp1_run.py supports --ao_k / --ao_stride by checking its --help."""
+    """Robust detection without relying on truncated --help output."""
     try:
-        rc, out = run_cmd([sys.executable, run_one_path, "--help"])
-        if rc == 0:
-            help_text = "\n".join(out)
-            return ("--ao_k" in help_text) and ("--ao_stride" in help_text)
+        with open(run_one_path, "r", encoding="utf-8") as f:
+            txt = f.read()
+        return ("--ao_k" in txt) and ("--ao_stride" in txt)
     except Exception:
-        pass
-    return False
+        return False
 
 
 def harvest_eval_csvs(out_root, t0_iso=None):

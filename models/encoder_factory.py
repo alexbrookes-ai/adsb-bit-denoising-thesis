@@ -46,11 +46,17 @@ def build_encoder_inputs(config: dict) -> List[tf.keras.Input]:
       [x_in, adj_in] for GNN / hybrid
     """
     # Resolve T, F from input_shape, fallback to receptive_field
-    if "input_shape" in config and config["input_shape"] is not None:
+    enc_cfg = (config.get("encoder", {}) or {})
+
+    # Prefer encoder overrides (AoO sets these)
+    if enc_cfg.get("input_shape") is not None:
+        T, F = int(enc_cfg["input_shape"][0]), int(enc_cfg["input_shape"][1])
+    elif enc_cfg.get("input_length") is not None:
+        T, F = int(enc_cfg["input_length"]), 32
+    elif config.get("input_shape") is not None:
         T, F = int(config["input_shape"][0]), int(config["input_shape"][1])
     else:
-        T = int(config["receptive_field"])
-        F = 32
+        T, F = int(config.get("receptive_field", 33)), 32
 
     x_in = keras.Input(shape=(T, F), name="x_in")
 

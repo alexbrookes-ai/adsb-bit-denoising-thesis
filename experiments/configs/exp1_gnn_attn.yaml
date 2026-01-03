@@ -3,7 +3,7 @@ model_type: gnn_attn
 latent_dim: 16
 beta: 1.0
 
-# Parity with CNN/CNN+attn
+# AoA: baseline receptive field
 receptive_field: 33
 input_shape: [33, 32]
 
@@ -22,25 +22,17 @@ attn:
   ff_dim: 64
   dropout: 0.1
 
-# Training parity
-batch_size: 32
-epochs: 10
-ber_limit: 30
-
 # Force apples-to-apples: one window, no packing
 attn_superwindow:
   num_windows: 1
-  stride: 33        # ignored when num_windows=1; keeps intent clear
+  stride: 33
   label_mode: center
   pad_mode: drop
 
-# Fair apples-to-apples knobs (identical across variants)
-epochs: 30            # shared *cap*; gives ES room (use 10 if you must keep runtime)
+# Training parity / shared knobs
+epochs: 30
 batch_size: 32
 ber_limit: 30
-receptive_field: 33
-latent_dim: 16
-beta: 1.0
 val_split: 0.20
 seed: 1337
 
@@ -53,4 +45,3 @@ lr_plateau:
   factor: 0.5
   patience: 1
   min_lr: 1.0e-5
-

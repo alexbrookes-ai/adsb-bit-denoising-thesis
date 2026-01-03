@@ -52,8 +52,8 @@ DEFAULT_CONFIGS = [
 ]
 
 ATTN_CONFIGS = [
-    "exp1_cnn_attn.yaml",
-    "exp1_gnn_attn.yaml",
+    "exp1_cnn_attn_swx4_s33.yaml",
+    "exp1_gnn_attn_swx4_s33.yaml",
 ]
 
 
@@ -127,7 +127,13 @@ def harvest_eval_csvs(out_root, t0_iso=None):
                 return
 
             # BER lives in 'ber_limit' column in our per-run logs (exact if --ber_exact was used)
-            ber_raw = rec.get("ber_limit", "")
+            # Try multiple possible BER column names
+            ber_raw = (
+                rec.get("ber_exact", None) or
+                rec.get("ber", None) or
+                rec.get("ber_percent", None) or
+                rec.get("ber_limit", None)  # fallback
+            )
             try:
                 ber_val = int(float(ber_raw)) if ber_raw not in ("", None) else None
             except Exception:
@@ -223,7 +229,7 @@ def main():
     ap.add_argument("--max_train_windows", type=int, default=None)
     ap.add_argument("--use_mixed_precision", action="store_true", default=False)
     # Multi-BER + repeats
-    ap.add_argument("--bers", type=int, nargs="*", default=[40],
+    ap.add_argument("--bers", type=int, nargs="*", default=[10, 20, 30, 40],
                     help="Exact BER%% values to test (e.g., --bers 10 20 30 40)")
     ap.add_argument("--repeats", type=int, default=1,
                     help="Independent runs per BER per variant (varying seed/file)")

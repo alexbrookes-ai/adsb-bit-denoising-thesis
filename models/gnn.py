@@ -95,7 +95,7 @@ class LocalSelfAttention1D(layers.Layer):
 
     def build(self, input_shape):
         c = int(input_shape[-1])
-        hidden = max(self.ff_dim, 4 * c)
+        hidden = self.ff_dim
         self.ff1 = layers.Dense(hidden, activation="gelu", name=f"{self.name}_ff1")
         self.ff2 = layers.Dense(c, name=f"{self.name}_ff2")
         super().build(input_shape)

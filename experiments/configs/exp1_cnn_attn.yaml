@@ -1,3 +1,4 @@
+# experiments/configs/exp1_cnn_attn.yaml
 # CNN + local attention encoder experiment
 model_type: cnn_attn
 use_cross_attention: true

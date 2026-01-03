@@ -1,0 +1,33 @@
+# CNN + local attention encoder experiment (AoO: swx4, stride=33)
+model_type: cnn_attn
+use_cross_attention: false   # CNN-only; keep cross-modal off
+
+# AoO window packing: 4 non-overlapping windows of size 33
+attn_superwindow:
+  num_windows: 4
+  stride: 33
+  label_mode: center
+  pad_mode: drop
+
+# Expanded temporal context (4 x 33)
+receptive_field: 132
+input_shape: [132, 32]
+
+# Fair apples-to-oranges knobs (keep identical elsewhere)
+epochs: 30            # shared *cap*; gives ES room
+batch_size: 32
+ber_limit: 30
+latent_dim: 16
+beta: 1.0
+val_split: 0.20
+seed: 1337
+
+early_stop:
+  enabled: true
+  patience: 3
+
+lr_plateau:
+  enabled: true
+  factor: 0.5
+  patience: 1
+  min_lr: 1.0e-5

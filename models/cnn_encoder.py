@@ -1,4 +1,5 @@
 from keras import layers, Model, Input, regularizers
+import tensorflow as tf
 from models.sampling import Sampling
 from models.transformer_layers import add_local_attention  # must accept (B, T, F) if use_attention=True
 
@@ -30,6 +31,24 @@ def build_cnn_encoder(input_shape, latent_dim=16, use_attention=False):
     """
     l2 = regularizers.l2(1e-4)
     time_steps, bit_dim = input_shape
+
+    def _attn_cfg_for_rf(T: int):
+        # Keep AoA unchanged (T=33 uses defaults by returning None)
+        # Scale only when RF grows (AoO, e.g., 132)
+        if T <= 40:
+            return None
+
+        # Reasonable first upscale for AoO:
+        # - d_model: 128 -> 256 (or 384 if you want more)
+        # - heads:   4   -> 8
+        # - ff_dim:  256 -> 512 (or 768)
+        return dict(
+            d_model=256,
+            num_heads=8,
+            ff_dim=1024,
+            dropout=0.1,
+        )
+
 
     # (B, T, 32)
     inputs = Input(shape=input_shape, name="encoder_input")
@@ -77,7 +96,14 @@ def build_cnn_encoder(input_shape, latent_dim=16, use_attention=False):
         x_seq = layers.Reshape((time_steps, -1), name="to_sequence_TF")(x)  # (B, T, F)
 
         # Apply local attention over time; implementation may return (output, weights)
-        attn_out = add_local_attention(x_seq)
+        cfg = _attn_cfg_for_rf(time_steps)
+        if cfg is None:
+            # AoA: unchanged defaults
+            attn_out = add_local_attention(x_seq)
+        else:
+            # AoO: scaled attention
+            attn_out = add_local_attention(x_seq, name="local_attn_ooscaled", **cfg)
+
 
         # Normalize to a single tensor if a tuple/list is returned
         if isinstance(attn_out, (list, tuple)):
@@ -89,7 +115,16 @@ def build_cnn_encoder(input_shape, latent_dim=16, use_attention=False):
         # Aggregate depending on rank: (B,T,F') -> pool; (B,F') -> already reduced
         rank = len(attn_out.shape)
         if rank == 3:
-            x = layers.GlobalAveragePooling1D(name="gap_time")(attn_out)  # (B, F')
+            if cfg is None:
+                # AoA: unchanged
+                x = layers.GlobalAveragePooling1D(name="gap_time")(attn_out)
+            else:
+                # AoO: learned weighted pooling over time (better than mean for long T)
+                w = layers.Dense(1, activation=None, name="pool_score_ooscaled")(attn_out)  # (B,T,1)
+                w = layers.Softmax(axis=1, name="pool_softmax_ooscaled")(w)                 # (B,T,1)
+                x = layers.Lambda(lambda tw: tf.reduce_sum(tw[0] * tw[1], axis=1),
+                                name="pool_weighted_ooscaled")([attn_out, w])
+
         elif rank == 2:
             x = attn_out  # already (B, F')
         else:

@@ -70,8 +70,20 @@ def build_encoder_inputs(config: dict) -> List[tf.keras.Input]:
     gshape = enc_cfg.get("gnn_input_shape")
     if gshape is None:
         # Fallback: (T-1, V, V) with a safe default for V
-        V = int(enc_cfg.get("V", 35))
-        gshape = (T - 1, V, V)
+        gshape = enc_cfg.get("gnn_input_shape")
+        if gshape is None:
+            # Fallback: infer V from bit-wording mode (default 4x8 words)
+            wording = (config.get("gnn_wording", {}) or {})
+            mode = str(wording.get("mode", "four_8bit_words")).lower().strip()
+
+            if mode == "sign_exp_frac_padded":
+                V_default = 5
+            else:
+                V_default = 4
+
+            V = int(enc_cfg.get("V", V_default))
+            gshape = (T - 1, V, V)
+
     adj_in = keras.Input(shape=tuple(gshape), name="adj_in")
     return [x_in, adj_in]
 

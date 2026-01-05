@@ -1,4 +1,21 @@
 # models/vae_builder.py
+# ----------------------------------------------------------------------
+# VAE builder (repo-native)
+#
+# FIX (loss sweep correctness + repo layout):
+# - Use the actual repo modules:
+#     * models/vae_decoder.py -> build_decoder
+#     * models/encoder_factory.py -> build_encoder_inputs, build_encoder
+#     * models/vae_model.py -> VAE
+#     * models/sampling.py -> Sampling
+# - Apply per-run loss config via training.losses.configure_loss(config['loss'])
+#   (global module config used by training/losses.py reconstruction_loss).
+# - Do NOT require separate YAMLs per loss; exp0 injects config['loss'] per run.
+# ----------------------------------------------------------------------
+
+from __future__ import annotations
+
+from typing import Any, Dict
 
 from tensorflow import keras
 from tensorflow.keras import layers
@@ -10,74 +27,104 @@ from models.sampling import Sampling
 # Unified encoder factory (handles cnn / gnn / hybrids ± attention)
 from models.encoder_factory import build_encoder_inputs, build_encoder
 
+# Loss configuration (global, set once per run)
+import training.losses as _losses_mod
+
 
 def _maybe_pool_time(x, name: str):
     """
     If x is (B, T, D) (rank-3), reduce over time to (B, D).
     If x is already (B, D), return as-is.
     """
-    r = getattr(x.shape, "rank", None)
+    r = getattr(getattr(x, "shape", None), "rank", None)
     if r == 3:
         return layers.GlobalAveragePooling1D(name=name)(x)
     return x
 
 
-def build_vae(config):
+def _apply_loss_cfg_best_effort(config: Dict[str, Any]) -> None:
+    """
+    Ensure training/losses.py uses this run's loss config.
+
+    IMPORTANT:
+    - This config is GLOBAL inside training/losses.py.
+    - exp0 runs multiple trainings sequentially, so it MUST re-apply before each train_one().
+    - Calling it here is safe, and provides a second guardrail in case train_one changes.
+    """
+    loss_cfg = config.get("loss", {})
+    if not isinstance(loss_cfg, dict):
+        loss_cfg = {}
+        config["loss"] = loss_cfg
+
+    configure = getattr(_losses_mod, "configure_loss", None)
+    if callable(configure):
+        try:
+            configure(loss_cfg)
+        except Exception as e:
+            print(f"[WARN] training.losses.configure_loss(loss_cfg) failed in build_vae: {e}")
+
+
+def build_vae(config: Dict[str, Any]) -> VAE:
     """
     Assemble encoder, decoder, and VAE model from config.
 
-    Keys used:
-      - model_type: one of
-          "cnn", "cnn_attn", "cnn_gnn", "cnn_gnn_attn", "gnn", "gnn_attn"
-      - input_shape: (T, 32)
-      - encoder.gnn_input_shape (or top-level gnn_input_shape): (T-1, V, V)
-          required for *cnn_gnn*, *cnn_gnn_attn*, *gnn*, *gnn_attn*
-      - latent_dim: int (default 16)
-      - beta: float (default 1.0)
-
-    Notes:
-      • All encoder variants are built via models.encoder_factory:
-            enc_inputs = build_encoder_inputs(config)        # dict of Keras Inputs
-            enc_seq, enc_meta = build_encoder(config, enc_inputs)
-        where enc_seq has shape (B, T, D) or (B, D).
-      • Any local/cross attention for *_attn models is applied inside the factory
-        for apples-to-apples parity.
+    Expected keys:
+      - model_type (str)
+      - input_shape (list/tuple): [T, 32]
+      - latent_dim (int) optional
+      - beta (float) optional
+      - loss (dict) optional: recon_type, soft_value_lambda, huber_delta, ...
     """
-    model_type  = config["model_type"]
-    input_shape = tuple(config["input_shape"])
-    latent_dim  = int(config.get("latent_dim", 16))
-    beta        = float(config.get("beta", 1.0))
+    if not isinstance(config, dict):
+        raise TypeError(f"build_vae expects config dict; got {type(config)}")
+
+    # Apply loss config early (guardrail).
+    _apply_loss_cfg_best_effort(config)
+
+    model_type = str(config.get("model_type", "vae"))
+    input_shape = tuple(config["input_shape"])  # required by your runner
+    latent_dim = int(config.get("latent_dim", 16))
+    beta = float(config.get("beta", 1.0))
 
     # ---------------------------
     # Encoder (unified)
     # ---------------------------
-    enc_inputs = build_encoder_inputs(config)           # {"x_in": ..., "adj_in": ...} or {"x_in": ...}
-    enc_seq, _ = build_encoder(config, enc_inputs)      # (B,T,D) or (B,D)
+    enc_inputs = build_encoder_inputs(config)
+    enc_seq, _ = build_encoder(config, enc_inputs)
 
     # ---------------------------
     # VAE latent head
     # ---------------------------
-    z_mean    = layers.Dense(latent_dim, name="z_mean")(enc_seq)
+    z_mean = layers.Dense(latent_dim, name="z_mean")(enc_seq)
     z_log_var = layers.Dense(latent_dim, name="z_log_var")(enc_seq)
 
-    # Ensure vector latents regardless of encoder output rank
-    z_mean    = _maybe_pool_time(z_mean,    "z_mean_pool")
+    # If encoder is sequence-shaped, pool to (B, D)
+    z_mean = _maybe_pool_time(z_mean, "z_mean_pool")
     z_log_var = _maybe_pool_time(z_log_var, "z_log_var_pool")
 
     z = Sampling(name="z")([z_mean, z_log_var])
 
-    encoder_model = keras.Model(enc_inputs, [z_mean, z_log_var, z],
-                                name=f"encoder_{model_type}")
+    encoder_model = keras.Model(
+        enc_inputs,
+        [z_mean, z_log_var, z],
+        name=f"encoder_{model_type}",
+    )
 
     # ---------------------------
-    # Decoder (shared across variants)
+    # Decoder
     # ---------------------------
     decoder = build_decoder(output_shape=input_shape, latent_dim=latent_dim)
 
     # ---------------------------
-    # Assemble VAE
+    # VAE wrapper
     # ---------------------------
-    return VAE(encoder_model, decoder, beta=beta)
+    vae = VAE(encoder_model, decoder, beta=beta)
 
+    # Optional sanity print: what does losses.py think is active?
+    try:
+        if hasattr(_losses_mod, "_LOSS_CFG") and isinstance(_losses_mod._LOSS_CFG, dict):
+            print(f"[INFO] build_vae(): losses.py live recon_type={_losses_mod._LOSS_CFG.get('recon_type')}")
+    except Exception:
+        pass
 
-
+    return vae

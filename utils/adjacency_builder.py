@@ -1,5 +1,6 @@
 # utils/adjacency_builder.py
 from __future__ import annotations
+
 import numpy as np
 from dataclasses import dataclass
 from typing import Tuple, List
@@ -8,17 +9,41 @@ from typing import Tuple, List
 @dataclass
 class AdjacencyConfig:
     """
-    Configuration for building inter-layer adjacency (t-1 -> t) for IEEE-754 float32.
+    Configuration for building inter-layer adjacency (t-1 -> t).
+
+    Two supported input “node layouts”:
+
+    (A) IEEE-754 bit layout (classic):
+        Input bits shape: (T,32) or (B,T,32)
+        Output adjacency: (T-1,35,35) or (B,T-1,35,35)
+        Nodes: 0..31 are bits, 32=sign_bucket, 33=exp_bucket, 34=frac_bucket
+
+    (B) Word-node layout (NEW):
+        Input bits shape: (T,N,8) or (B,T,N,8) OR packed (T,N*8) / (B,T,N*8)
+        Output adjacency: (T-1,N,N) or (B,T-1,N,N)
+        Nodes: N “word nodes”, each represented by 8 bits.
 
     bit_order:
-        "msb_first"  -> [0]=sign, [1..8]=exponent (MSB->LSB), [9..31]=fraction (MSB->LSB)
-        "lsb_first"  -> [31]=sign, [23..30]=exponent (LSB->MSB), [0..22]=fraction (LSB->MSB)
+        For IEEE-754:
+          "msb_first"  -> [0]=sign, [1..8]=exponent (MSB->LSB), [9..31]=fraction (MSB->LSB)
+          "lsb_first"  -> [31]=sign, [23..30]=exponent (LSB->MSB), [0..22]=fraction (LSB->MSB)
+        For word-nodes (8-bit words):
+          Controls bit significance when converting an 8-bit word to an int:
+          - msb_first: first bit is MSB
+          - lsb_first: first bit is LSB
+
     add_identity_for_unchanged:
-        If True, add identity edges for bits that do not change between t-1 and t.
+        IEEE mode: add identity edges for bits that do not change between t-1 and t.
+        Word mode: add identity edges for words that do not change between t-1 and t.
+
     bucket_persistence:
-        If >0, add bucket_{t-1} -> bucket_t with this weight every step.
+        IEEE mode: add bucket_{t-1} -> bucket_t with this weight every step.
+        Word mode: if >0, add identity persistence (i->i) with this extra weight each step.
+                 (There are no separate “bucket” nodes in word mode.)
+
     dtype:
         Output dtype for adjacency matrices.
+
     eps:
         Small numerical epsilon for comparisons.
     """
@@ -29,6 +54,9 @@ class AdjacencyConfig:
     eps: float = 1e-12
 
 
+# =============================================================================
+# IEEE-754 (32-bit) adjacency (original behavior)
+# =============================================================================
 def _index_slices_32bit(order: str) -> Tuple[int, np.ndarray, np.ndarray]:
     """
     Return (sign_idx, exponent_indices, fraction_indices) as numpy arrays of positions in [0..31].
@@ -138,13 +166,11 @@ def _route_subgraph_transition(
 
     # Quick exits
     if len(one_to_zero) == 0 and len(zero_to_one) == 0:
-        # Bucket persistence still applies below
         if cfg.bucket_persistence > 0:
             adj[bucket_prev, bucket_curr] += cfg.bucket_persistence
         return
 
     w = field_weights
-
     prev_sum = float(np.sum(in_field_prev * np.array([w[int(b)] for b in field_indices])))
     curr_sum = float(np.sum(in_field_curr * np.array([w[int(b)] for b in field_indices])))
 
@@ -188,7 +214,6 @@ def _route_subgraph_transition(
             for i, vi in chosen:
                 adj[i, j] += vi
 
-    # Bucket persistence
     if cfg.bucket_persistence > 0:
         adj[bucket_prev, bucket_curr] += cfg.bucket_persistence
 
@@ -207,10 +232,8 @@ def _route_sign_transition(
     if cfg.add_identity_for_unchanged and prev == curr:
         adj[sign_idx, sign_idx] += 1.0
     if prev != curr:
-        # draw s_{t-1} -> sign_bucket_t, and sign_bucket_{t-1} -> s_t
         adj[sign_idx, sign_bucket_curr] += 1.0
         adj[sign_bucket_prev, sign_idx] += 1.0
-    # Bucket persistence
     if cfg.bucket_persistence > 0:
         adj[sign_bucket_prev, sign_bucket_curr] += cfg.bucket_persistence
 
@@ -231,26 +254,15 @@ def build_interlayer_adjacency_single(
     if bits_tminus1.shape[0] != 32 or bits_t.shape[0] != 32:
         raise ValueError("bits_tminus1 and bits_t must be shape (32,)")
 
-    # Prepare indices and weights
     sign_idx, exp_idx, frac_idx = _index_slices_32bit(cfg.bit_order)
-    sign_w, exp_w, frac_w = _value_weights(cfg.bit_order)
+    _, exp_w, frac_w = _value_weights(cfg.bit_order)
     sb, eb, fb = _bucket_indices()
 
-    # Initialize adjacency
     adj = np.zeros((35, 35), dtype=cfg.dtype)
 
-    # Route sign
     _route_sign_transition(adj, bits_tminus1, bits_t, sign_idx, sb, sb, cfg)
-
-    # Route exponent
-    _route_subgraph_transition(
-        adj, bits_tminus1, bits_t, exp_idx, exp_w, bucket_prev=eb, bucket_curr=eb, cfg=cfg
-    )
-
-    # Route fraction
-    _route_subgraph_transition(
-        adj, bits_tminus1, bits_t, frac_idx, frac_w, bucket_prev=fb, bucket_curr=fb, cfg=cfg
-    )
+    _route_subgraph_transition(adj, bits_tminus1, bits_t, exp_idx, exp_w, bucket_prev=eb, bucket_curr=eb, cfg=cfg)
+    _route_subgraph_transition(adj, bits_tminus1, bits_t, frac_idx, frac_w, bucket_prev=fb, bucket_curr=fb, cfg=cfg)
 
     return adj
 
@@ -260,8 +272,6 @@ def build_interlayer_adjacency_sequence(
     cfg: AdjacencyConfig = AdjacencyConfig(),
 ) -> np.ndarray:
     """
-    Build inter-layer adjacency for a sequence of bits.
-
     bits_seq: (T, 32) array of {0,1} or floats in [0,1] (thresholded at >0.5)
     returns: (T-1, 35, 35)
     """
@@ -281,8 +291,6 @@ def build_batch_interlayer_adjacency(
     cfg: AdjacencyConfig = AdjacencyConfig(),
 ) -> np.ndarray:
     """
-    Build inter-layer adjacency for a batch of sequences.
-
     bits_batch: (B, T, 32) array of {0,1} or floats in [0,1] (thresholded at >0.5)
     returns: (B, T-1, 35, 35)
     """
@@ -297,6 +305,116 @@ def build_batch_interlayer_adjacency(
     return out
 
 
+# =============================================================================
+# Word-node adjacency (NEW)
+# =============================================================================
+def _to_word_ints(bits_8: np.ndarray, order: str) -> np.ndarray:
+    """
+    bits_8: (..., 8) in {0,1} or floats; returns uint8 ints with bit significance per order.
+    """
+    b = (np.asarray(bits_8) > 0.5).astype(np.uint8)
+    if b.shape[-1] != 8:
+        raise ValueError(f"_to_word_ints expected last dim=8, got {b.shape}")
+
+    if order not in ("msb_first", "lsb_first"):
+        raise ValueError(f"bit_order must be 'msb_first' or 'lsb_first', got {order}")
+
+    if order == "msb_first":
+        weights = (1 << np.arange(7, -1, -1, dtype=np.uint8))
+    else:
+        weights = (1 << np.arange(0, 8, dtype=np.uint8))
+
+    # safe upcast for multiply
+    return np.sum(b.astype(np.uint16) * weights.astype(np.uint16), axis=-1).astype(np.uint8)
+
+
+def _ensure_wordnode_view(arr: np.ndarray) -> np.ndarray:
+    """
+    Accepts:
+      - (B,T,N,8) or (T,N,8)
+      - packed (B,T,N*8) or (T,N*8)  (interpreted as N words of 8 bits)
+    Returns:
+      - (B,T,N,8)
+    """
+    a = np.asarray(arr)
+    if a.ndim == 4 and a.shape[-1] == 8:
+        # (B,T,N,8)
+        return a
+    if a.ndim == 3 and a.shape[-1] == 8:
+        # (T,N,8) -> add batch
+        return a[None, ...]
+    if a.ndim == 3 and (a.shape[-1] % 8 == 0) and a.shape[-1] != 32:
+        # (B,T,N*8) packed
+        B, T, D = a.shape
+        N = D // 8
+        return a.reshape(B, T, N, 8)
+    if a.ndim == 2 and (a.shape[-1] % 8 == 0) and a.shape[-1] != 32:
+        # (T,N*8) packed
+        T, D = a.shape
+        N = D // 8
+        return a.reshape(1, T, N, 8)
+    raise ValueError(f"Expected word-node shapes (B,T,N,8)/(T,N,8) or packed (B,T,N*8)/(T,N*8); got {a.shape}")
+
+
+def build_wordnode_adjacency(
+    bits_words: np.ndarray,
+    cfg: AdjacencyConfig = AdjacencyConfig(),
+) -> np.ndarray:
+    """
+    Build inter-layer adjacency for word-node sequences.
+
+    Input:
+      bits_words:
+        - (B,T,N,8) or (T,N,8)
+        - OR packed (B,T,N*8) / (T,N*8)
+
+    Output:
+      - (B,T-1,N,N)
+
+    Rule:
+      - identity edge i->i if unchanged (optional)
+      - if changed, connect i_{t-1} -> i_t with weight 1.0 (always)
+      - bucket_persistence (>0) adds cfg.bucket_persistence to i->i every step
+        (acts like “temporal persistence” since we don’t have extra bucket nodes)
+    """
+    bw = _ensure_wordnode_view(bits_words)  # (B,T,N,8)
+    B, T, N, _ = bw.shape
+    if T < 2:
+        raise ValueError(f"Need T>=2 to build inter-layer adjacency; got T={T}")
+
+    out = np.zeros((B, T - 1, N, N), dtype=cfg.dtype)
+
+    # word ints: (B,T,N)
+    w = _to_word_ints(bw, order=cfg.bit_order)
+
+    for b in range(B):
+        for t in range(T - 1):
+            prev = w[b, t]     # (N,)
+            curr = w[b, t + 1] # (N,)
+            same = (prev == curr)
+
+            A = out[b, t]
+
+            # Always allow self-transition (stability), so encoder has a sane base adjacency
+            # (even if add_identity_for_unchanged=False, we still keep a minimal self edge)
+            np.fill_diagonal(A, 1.0)
+
+            if cfg.add_identity_for_unchanged:
+                # unchanged gets an extra boost
+                for i in np.where(same)[0]:
+                    A[i, i] += 1.0
+
+            # For changed words, keep i->i as 1.0 (already set). Optionally you can
+            # add extra cross-word coupling here later; we keep it conservative.
+
+            if cfg.bucket_persistence > 0:
+                # persistence boost on diagonal
+                for i in range(N):
+                    A[i, i] += cfg.bucket_persistence
+
+    return out
+
+
 # -------------------------------------------------------------------------
 # Convenience entry point (what exp1_run.py imports)
 # -------------------------------------------------------------------------
@@ -308,17 +426,29 @@ def build_interlayer_adjacency(
     Compatibility wrapper.
 
     Accepts:
+
+    IEEE mode:
       - (B, T, 32) -> returns (B, T-1, 35, 35)
-      - (T, 32)    -> returns (1, T-1, 35, 35)  (batch dimension=1)
+      - (T, 32)    -> returns (1, T-1, 35, 35)
+
+    Word-node mode (NEW):
+      - (B, T, N, 8) -> returns (B, T-1, N, N)
+      - (T, N, 8)    -> returns (1, T-1, N, N)
+      - packed (B, T, N*8) -> returns (B, T-1, N, N)  (only when N*8 != 32)
+      - packed (T, N*8)    -> returns (1, T-1, N, N)  (only when N*8 != 32)
 
     Bits may be {0,1} or floats in [0,1]; values are thresholded at >0.5.
     """
     arr = np.asarray(bits)
+
+    # IEEE fast path
     if arr.ndim == 3 and arr.shape[-1] == 32:
         return build_batch_interlayer_adjacency(arr, cfg)
     if arr.ndim == 2 and arr.shape[-1] == 32:
         return build_interlayer_adjacency_sequence(arr, cfg)[None, ...]
-    raise ValueError(f"Expected (B,T,32) or (T,32); got shape {arr.shape}")
+
+    # Word-node path
+    return build_wordnode_adjacency(arr, cfg)
 
 
 __all__ = [
@@ -327,4 +457,5 @@ __all__ = [
     "build_batch_interlayer_adjacency",
     "build_interlayer_adjacency_sequence",
     "build_interlayer_adjacency_single",
+    "build_wordnode_adjacency",
 ]

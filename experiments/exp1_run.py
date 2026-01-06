@@ -1,24 +1,42 @@
-# experiments/exp1_run.py
-# ----------------------------------------------------------------------
-# Experiment 1 training/eval runner (DROP-IN, updated 2026-01-06)
-# - Robust BER pairing (noise ↔ clean) with multiple extensions
-# - Targets are ALWAYS 32-bit latitude bitfields from CLEAN CSV
-# - Optional GNN adjacency + "wording" support to align V for new encoders
-# - Curriculum warmup (fixed stages) + optional per-epoch curriculum
-# - Superwindow packing (AoO) for attention variants (CNN-attn + GNN-attn)
-# - OOM-safe batched eval; decodes bits → float via tensor_to_float
-# - Supports fixed eval manifests (exp0) + per-file/per-BER eval logs
-# - Honors YAML callback knobs:
-#     early_stop.enabled / patience
-#     lr_plateau.enabled / factor / patience / min_lr
-#
-# NEW (fix for exp1_run_gnn_encoders.py):
-# - Adds CLI flag: --run_name
-#   If provided, overrides the output folder name (cfg["_run_name"]) without
-#   changing cfg["model_type"].
-# ----------------------------------------------------------------------
+#!/usr/bin/env python3
+"""
+experiments/exp1_run.py
+----------------------------------------------------------------------
+Experiment 1 training/eval runner (DROP-IN, updated 2026-01-06)
+- Robust BER pairing (noise ↔ clean) with multiple extensions
+- Targets are ALWAYS 32-bit latitude bitfields from CLEAN CSV
+- Optional GNN adjacency + "wording" support to align V for new encoders
+- Curriculum warmup (fixed stages) + optional per-epoch curriculum
+- Superwindow packing (AoO) for attention variants (CNN-attn + GNN-attn)
+- OOM-safe batched eval; decodes bits → float via tensor_to_float
+- Supports fixed eval manifests (exp0) + per-file/per-BER eval logs
+- Honors YAML callback knobs:
+    early_stop.enabled / patience
+    lr_plateau.enabled / factor / patience / min_lr
 
-import os, sys, re, glob, json, time, random, argparse, subprocess, math
+NEW (fix for exp1_run_gnn_encoders.py):
+- Adds CLI flag: --run_name
+  If provided, overrides the output folder name (cfg["_run_name"]) without
+  changing cfg["model_type"].
+
+NEW (u32 dataset pairing fix, 2026-01-06):
+- Supports noisy *.npz produced by data_processing/redataset_u32.py:
+    * reads source_clean_csv from the npz when available
+    * falls back to basename match under <clean_dir>/clean_csv
+    * auto-canonicalizes clean_dir when pointed at dataset root
+- Noise discovery is recursive (handles nested Train_Validation layouts)
+
+FIXES (this drop-in):
+- sys.path injection moved BEFORE any repo imports (prevents import errors)
+- clean_dir canonicalization no longer depends on folder name; uses existence of clean_csv/
+- noise discovery is BER-token-gated and prefers .npz if any exist under noise_dir
+- deterministic noise file selection (no random.choice) unless user explicitly wants randomization
+- FIX (AoO + GNN crash): adjacency time now ALWAYS matches the actual encoder input time
+  (i.e., uses superwindow T when superwindow packing is enabled)
+----------------------------------------------------------------------
+"""
+
+import os, sys, re, glob, json, time, random, argparse, subprocess, math, hashlib
 from datetime import datetime
 from typing import Tuple, Optional, Dict, Any, List
 
@@ -29,9 +47,23 @@ import tensorflow as tf
 import keras
 from keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
 
+# ----------------------------------------------------------------------
+# Ensure repo root is on sys.path BEFORE importing repo modules
+# ----------------------------------------------------------------------
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
+
+from data_processing.loader import load_one_pair_by_paths
+from models.vae_builder import build_vae
+from utils.adjacency_builder import AdjacencyConfig, build_interlayer_adjacency
+from data_processing.bit_utils import tensor_to_float
+
+# NEW: word-node splitter used to align adjacency with new GNN encoders
+try:
+    from models.gnn_blocks import bits_to_word_nodes
+except Exception:
+    bits_to_word_nodes = None
 
 # ----------------------------------------------------------------------
 # Optional registry imports (best-effort)
@@ -60,17 +92,6 @@ def _import_custom_registry():
     print("[INFO] Custom class/function registry imported." if ok else "[WARN] Custom registry modules not found (proceeding).")
 
 _import_custom_registry()
-
-from models.vae_builder import build_vae
-from utils.adjacency_builder import AdjacencyConfig, build_interlayer_adjacency
-from data_processing.bit_utils import tensor_to_float
-from data_processing.preprocess import reformat_lat_only_bitmaps, create_rolling_tensor
-
-# NEW: word-node splitter used to align adjacency with new GNN encoders
-try:
-    from models.gnn_blocks import bits_to_word_nodes
-except Exception:
-    bits_to_word_nodes = None
 
 # ----------------------------------------------------------------------
 # Loss configuration hookup
@@ -112,10 +133,15 @@ def _mirror_loss_cfg_to_top_level(config: dict):
         "soft_value_normalize",
         "soft_value_scale",
         "soft_value_clip_err_abs",
+        "soft_value_clip_err_abs",  # keep legacy
         "soft_value_clip_abs",
         "soft_value_warmup_steps",
         "soft_value_apply_to",
         "soft_value_scope",
+        "validexp_lambda",
+        "validexp_scope",
+        "ieee_weighted_scope",
+        "ieee_field_weights",
     ]
     for k in keys:
         if k in loss:
@@ -247,20 +273,42 @@ def _set_threads_and_memory(config: dict):
 # ----------------------------------------------------------------------
 # Data discovery & robust pairing (BER-aware)
 # ----------------------------------------------------------------------
-ALLOWED_EXTS = (".csv.gz", ".csv", ".gz", ".gv")
+BER_TOKEN_RE = re.compile(r"BER(\d{1,3})(?=[^/]*$)")
 
-def _read_table_any(path: str) -> pd.DataFrame:
+# Legacy noise formats supported (but .npz preferred if present)
+LEGACY_NOISE_EXTS = (".gv", ".csv.gz", ".csv", ".gz")
+NPZ_EXT = (".npz",)
+
+def _canonical_clean_dir(clean_dir: str) -> str:
+    """
+    Canonicalize clean_dir robustly.
+
+    Accepts:
+      - dataset root (contains clean_csv/ subdir)
+      - clean_csv/ directory itself
+      - legacy clean directory
+
+    Rule:
+      - If <clean_dir>/clean_csv exists, use it.
+      - Else use clean_dir as-is.
+    """
+    if not clean_dir:
+        return clean_dir
+    cd = os.path.abspath(clean_dir)
     try:
-        return pd.read_csv(path, compression="infer")
-    except Exception as e:
-        raise RuntimeError(f"Failed to read table from {path}: {e}")
+        maybe = os.path.join(cd, "clean_csv")
+        if os.path.isdir(maybe):
+            return maybe
+    except Exception:
+        pass
+    return cd
 
 def _extract_ber_from_filename(fname: str) -> Optional[int]:
-    m = re.search(r"BER(\d+)(?=[^/]*$)", fname)
+    m = BER_TOKEN_RE.search(fname)
     return int(m.group(1)) if m else None
 
 def _derive_clean_prefixes(noise_name: str) -> List[str]:
-    root = re.sub(r"\.(csv\.gz|csv|gz|gv)$", "", noise_name)
+    root = re.sub(r"\.(csv\.gz|csv|gz|gv|npz)$", "", noise_name)
     root_no_ber = re.sub(r"_BER\d+.*$", "", root)
     demod = re.sub(r"(?:\.csv)?_(uniform|mixed|burst)$", ".csv", root_no_ber)
     prefixes = [root_no_ber]
@@ -279,7 +327,7 @@ def _derive_clean_prefixes(noise_name: str) -> List[str]:
     return out
 
 def _pick_best_by_ext(matches: List[str]) -> str:
-    priority = {".csv.gz": 0, ".gz": 1, ".csv": 2, ".gv": 3}
+    priority = {".csv.gz": 0, ".gz": 1, ".csv": 2, ".gv": 3, ".npz": 9}
     def score(name: str) -> int:
         for ext, pr in priority.items():
             if name.endswith(ext):
@@ -288,10 +336,11 @@ def _pick_best_by_ext(matches: List[str]) -> str:
     return sorted(matches, key=score)[0]
 
 def _find_clean_counterpart(clean_dir: str, noise_name: str) -> str:
+    clean_dir = _canonical_clean_dir(clean_dir)
     candidates = os.listdir(clean_dir)
     prefixes = _derive_clean_prefixes(noise_name)
     for pref in prefixes:
-        matches = [f for f in candidates if f.startswith(pref) and f.endswith(ALLOWED_EXTS)]
+        matches = [f for f in candidates if f.startswith(pref) and f.endswith((".csv.gz", ".gz", ".csv"))]
         if matches:
             best = _pick_best_by_ext(matches)
             return os.path.join(clean_dir, best)
@@ -300,7 +349,7 @@ def _find_clean_counterpart(clean_dir: str, noise_name: str) -> str:
         if matches:
             best = _pick_best_by_ext(matches)
             return os.path.join(clean_dir, best)
-    stem = re.sub(r"\.(csv\.gz|csv|gz|gv)$", "", noise_name)
+    stem = re.sub(r"\.(csv\.gz|csv|gz|gv|npz)$", "", noise_name)
     stem = re.sub(r"_BER\d+.*$", "", stem)
     nearby = [f for f in candidates if stem in f]
     hint = "\n  - " + "\n  - ".join(sorted(nearby)[:10]) if nearby else " (no similar names found)"
@@ -309,45 +358,146 @@ def _find_clean_counterpart(clean_dir: str, noise_name: str) -> str:
         .format(noise_name, ", ".join(prefixes), clean_dir, hint)
     )
 
-def _pick_noise_file(noise_dir: str, ber_limit: int, ber_exact: Optional[int] = None) -> str:
-    files = [f for f in os.listdir(noise_dir) if f.endswith(ALLOWED_EXTS)]
-    with_ber = [(f, _extract_ber_from_filename(f)) for f in files]
-    with_ber = [(f, b) for (f, b) in with_ber if b is not None]
+def _clean_from_npz(noise_npz_path: str, clean_dir: str) -> str:
+    """
+    Resolve clean CSV for u32 noise NPZ.
+
+    Priority:
+      1) npz['source_clean_csv'] if exists and file exists
+      2) basename(npz['source_clean_csv']) under canonical clean_dir
+      3) fuzzy match by stem (strip _{uniform|burst|mixed}_BERxx)
+    """
+    clean_dir = _canonical_clean_dir(clean_dir)
+
+    src = None
+    try:
+        z = np.load(noise_npz_path, allow_pickle=True)
+        if "source_clean_csv" in z.files:
+            src = z["source_clean_csv"]
+            if isinstance(src, np.ndarray):
+                src = src.tolist()
+            src = str(src)
+    except Exception as e:
+        raise RuntimeError(f"Failed reading npz for clean pointer: {noise_npz_path} ({e})")
+
+    if src:
+        if os.path.isfile(src):
+            return src
+        b = os.path.basename(src)
+        cand = os.path.join(clean_dir, b)
+        if os.path.isfile(cand):
+            return cand
+
+    base = os.path.basename(noise_npz_path)
+    stem = re.sub(r"_(uniform|burst|mixed)_BER\d{1,3}\.npz$", "", base)
+
+    cands = []
+    for fn in os.listdir(clean_dir):
+        if fn.endswith((".csv.gz", ".gz", ".csv")) and (fn.startswith(stem) or stem in fn):
+            cands.append(os.path.join(clean_dir, fn))
+    cands = sorted(set(cands))
+    if len(cands) == 1:
+        return cands[0]
+
+    cands2 = [p for p in cands if os.path.basename(p).startswith(stem)]
+    cands2 = sorted(set(cands2))
+    if len(cands2) == 1:
+        return cands2[0]
+
+    raise FileNotFoundError(
+        f"No matching clean file for npz '{base}'.\n"
+        f"clean_dir={clean_dir}\n"
+        f"npz source_clean_csv={src}\n"
+        f"stem='{stem}'\n"
+        f"candidates_found={len(cands)}"
+    )
+
+def _walk_noise_files(noise_dir: str, exts: Tuple[str, ...]) -> List[str]:
+    """
+    Walk recursively, returning only files that:
+      - end with one of exts
+      - contain a BER token in the basename
+    """
+    out = []
+    for root, _, files in os.walk(noise_dir):
+        for f in files:
+            if not f.endswith(exts):
+                continue
+            if _extract_ber_from_filename(f) is None:
+                continue
+            out.append(os.path.join(root, f))
+    return sorted(out)
+
+def _prefer_npz_if_present(noise_dir: str) -> Tuple[Tuple[str, ...], str]:
+    """
+    If any BER-tagged .npz exist under noise_dir, restrict discovery to .npz only.
+    Otherwise, allow legacy extensions.
+    """
+    npz_files = _walk_noise_files(noise_dir, NPZ_EXT)
+    if npz_files:
+        return NPZ_EXT, "npz_only"
+    return LEGACY_NOISE_EXTS, "legacy"
+
+def _stable_pick(paths: List[str], seed: int, ber: int, tag: str) -> str:
+    """
+    Deterministic pick from a list without using global random state.
+    """
+    if not paths:
+        raise ValueError("stable_pick called with empty list")
+    h = hashlib.sha256(f"{seed}|{ber}|{tag}".encode("utf-8")).digest()
+    idx = int.from_bytes(h[:4], "big") % len(paths)
+    return paths[idx]
+
+def _pick_noise_file(
+    noise_dir: str,
+    ber_limit: int,
+    ber_exact: Optional[int] = None,
+    seed: int = 1337,
+    pick_tag: str = "train",
+) -> str:
+    exts, mode = _prefer_npz_if_present(noise_dir)
+    files = _walk_noise_files(noise_dir, exts)
+
+    with_ber = [(p, _extract_ber_from_filename(os.path.basename(p))) for p in files]
+    with_ber = [(p, b) for (p, b) in with_ber if b is not None]
     if not with_ber:
         raise FileNotFoundError(
-            f"No files with a BER token found in {noise_dir}. "
-            f"Expected pattern like <event>_BER40.gv / .gz / .csv(.gz)"
+            f"No BER-tagged noise files found under {noise_dir}.\n"
+            f"Expected pattern like <event>_..._BER40.npz (preferred) or legacy .gv/.gz/.csv(.gz)"
         )
 
     picked_desc = ""
     if ber_exact is not None:
         target = int(ber_exact)
-        exact = [f for (f, b) in with_ber if b == target]
+        exact = [p for (p, b) in with_ber if b == target]
         if exact:
             valid = exact
             picked_desc = f"=={target}"
         else:
-            leq = [(f, b) for (f, b) in with_ber if b <= target]
+            leq = [(p, b) for (p, b) in with_ber if b <= target]
             if leq:
                 best_b = max(b for (_, b) in leq)
-                valid = [f for (f, b) in leq if b == best_b]
+                valid = [p for (p, b) in leq if b == best_b]
                 picked_desc = f"fallback ≤{target} (picked {best_b})"
             else:
                 closest_b = min((b for (_, b) in with_ber), key=lambda b: abs(b - target))
-                valid = [f for (f, b) in with_ber if b == closest_b]
+                valid = [p for (p, b) in with_ber if b == closest_b]
                 picked_desc = f"fallback nearest to {target} (picked {closest_b})"
+        chosen = _stable_pick(sorted(valid), seed=seed, ber=target, tag=pick_tag)
     else:
-        valid = [f for (f, b) in with_ber if b <= int(ber_limit)]
+        valid = [p for (p, b) in with_ber if b <= int(ber_limit)]
         if not valid:
             min_b = min(b for (_, b) in with_ber)
-            valid = [f for (f, b) in with_ber if b == min_b]
+            valid = [p for (p, b) in with_ber if b == min_b]
             picked_desc = f"(none ≤{ber_limit}; picked {min_b})"
+            chosen = _stable_pick(sorted(valid), seed=seed, ber=min_b, tag=pick_tag)
         else:
             picked_desc = f"≤{ber_limit}"
+            chosen = _stable_pick(sorted(valid), seed=seed, ber=int(ber_limit), tag=pick_tag)
 
-    chosen = random.choice(valid)
-    print(f"[INFO] Selected noise file: {chosen} (mode {picked_desc})")
-    return os.path.join(noise_dir, chosen)
+    print(f"[INFO] Noise discovery mode: {mode}  exts={exts}")
+    print(f"[INFO] Selected noise file: {os.path.basename(chosen)} (mode {picked_desc})")
+    return chosen
 
 # ----------------------------------------------------------------------
 # Superwindow packing (edge-pad to longer T; centers are computed)
@@ -420,16 +570,20 @@ def _adj_cfg_from_config(config: dict) -> AdjacencyConfig:
     )
 
 def _maybe_build_adjacency_batch(config: dict, X_np: np.ndarray):
+    """
+    IMPORTANT (AoO+GNN correctness):
+      Adjacency time MUST match the time length of the tensor fed to the GNN branch.
+      Therefore we ALWAYS build adjacency from X_np as provided (superwindowed if enabled).
+      DO NOT slice back to base_T here.
+    """
     var = str(config.get("model_type", ""))
     use_gnn = any(tag in var for tag in ("cnn_gnn", "gnn"))
     if not use_gnn:
         return None
 
-    X_for_adj = X_np
-    base_T = int(config.get("_rf0", 0))
-    if config.get("use_superwindow_packing", False) and base_T > 0 and X_np.shape[1] != base_T:
-        X_for_adj = X_np[:, :base_T, :]
-        print(f"[INFO] GNN adjacency: using base_T={base_T} from superwindow T={X_np.shape[1]}")
+    X_for_adj = X_np  # <-- keep exact time length (superwindowed or not)
+    T_used = int(X_for_adj.shape[1])
+    print(f"[INFO] GNN adjacency: using encoder input T={T_used}")
 
     wording = (config.get("gnn_wording", {}) or {})
     mode = str(wording.get("mode", "")).lower().strip()
@@ -601,19 +755,22 @@ def load_one_pair(
     ber_limit: int,
     rf: int,
     ber_exact: Optional[int] = None,
+    seed: int = 1337,
+    pick_tag: str = "train",
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, str]]:
-    noise_path = _pick_noise_file(noise_dir, ber_limit, ber_exact=ber_exact)
-    clean_path = _find_clean_counterpart(clean_dir, os.path.basename(noise_path))
+    clean_dir = _canonical_clean_dir(clean_dir)
+
+    noise_path = _pick_noise_file(noise_dir, ber_limit, ber_exact=ber_exact, seed=seed, pick_tag=pick_tag)
+
+    if noise_path.endswith(".npz"):
+        clean_path = _clean_from_npz(noise_path, clean_dir)
+    else:
+        clean_path = _find_clean_counterpart(clean_dir, os.path.basename(noise_path))
+
     print(f"[INFO] Paired clean file: {os.path.basename(clean_path)}")
 
-    noisy_df = _read_table_any(noise_path)
-    clean_df = _read_table_any(clean_path)
-
-    X_tf, y_bits_flat_tf = reformat_lat_only_bitmaps(noisy_df, clean_df, rf)
+    X_tf, Y_tf, _ = load_one_pair_by_paths(noise_path, clean_path, rf)
     X = _to_numpy(X_tf, dtype=np.float32)
-
-    y_bits_df = pd.DataFrame(_to_numpy(y_bits_flat_tf), columns=[f"bit_{i}" for i in range(32)])
-    Y_tf = create_rolling_tensor(y_bits_df, rf)
     Y = _to_numpy(Y_tf, dtype=np.float32)
 
     return X, Y, {"noise_path": noise_path, "clean_path": clean_path}
@@ -624,14 +781,8 @@ def load_pair_paths(noise_path: str, clean_path: str, rf: int) -> Tuple[np.ndarr
     if not os.path.isfile(clean_path):
         raise FileNotFoundError(f"clean_path not found: {clean_path}")
 
-    noisy_df = _read_table_any(noise_path)
-    clean_df = _read_table_any(clean_path)
-
-    X_tf, y_bits_flat_tf = reformat_lat_only_bitmaps(noisy_df, clean_df, rf)
+    X_tf, Y_tf, _ = load_one_pair_by_paths(noise_path, clean_path, rf)
     X = _to_numpy(X_tf, dtype=np.float32)
-
-    y_bits_df = pd.DataFrame(_to_numpy(y_bits_flat_tf), columns=[f"bit_{i}" for i in range(32)])
-    Y_tf = create_rolling_tensor(y_bits_df, rf)
     Y = _to_numpy(Y_tf, dtype=np.float32)
 
     return X, Y, {"noise_path": noise_path, "clean_path": clean_path}
@@ -657,7 +808,7 @@ def _maybe_curriculum_warmup(vae, config: dict, var_label: str):
         return
 
     print("[INFO] Curriculum warmup enabled.")
-    clean_dir = config["data"]["clean_dir"]
+    clean_dir = _canonical_clean_dir(config["data"]["clean_dir"])
     train_noise_dir = config["data"].get("train_noise_dir", config["data"]["noise_dir"])
     rf0 = int(config.get("_rf0", config["receptive_field"]))
     bs = int(config.get("batch_size", 32))
@@ -666,7 +817,8 @@ def _maybe_curriculum_warmup(vae, config: dict, var_label: str):
     cap = int(cur.get("window_cap", 256))
 
     for ber in stages:
-        Xc, Yc, _ = load_one_pair(clean_dir, train_noise_dir, config["ber_limit"], rf0, ber_exact=int(ber))
+        Xc, Yc, _ = load_one_pair(clean_dir, train_noise_dir, config["ber_limit"], rf0, ber_exact=int(ber),
+                                  seed=int(config.get("seed", 1337)), pick_tag=f"cur_fixed_{ber}")
         Xc, Yc = _cap_windows(Xc, Yc, cap)
         (Xc, Yc), _ = _maybe_pack_superwindows(Xc, Yc, input_shape=(rf0, 32), config=config, variant=var_label)
         print(f"[INFO] Curriculum stage BER {ber}: window cap {cap}")
@@ -812,13 +964,14 @@ def _single_run_rmse(vae, config: dict, var_label: str, out_dir: str) -> float:
         print(f"[INFO] Using fixed eval manifest: {eval_manifest}")
         return _eval_with_manifest(vae, config, var_label, out_dir=out_dir, eval_manifest_path=eval_manifest)
 
-    clean_dir = config["data"]["clean_dir"]
+    clean_dir = _canonical_clean_dir(config["data"]["clean_dir"])
     noise_dir = config["data"].get("test_noise_dir", config["data"]["noise_dir"])
     rf0 = int(config.get("_rf0", config["receptive_field"]))
     ber_limit = int(config["ber_limit"])
     ber_exact = config.get("ber_exact", None)
 
-    X, Y, _ = load_one_pair(clean_dir, noise_dir, ber_limit, rf0, ber_exact=ber_exact)
+    X, Y, _ = load_one_pair(clean_dir, noise_dir, ber_limit, rf0, ber_exact=ber_exact,
+                            seed=int(config.get("seed", 1337)), pick_tag="eval")
     return _rmse_over_arrays(vae, config, var_label, X, Y, A=None)
 
 # ----------------------------------------------------------------------
@@ -861,15 +1014,19 @@ def train_one(config: dict, out_dir: str):
     _apply_loss_cfg(config)
     _assert_loss_not_label_only(config)
 
+    config.setdefault("data", {})
+    config["data"]["clean_dir"] = _canonical_clean_dir(config["data"].get("clean_dir", ""))
+
     clean_dir = config["data"]["clean_dir"]
-    train_noise_dir = config["data"].get("train_noise_dir", config["data"]["noise_dir"])
+    train_noise_dir = config["data"].get("train_noise_dir", config["data"].get("noise_dir", ""))
 
     rf = int(config["receptive_field"])
     ber_limit = int(config["ber_limit"])
     ber_exact = config.get("ber_exact", None)
     print(f"[INFO] clean_dir={clean_dir}  train_noise_dir={train_noise_dir}  rf={rf}  ber≤{ber_limit}")
 
-    X, Y, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf, ber_exact=ber_exact)
+    X, Y, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf, ber_exact=ber_exact,
+                            seed=seed, pick_tag="train")
     X, Y = _cap_windows(X, Y, int(config.get("max_train_windows", 256)))
 
     config["_rf0"] = int(rf)
@@ -939,13 +1096,16 @@ def train_one(config: dict, out_dir: str):
     per_epoch_cur = bool(_cur.get("per_epoch", False)) and bool(_cur.get("enabled", False))
 
     if per_epoch_cur:
-        print("[INFO] Using per-epoch curriculum (random file reload each epoch).")
+        print("[INFO] Using per-epoch curriculum (deterministic file reload per epoch).")
+        stage_bers = config.get("train_curriculum", {}).get("bers", [10, 20, 30])
+        stage_bers = [int(x) for x in stage_bers] if stage_bers else [10, 20, 30]
+
         for ep in range(epochs):
-            stage_bers = config.get("train_curriculum", {}).get("bers", [10, 20, 30])
             target_ber = stage_bers[min(ep % len(stage_bers), len(stage_bers) - 1)]
             print(f"[CURRICULUM] epoch={ep} target_ber={target_ber} (cap ≤{ber_limit})")
 
-            Xe, Ye, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf=config["_rf0"], ber_exact=target_ber)
+            Xe, Ye, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf=config["_rf0"], ber_exact=target_ber,
+                                      seed=seed, pick_tag=f"cur_epoch_{ep}")
             Xe, Ye = _cap_windows(Xe, Ye, int(config.get("max_train_windows", 256)))
             (Xe, Ye), _ = _maybe_pack_superwindows(Xe, Ye, input_shape=(config["_rf0"], 32), config=config, variant=var)
             Ae = _maybe_build_adjacency_batch(config, Xe) if any(tag in var for tag in ("cnn_gnn", "gnn")) else None
@@ -1072,6 +1232,10 @@ def main():
 
     if args.use_mixed_precision:
         cfg["use_mixed_precision"] = True
+
+    # Canonicalize clean_dir early so logs are correct
+    if "data" in cfg and "clean_dir" in cfg["data"]:
+        cfg["data"]["clean_dir"] = _canonical_clean_dir(cfg["data"]["clean_dir"])
 
     # Build a default run name (model_type or model_type + AoO suffix),
     # but allow --run_name to override the folder name at the very end.

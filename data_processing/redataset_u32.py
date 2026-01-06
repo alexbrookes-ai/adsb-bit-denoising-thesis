@@ -255,7 +255,7 @@ def generate(spec: DatasetSpec) -> None:
 if __name__ == "__main__":
     # Adjust these two paths for your repo layout
     spec = DatasetSpec(
-        legacy_root=os.path.join("0_legacy_data_folder", "Sample_Data"),
+        legacy_root=os.path.join("0_legacy_dataset", "Sample_Dataset"),
         out_root=os.path.join("data", "datasets", "lla_u32_v1"),
         ber_values=(10, 20, 30, 40),
         max_rows=3600,

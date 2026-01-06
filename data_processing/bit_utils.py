@@ -1,60 +1,112 @@
 # data_processing/bit_utils.py
-import struct
 import numpy as np
 import pandas as pd
 import tensorflow as tf
 
-# ========== FLOAT <--> BIT CONVERSIONS ==========
+# ============================================================
+# FLOAT32 <--> UINT32 / BITSTRING (endian-safe)
+# ============================================================
+
+def float_to_uint32(value: float) -> np.uint32:
+    """Bitcast float32 -> uint32 (bit-exact)."""
+    x = np.asarray([value], dtype=np.float32)
+    return x.view(np.uint32)[0]
+
+def uint32_to_float(u: np.uint32) -> np.float32:
+    """Bitcast uint32 -> float32 (bit-exact)."""
+    x = np.asarray([u], dtype=np.uint32)
+    return x.view(np.float32)[0]
 
 def float_to_bitstring(value: float) -> str:
-    """Converts a float32 to a 32-character binary string."""
-    int_value = np.float32(value).view(np.uint32)
-    return format(int(int_value), '032b')
+    """Converts a float32 to a 32-character binary string (MSB first)."""
+    u = int(float_to_uint32(value))
+    return format(u, "032b")
+
+def bitstring_to_uint32(bits: str) -> np.uint32:
+    """32-char '0/1' string -> uint32."""
+    if len(bits) != 32 or any(c not in "01" for c in bits):
+        raise ValueError(f"Expected 32-bit string of 0/1; got '{bits}'")
+    return np.uint32(int(bits, 2))
 
 def bitstring_to_float(bits: str) -> float:
-    """Converts a 32-character bit string back to a float."""
-    return struct.unpack('>f', int(bits, 2).to_bytes(4, byteorder='big'))[0]
+    """Converts a 32-character bit string back to a float32 (bit-exact)."""
+    return float(uint32_to_float(bitstring_to_uint32(bits)))
 
-# ========== DATAFRAME/TENSOR UTILS ==========
+# ============================================================
+# DATAFRAME UTILS (vectorized + correct indexing)
+# ============================================================
 
 def float_df_to_bit_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Converts a 1-column DataFrame of float32 to a 32-column bit DataFrame."""
+    """
+    Converts a 1-column DataFrame of float32 to a 32-column bit DataFrame (MSB first).
+    Output columns: bit_0 .. bit_31 where bit_0 is MSB.
+    """
     if df.shape[1] != 1:
         raise ValueError("Expected 1-column DataFrame")
 
-    bit_df = pd.DataFrame(index=df.index, columns=[f'bit_{i}' for i in range(32)])
-    for idx, val in df.iloc[:, 0].items():
-        bit_str = float_to_bitstring(val)
-        bit_df.iloc[idx] = list(bit_str)
+    vals = df.iloc[:, 0].to_numpy(dtype=np.float32, copy=False)
+    u = vals.view(np.uint32)
 
+    # Extract bits MSB->LSB
+    shifts = np.arange(31, -1, -1, dtype=np.uint32)
+    bits = ((u[:, None] >> shifts[None, :]) & 1).astype(np.uint8)
+
+    bit_df = pd.DataFrame(bits, index=df.index, columns=[f"bit_{i}" for i in range(32)])
     return bit_df.astype(int)
 
 def bit_df_to_float_df(bit_df: pd.DataFrame) -> pd.DataFrame:
-    """Converts a 32-column bit DataFrame back to 1-column float32 DataFrame."""
+    """
+    Converts a 32-column bit DataFrame (bit_0..bit_31, MSB first) back to float32.
+    """
     if bit_df.shape[1] != 32:
         raise ValueError("Expected 32-bit wide input")
 
-    bitstrings = bit_df.astype(str).agg(''.join, axis=1)
-    floats = bitstrings.apply(bitstring_to_float)
-    return pd.DataFrame(floats, columns=["float_value"])
+    b = bit_df.to_numpy(dtype=np.uint32, copy=False)
+    b = (b > 0).astype(np.uint32)
 
-# ========== TENSOR UTILS ==========
+    shifts = np.arange(31, -1, -1, dtype=np.uint32)
+    u = (b << shifts[None, :]).sum(axis=1).astype(np.uint32)
+
+    f = u.view(np.float32)
+    return pd.DataFrame(f.astype(np.float32), index=bit_df.index, columns=["float_value"])
+
+# ============================================================
+# TENSOR UTILS (fast, graph-friendly, bit-exact)
+# ============================================================
 
 def tensor_to_float(tensor: tf.Tensor) -> tf.Tensor:
-    """Rounds tensor bits and converts back to float tensor."""
-    tensor = tf.where(tf.cast(tensor, tf.float32) > 0.5, 1, 0)
-    df = pd.DataFrame(tensor.numpy(), columns=[f'bit_{i}' for i in range(32)])
-    df['bitstream'] = df.astype(str).agg(''.join, axis=1)
-    float_values = df['bitstream'].apply(bitstring_to_float)
-    return tf.convert_to_tensor(float_values.values, dtype=tf.float32)
+    """
+    Converts a (N,32) tensor of bit probabilities or bits to float32.
+    Assumes columns are bit_0..bit_31 with bit_0 as MSB.
+    - rounds >0.5 to 1 else 0
+    - packs into uint32
+    - bitcasts to float32
+    Returns shape (N,) float32 tensor.
+    """
+    t = tf.convert_to_tensor(tensor)
+    t = tf.cast(t > 0.5, tf.uint32)  # (N,32)
 
-# ========== BITWORD SPLITTING FOR GRAPH INPUT ==========
+    # MSB->LSB shifts: 31..0
+    shifts = tf.cast(tf.range(31, -1, -1), tf.uint32)  # (32,)
+    u = tf.reduce_sum(tf.bitwise.left_shift(t, shifts[tf.newaxis, :]), axis=1)  # (N,)
+    f = tf.bitcast(u, tf.float32)
+    return f
+
+# ============================================================
+# BITWORD SPLITTING FOR GRAPH INPUT
+# ============================================================
 
 def split_32bit_to_3x11(bitstring: str) -> list[str]:
-    """Splits a 32-bit binary string into three 11-bit chunks, discarding the last bit."""
-    return [bitstring[i:i+11] for i in range(0, 33, 11)]
+    """
+    Convert 32 bits -> three 11-bit "words" by padding ONE trailing 0 bit to make 33.
+    Returns exactly 3 strings, each length 11.
+    """
+    if len(bitstring) != 32 or any(c not in "01" for c in bitstring):
+        raise ValueError(f"Expected 32-bit string of 0/1; got '{bitstring}'")
+    bits33 = bitstring + "0"  # pad to 33 bits
+    return [bits33[0:11], bits33[11:22], bits33[22:33]]
 
 def float_to_3bitwords(value: float) -> list[str]:
-    """Converts float to 3×11-bit strings (for graph construction)."""
+    """Converts float32 to 3×11-bit word strings (with 1-bit pad to 33)."""
     bits = float_to_bitstring(value)
     return split_32bit_to_3x11(bits)

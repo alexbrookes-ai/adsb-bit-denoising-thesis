@@ -4,22 +4,6 @@ experiments/exp1_run_aoa_aoo.py
 
 Convenience runner for Experiment 1 apples-to-apples (AoA) and apples-to-oranges (AoO)
 comparisons across multiple exact BER levels and repeated trials.
-
-What it does:
-  • Runs AoA across all variants (cnn, gnn, cnn_attn, gnn_attn) by invoking exp1_run.py.
-  • Runs AoO for attention variants (cnn_attn, gnn_attn) by invoking exp1_run.py with
-    --ao_k / --ao_stride if exp1_run.py supports those flags.
-  • Supports multi-BER evaluation via --bers (e.g., 10 20 30 40) using --ber_exact.
-  • Supports repeated trials per BER via --repeats (bumps --seed each repeat).
-  • Gathers results from per-variant eval.csv files created by exp1_run.py (only rows
-    written after this script starts), tags them with mode (AoA/AoO), ao_k/ao_stride,
-    prints a table, and stores both raw and aggregated summaries under out_root.
-
-Usage example:
-  python experiments/exp1_run_aoa_aoo.py \
-    --bers 10 20 30 40 --repeats 5 \
-    --ao_k 4 --ao_stride 33 \
-    --epochs 30 --batch_size 32 --max_train_windows 256
 """
 
 import os
@@ -30,6 +14,7 @@ import json
 import glob
 import shlex
 import math
+import time
 import argparse
 import subprocess
 from datetime import datetime
@@ -82,7 +67,7 @@ def run_cmd(cmd_list, env=None, cwd=None):
             sys.stdout.write(line)
             sys.stdout.flush()
             tail_lines.append(line.rstrip("\n"))
-            if len(tail_lines) > 50:
+            if len(tail_lines) > 80:
                 tail_lines.pop(0)
     finally:
         proc.wait()
@@ -99,20 +84,46 @@ def exp1_run_supports_ao_flags(run_one_path):
         return False
 
 
-def harvest_eval_csvs(out_root, t0_iso=None):
+def _parse_ts(ts_val: str):
     """
-    Find '*/*/eval.csv' under out_root, harvest rows (optionally filter by timestamp >= t0_iso),
-    and enrich with mode (AoA/AoO), ao_k, ao_stride, ber, and out_dir.
+    Best-effort timestamp parse.
+    Supports:
+      - "YYYY-mm-dd HH:MM:SS"
+      - "YYYY-mm-ddTHH:MM:SS"
+      - ISO strings with fractional seconds
+    Returns datetime or None.
+    """
+    if not ts_val:
+        return None
+    s = str(ts_val).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(s[:19], fmt)
+        except Exception:
+            pass
+    # Last resort: try fromisoformat
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def harvest_eval_csvs(out_root, t0_dt=None):
+    """
+    Find '**/eval.csv' under out_root, harvest rows (optionally filter by timestamp >= t0_dt),
+    and enrich with mode (AoA/AoO), ao_k/ao_stride, ber, rmse, and out_dir.
     """
     rows = []
-    pattern = os.path.join(out_root, "*", "eval.csv")
-    for eval_path in glob.glob(pattern):
+    pattern = os.path.join(out_root, "**", "eval.csv")
+
+    for eval_path in glob.glob(pattern, recursive=True):
         variant_dir = os.path.dirname(eval_path)
         variant_name = os.path.basename(variant_dir)
 
-        # Heuristic: AoO directories contain superwindow suffix like _swx4_s33
-        mode = "AoO" if "_swx" in variant_name else "AoA"
+        # Default heuristic (can be overridden by row fields)
+        mode = "AoO" if ("_swx" in variant_name or "_aoo" in variant_name.lower()) else "AoA"
 
+        # Regex fallback from name
         ao_k = None
         ao_stride = None
         m = re.search(r"_swx(\d+)_s(\d+)", variant_name)
@@ -121,53 +132,77 @@ def harvest_eval_csvs(out_root, t0_iso=None):
             ao_stride = int(m.group(2))
 
         def _add_row(rec):
-            # Timestamp column could be 'timestamp' or 'time' depending on writer
-            ts_val = rec.get("timestamp", rec.get("time", ""))
-            if t0_iso and ts_val and str(ts_val) < t0_iso:
+            ts_val = rec.get("timestamp", rec.get("time", ""))  # writer-dependent
+            ts_dt = _parse_ts(ts_val)
+
+            if t0_dt is not None and ts_dt is not None and ts_dt < t0_dt:
                 return
 
-            # BER lives in 'ber_limit' column in our per-run logs (exact if --ber_exact was used)
-            # Try multiple possible BER column names
+            # BER extraction preference order
             ber_raw = (
                 rec.get("ber_exact", None) or
                 rec.get("ber", None) or
                 rec.get("ber_percent", None) or
-                rec.get("ber_limit", None)  # fallback
+                rec.get("ber_limit", None)
             )
             try:
                 ber_val = int(float(ber_raw)) if ber_raw not in ("", None) else None
             except Exception:
                 ber_val = None
 
-            rmse_val = rec.get("rmse", None)
-            rmse_val = float(rmse_val) if (rmse_val not in (None, "",)) else None
+            # RMSE key can be rmse or rmse_single depending on writer
+            rmse_raw = rec.get("rmse", rec.get("rmse_single", None))
+            try:
+                rmse_val = float(rmse_raw) if rmse_raw not in (None, "",) else None
+            except Exception:
+                rmse_val = None
+
+            # If exp1_run writes these, prefer row metadata over name heuristics
+            row_ao_k = rec.get("ao_k", None)
+            row_ao_stride = rec.get("ao_stride", None)
+            row_mode = rec.get("mode", None)
+
+            _ao_k = ao_k
+            _ao_stride = ao_stride
+            _mode = mode
+
+            try:
+                if row_ao_k not in (None, "",):
+                    _ao_k = int(float(row_ao_k))
+                    _mode = "AoO"
+                if row_ao_stride not in (None, "",):
+                    _ao_stride = int(float(row_ao_stride))
+                    _mode = "AoO"
+            except Exception:
+                pass
+
+            if row_mode:
+                _mode = str(row_mode)
 
             rows.append({
                 "timestamp": str(ts_val),
-                "variant": variant_name,  # directory name (may include _swx*_s*)
+                "variant": variant_name,
                 "model_type": rec.get("model_type", ""),
                 "receptive_field": rec.get("receptive_field", rec.get("rf", "")),
                 "ber": ber_val,
                 "rmse": rmse_val,
-                "mode": mode,
-                "ao_k": ao_k,
-                "ao_stride": ao_stride,
+                "mode": _mode,
+                "ao_k": _ao_k,
+                "ao_stride": _ao_stride,
                 "out_dir": variant_dir,
                 "source": eval_path,
             })
 
-        # Read CSV (pandas preferred, csv fallback)
         if pd is not None:
             try:
                 df = pd.read_csv(eval_path)
-                # normalize potential column names
                 if "timestamp" not in df.columns:
                     for c in df.columns:
                         if c.lower() == "time":
                             df.rename(columns={c: "timestamp"}, inplace=True)
                             break
                 for _, r in df.iterrows():
-                    _add_row(r)
+                    _add_row(r.to_dict() if hasattr(r, "to_dict") else dict(r))
             except Exception as e:
                 print(f"[WARN] pandas failed on {eval_path}: {e}; falling back to csv.")
                 with open(eval_path, newline="") as f:
@@ -187,17 +222,19 @@ def print_summary_table(rows):
     if not rows:
         print("\n[WARN] No results harvested.")
         return
+
     rows_sorted = sorted(
         rows,
         key=lambda r: (
-            r["mode"],
-            r["variant"],
+            r.get("mode", ""),
+            r.get("variant", ""),
             (r.get("ber") if r.get("ber") is not None else 10**9),
             (r.get("ao_k") if r.get("ao_k") is not None else 10**9),
             (r.get("ao_stride") if r.get("ao_stride") is not None else 10**9),
             (r.get("rmse") if r.get("rmse") is not None else 10**9),
         ),
     )
+
     print("\n=== Apples-to-Apples / Apples-to-Oranges Summary (RAW rows) ===")
     header = f"{'Mode':<4}  {'Variant':<28} {'RF':>4}  {'AoK':>3}  {'Stride':>6}  {'BER':>4}  {'RMSE':>10}  {'Dir'}"
     print(header)
@@ -206,10 +243,10 @@ def print_summary_table(rows):
         rmse_str = f"{r['rmse']:.6f}" if r.get("rmse") is not None else "-"
         rf_str = str(r.get("receptive_field", ""))
         print(
-            f"{r['mode']:<4}  {r['variant']:<28} {rf_str:>4}  "
+            f"{str(r.get('mode','')):<4}  {str(r.get('variant','')):<28} {rf_str:>4}  "
             f"{str(r.get('ao_k') or '-'):>3}  {str(r.get('ao_stride') or '-'):>6}  "
             f"{(str(r.get('ber')) if r.get('ber') is not None else '-'):>4}  "
-            f"{rmse_str:>10}  {r['out_dir']}"
+            f"{rmse_str:>10}  {r.get('out_dir','')}"
         )
 
 
@@ -218,33 +255,37 @@ def main():
     ap.add_argument("--configs_dir", default=CFG_DIR, help="Configs directory (default: experiments/configs)")
     ap.add_argument("--run_one_path", default=os.path.join(EXP_DIR, "exp1_run.py"),
                     help="Path to exp1_run.py")
+
     ap.add_argument("--ao_k", type=int, nargs="*", default=[4],
                     help="List of K (num_windows) for apples-to-oranges attention runs")
     ap.add_argument("--ao_stride", type=int, default=None,
                     help="Stride for superwindows; default = base receptive_field from base.yaml")
+
     # Common knobs to pass through
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--batch_size", type=int, default=None)
     ap.add_argument("--gpu_memory_limit_mb", type=int, default=None)
     ap.add_argument("--max_train_windows", type=int, default=None)
     ap.add_argument("--use_mixed_precision", action="store_true", default=False)
+
     # Multi-BER + repeats
     ap.add_argument("--bers", type=int, nargs="*", default=[10, 20, 30, 40],
                     help="Exact BER%% values to test (e.g., --bers 10 20 30 40)")
     ap.add_argument("--repeats", type=int, default=1,
                     help="Independent runs per BER per variant (varying seed/file)")
     ap.add_argument("--seed", type=int, default=1337,
-                    help="Base seed; each repeat uses base+rep")
+                    help="Base seed; each repeat uses base+rep (rep starts at 0)")
+
     # Skips
     ap.add_argument("--skip_aoa", action="store_true", help="Skip apples-to-apples stage")
     ap.add_argument("--skip_aoo", action="store_true", help="Skip apples-to-oranges stage")
+
     # Optional explicit data dirs (forwarded)
     ap.add_argument("--clean_dir", type=str, default=None)
     ap.add_argument("--noise_dir", type=str, default=None)
 
     args = ap.parse_args()
 
-    # Resolve base config + out_root
     base_yaml = os.path.join(args.configs_dir, "base.yaml")
     if not os.path.exists(base_yaml):
         sys.exit(f"[ERROR] base.yaml not found at {base_yaml}")
@@ -267,8 +308,8 @@ def main():
     if args.clean_dir is not None: passthrough += ["--clean_dir", args.clean_dir]
     if args.noise_dir is not None: passthrough += ["--noise_dir", args.noise_dir]
 
-    # Stage 0 timestamp filter (only include new rows)
-    t0 = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Timestamp filter: keep only rows written after script starts
+    t0_dt = datetime.now()
 
     # -----------------------------
     # Stage 1: Apples-to-Apples
@@ -276,11 +317,15 @@ def main():
     if not args.skip_aoa:
         print("\n=== Stage 1: Apples-to-Apples (AoA) ===")
         for ber in args.bers:
-            for rep in range(1, args.repeats + 1):
+            for rep in range(int(args.repeats)):  # rep = 0..repeats-1
                 seed_val = int(args.seed) + rep
                 for cfg in cfg_paths:
-                    cmd = [sys.executable, args.run_one_path, "--config", cfg,
-                           "--ber_exact", str(int(ber)), "--seed", str(seed_val)] + passthrough
+                    cmd = [
+                        sys.executable, args.run_one_path,
+                        "--config", cfg,
+                        "--ber_exact", str(int(ber)),
+                        "--seed", str(seed_val),
+                    ] + passthrough
                     rc, _ = run_cmd(cmd)
                     if rc != 0:
                         print(f"[WARN] AoA run failed for {cfg} (BER={ber}, rep={rep})")
@@ -296,7 +341,7 @@ def main():
             for cfg in attn_cfg_paths:
                 for k in args.ao_k:
                     for ber in args.bers:
-                        for rep in range(1, args.repeats + 1):
+                        for rep in range(int(args.repeats)):
                             seed_val = int(args.seed) + rep
                             cmd = [
                                 sys.executable, args.run_one_path,
@@ -318,7 +363,7 @@ def main():
     # Harvest + Save Summary
     # -----------------------------
     print("\n=== Harvesting results ===")
-    rows = harvest_eval_csvs(out_root=out_root, t0_iso=t0)
+    rows = harvest_eval_csvs(out_root=out_root, t0_dt=t0_dt)
     if not rows:
         print("[WARN] No new eval.csv rows found under", out_root)
         return
@@ -348,7 +393,6 @@ def main():
     # -----------------------------
     # Aggregated summary (mean ± std by (mode, variant, BER, ao_k, ao_stride))
     # -----------------------------
-    # group
     from collections import defaultdict
     groups = defaultdict(list)
     for r in rows:
@@ -393,4 +437,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

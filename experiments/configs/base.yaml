@@ -26,7 +26,7 @@ paths:
   out_root: results/exp1        # main results directory
 
 data:
-  clean_dir: data/Clean_LLA
+  clean_dir: data/datasets/lla_u32_v1
   train_noise_dir: data/Train_Validation   # USED FOR TRAINING
   test_noise_dir:  data/Test               # USED FOR EVAL/BENCHMARK
   noise_dir:       data/Train_Validation   # legacy fallback for older code

@@ -1,6 +1,24 @@
+# data_processing/preprocess.py
 import numpy as np
 import pandas as pd
 import tensorflow as tf
+
+def u32_to_bits(u32: np.ndarray, index=None) -> pd.DataFrame:
+    """
+    Convert a uint32 array of IEEE-754 float32 bit patterns into an (N,32) bit DataFrame.
+    MSB-first (bit_0 is sign), values in {0,1}. Bit-exact (no float parsing).
+    """
+    u32 = np.asarray(u32)
+    if u32.dtype != np.uint32:
+        u32 = u32.astype(np.uint32, copy=False)
+
+    N = int(u32.shape[0])
+    shifts = np.arange(31, -1, -1, dtype=np.uint32)  # MSB->LSB
+    bits = ((u32[:, None] >> shifts) & np.uint32(1)).astype(np.uint8)  # (N,32)
+
+    bit_cols = [f"bit_{i}" for i in range(32)]
+    return pd.DataFrame(bits, index=index if index is not None else None, columns=bit_cols)
+
 
 def clip_lat_lon(df):
     df = df.copy()

@@ -1,26 +1,24 @@
 # experiments/exp1_run.py
 # ----------------------------------------------------------------------
-# Experiment 1 training/eval runner
+# Experiment 1 training/eval runner (DROP-IN, updated 2026-01-06)
 # - Robust BER pairing (noise ↔ clean) with multiple extensions
 # - Targets are ALWAYS 32-bit latitude bitfields from CLEAN CSV
-# - Optional GNN adjacency, curriculum warmup, and superwindow packing
+# - Optional GNN adjacency + "wording" support to align V for new encoders
+# - Curriculum warmup (fixed stages) + optional per-epoch curriculum
+# - Superwindow packing (AoO) for attention variants (CNN-attn + GNN-attn)
 # - OOM-safe batched eval; decodes bits → float via tensor_to_float
 # - Supports fixed eval manifests (exp0) + per-file/per-BER eval logs
+# - Honors YAML callback knobs:
+#     early_stop.enabled / patience
+#     lr_plateau.enabled / factor / patience / min_lr
 #
-# DROP-IN NOTE (2026-01-05):
-# This version fixes "exp0 fairness" by honoring YAML knobs:
-#   early_stop.enabled / patience
-#   lr_plateau.enabled / factor / patience / min_lr
-# rather than always installing callbacks.
-#
-# DROP-IN NOTE (2026-01-05, new encoders):
-# - Adds GNN "wording" support for adjacency building so V matches:
-#     four_8bit_words -> V=4
-#     sign_exp_frac_padded -> V=5
-# - Enables superwindow packing for GNN variants too (AoO on GNN-attn)
+# NEW (fix for exp1_run_gnn_encoders.py):
+# - Adds CLI flag: --run_name
+#   If provided, overrides the output folder name (cfg["_run_name"]) without
+#   changing cfg["model_type"].
 # ----------------------------------------------------------------------
 
-import os, sys, re, glob, json, time, random, argparse, subprocess
+import os, sys, re, glob, json, time, random, argparse, subprocess, math
 from datetime import datetime
 from typing import Tuple, Optional, Dict, Any, List
 
@@ -38,7 +36,7 @@ if REPO_ROOT not in sys.path:
 # ----------------------------------------------------------------------
 # Optional registry imports (best-effort)
 # ----------------------------------------------------------------------
-def _try_import(modname):
+def _try_import(modname: str) -> bool:
     try:
         __import__(modname)
         return True
@@ -69,7 +67,10 @@ from data_processing.bit_utils import tensor_to_float
 from data_processing.preprocess import reformat_lat_only_bitmaps, create_rolling_tensor
 
 # NEW: word-node splitter used to align adjacency with new GNN encoders
-from models.gnn_blocks import bits_to_word_nodes
+try:
+    from models.gnn_blocks import bits_to_word_nodes
+except Exception:
+    bits_to_word_nodes = None
 
 # ----------------------------------------------------------------------
 # Loss configuration hookup
@@ -371,7 +372,6 @@ def _maybe_pack_superwindows(
     use_sw = bool(config.get("use_superwindow_packing", False))
     is_attn = ("attn" in str(variant))
 
-    # NEW: allow superwindows for GNN variants too (AoO on gnn_attn, etc.)
     if not (use_sw and is_attn):
         return (X, Y), input_shape
 
@@ -431,15 +431,13 @@ def _maybe_build_adjacency_batch(config: dict, X_np: np.ndarray):
         X_for_adj = X_np[:, :base_T, :]
         print(f"[INFO] GNN adjacency: using base_T={base_T} from superwindow T={X_np.shape[1]}")
 
-    # ------------------------------------------------------------
-    # NEW: If gnn_wording is set, build adjacency over word-nodes
-    # ------------------------------------------------------------
     wording = (config.get("gnn_wording", {}) or {})
     mode = str(wording.get("mode", "")).lower().strip()
     bit_order = str(wording.get("bit_order", "msb_first")).lower().strip()
 
     if mode in ("four_8bit_words", "sign_exp_frac_padded"):
-        # X_for_adj is (B,T,32). Convert to (B,T,N,8) then flatten to (B,T,N*8)
+        if bits_to_word_nodes is None:
+            raise RuntimeError("gnn_wording requested but models.gnn_blocks.bits_to_word_nodes import failed.")
         X_words = bits_to_word_nodes(tf.convert_to_tensor(X_for_adj), mode=mode, bit_order=bit_order)
         X_words = X_words.numpy().astype(np.float32)
         B, T, N, Fw = X_words.shape
@@ -458,7 +456,7 @@ def _maybe_build_adjacency_batch(config: dict, X_np: np.ndarray):
     return A
 
 # ----------------------------------------------------------------------
-# Callbacks & Optimizer (FIX: honor YAML flags)
+# Callbacks & Optimizer
 # ----------------------------------------------------------------------
 def _make_callbacks(out_dir: str, config: dict):
     ensure_dirs(out_dir)
@@ -655,8 +653,7 @@ def _maybe_curriculum_warmup(vae, config: dict, var_label: str):
     per_epoch = bool(cur.get("per_epoch", False))
 
     if not enabled:
-        print("[INFO] Per-epoch curriculum enabled; skipping fixed warmup." if per_epoch
-              else "[INFO] Curriculum warmup disabled.")
+        print("[INFO] Per-epoch curriculum enabled; skipping fixed warmup." if per_epoch else "[INFO] Curriculum warmup disabled.")
         return
 
     print("[INFO] Curriculum warmup enabled.")
@@ -705,10 +702,9 @@ def _rmse_over_arrays(vae, config: dict, var_label: str, X: np.ndarray, Y: np.nd
 
     centers = _compute_centers_for_eval(X, config)
 
-    print(f"[INFO] Eval: streaming in batches of {config.get('eval_batch_size', 128)} "
-          f"(use_gnn={use_gnn}, centers={'single' if len(centers)==1 else centers})")
-
     bs = int(config.get("eval_batch_size", 128))
+    print(f"[INFO] Eval: streaming in batches of {bs} (use_gnn={use_gnn}, centers={'single' if len(centers)==1 else centers})")
+
     sse_acc = 0.0
     n_acc = 0
 
@@ -723,6 +719,7 @@ def _rmse_over_arrays(vae, config: dict, var_label: str, X: np.ndarray, Y: np.nd
 
         enc_feed = _make_encoder_feed(encoder, xb, Ab)
         enc_out = encoder(enc_feed, training=False)
+
         if isinstance(enc_out, dict) and "z" in enc_out:
             z = enc_out["z"]
         elif isinstance(enc_out, (list, tuple)):
@@ -806,7 +803,7 @@ def _eval_with_manifest(vae, config: dict, var_label: str, out_dir: str, eval_ma
     print("[STATS] Per-BER RMSE")
     print(per_ber)
 
-    rmse_overall = float(np.sqrt(np.nanmean(np.square(df["rmse"].values.astype(np.float64)))))
+    rmse_overall = float(np.sqrt(np.nanmean(np.square(df["rmse"].values.astype(np.float64))))) if len(df) else float("nan")
     return rmse_overall
 
 def _single_run_rmse(vae, config: dict, var_label: str, out_dir: str) -> float:
@@ -842,21 +839,22 @@ def _inject_soft_value_normalization_metadata(config: dict):
 # Training
 # ----------------------------------------------------------------------
 def train_one(config: dict, out_dir: str):
-    random.seed(config.get("seed", 1337))
-    np.random.seed(config.get("seed", 1337))
-    tf.random.set_seed(config.get("seed", 1337))
+    seed = int(config.get("seed", 1337))
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
 
-    var = config["model_type"]
+    var = str(config["model_type"])
     _set_threads_and_memory(config)
 
     if config.get("use_mixed_precision", False):
         try:
             from keras import mixed_precision
-        except Exception:
-            from keras import mixed_precision
-        policy_name = config.get("mixed_precision_policy", "mixed_float16")
-        mixed_precision.set_global_policy(policy_name)
-        print(f"[INFO] Mixed precision ON (policy={policy_name})")
+            policy_name = config.get("mixed_precision_policy", "mixed_float16")
+            mixed_precision.set_global_policy(policy_name)
+            print(f"[INFO] Mixed precision ON (policy={policy_name})")
+        except Exception as e:
+            print(f"[WARN] Mixed precision enable failed: {e}")
 
     _inject_soft_value_normalization_metadata(config)
 
@@ -967,7 +965,7 @@ def train_one(config: dict, out_dir: str):
             ds_tr_e = _make_tf_dataset(Xe_tr, Ye_tr, Ae_tr, batch=bs, shuffle=True)
             ds_val_e = _make_tf_dataset(Xe_val, Ye_val, Ae_val, batch=bs, shuffle=False)
 
-            vae.fit(ds_tr_e, validation_data=ds_val_e, epochs=1, verbose=0)
+            vae.fit(ds_tr_e, validation_data=ds_val_e, epochs=1, callbacks=cbs if ep == 0 else None, verbose=0)
         history = None
     else:
         history = vae.fit(ds_tr, validation_data=ds_val, epochs=epochs, callbacks=cbs, verbose=1)
@@ -977,12 +975,12 @@ def train_one(config: dict, out_dir: str):
     try:
         vae.encoder.save(os.path.join(model_dir, "encoder.keras"))
         vae.decoder.save(os.path.join(model_dir, "decoder.keras"))
+        print("[SAVED] " + os.path.join(model_dir, "encoder.keras"))
+        print("[SAVED] " + os.path.join(model_dir, "decoder.keras"))
     except Exception as e:
-        print(f"[WARN] .keras save failed ({e}); continuing with weights only. ")
+        print(f"[WARN] .keras save failed ({e}); continuing with weights only.")
     vae.encoder.save_weights(os.path.join(model_dir, "encoder.weights.h5"))
     vae.decoder.save_weights(os.path.join(model_dir, "decoder.weights.h5"))
-    print("[SAVED] " + os.path.join(model_dir, "encoder.keras"))
-    print("[SAVED] " + os.path.join(model_dir, "decoder.keras"))
     print("[SAVED] " + os.path.join(model_dir, "encoder.weights.h5"))
     print("[SAVED] " + os.path.join(model_dir, "decoder.weights.h5"))
 
@@ -1008,6 +1006,9 @@ def main():
     parser = argparse.ArgumentParser(description="Experiment 1 – Training Runner")
     parser.add_argument("--config", required=True, help="Path to exp1_<variant>.yaml")
     parser.add_argument("--kick_benchmark", action="store_true", help="Run evaluation benchmark after training")
+
+    parser.add_argument("--run_name", type=str, default=None,
+                        help="Override output folder name under results/exp1 (does NOT change model_type).")
 
     parser.add_argument("--seed", type=int, default=None, help="Random seed override")
     parser.add_argument("--ber_exact", type=int, default=None,
@@ -1070,22 +1071,15 @@ def main():
         d.setdefault("test_noise_dir", args.noise_dir)
 
     if args.use_mixed_precision:
-        try:
-            from keras import mixed_precision
-            mixed_precision.set_global_policy("mixed_float16")
-            cfg.setdefault("performance", {})["mixed_precision"] = True
-            print("[INFO] Mixed precision: mixed_float16")
-        except Exception as e:
-            print(f"[WARN] Could not enable mixed precision: {e}")
+        cfg["use_mixed_precision"] = True
 
+    # Build a default run name (model_type or model_type + AoO suffix),
+    # but allow --run_name to override the folder name at the very end.
     if args.ao_k is not None:
         ao_k = int(args.ao_k)
         ao_stride = int(args.ao_stride) if args.ao_stride is not None else int(cfg.get("receptive_field", 33))
 
         cfg["use_superwindow_packing"] = True
-
-        # NOTE: We keep exp1_run.py compatible with previous naming:
-        # packer reads config['attn_superwindow'] (flat), while AoO CLI fills that too.
         sw = cfg.setdefault("attn_superwindow", {})
         sw["num_windows"] = ao_k
         sw["stride"] = ao_stride
@@ -1096,14 +1090,22 @@ def main():
     else:
         cfg["_run_name"] = cfg["model_type"]
 
+    # NEW: explicit override for sweep harnesses (exp1_run_gnn_encoders.py)
+    if args.run_name is not None and str(args.run_name).strip():
+        cfg["_run_name"] = str(args.run_name).strip()
+
     cfg.setdefault("paths", {}).setdefault("out_root", os.path.join("results", "exp1"))
     out_root = cfg["paths"]["out_root"]
     out_dir = os.path.join(out_root, cfg["_run_name"])
     ensure_dirs(out_dir)
 
-    print(f"[INFO] Running Experiment 1 variant: {cfg['_run_name']}")
+    print(f"[INFO] Running Experiment 1 variant: {cfg['_run_name']} (model_type={cfg['model_type']})")
 
     rmse, _ = train_one(cfg, out_dir)
+
+    rmse_log = float(rmse)
+    if (not isinstance(rmse_log, (int, float))) or (not math.isfinite(rmse_log)):
+        rmse_log = float("nan")
 
     ensure_dirs("results")
     now_ts = datetime.now().isoformat(timespec="seconds")
@@ -1117,8 +1119,8 @@ def main():
         "model_type": cfg.get("model_type", ""),
         "receptive_field": rf_val,
         "ber_limit": ber_limit,
-        "rmse_single": rmse,
-        "rmse": rmse,
+        "rmse_single": rmse_log,
+        "rmse": rmse_log,
     }
 
     eval_log_path = os.path.join("results", "eval_log.csv")

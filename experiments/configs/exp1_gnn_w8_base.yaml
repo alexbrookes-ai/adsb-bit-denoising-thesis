@@ -2,6 +2,7 @@
 stage: aoa
 
 model_type: gnn
+_run_name: gnn_w8_base
 latent_dim: 16
 beta: 1.0
 

@@ -2,6 +2,7 @@
 stage: aoo
 
 model_type: gnn
+_run_name: gnn_sef_sw
 latent_dim: 16
 beta: 1.0
 

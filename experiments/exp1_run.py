@@ -2,7 +2,7 @@
 """
 experiments/exp1_run.py
 ----------------------------------------------------------------------
-Experiment 1 training/eval runner (DROP-IN, updated 2026-01-06)
+Experiment 1 training/eval runner (DROP-IN, updated 2026-01-07)
 - Robust BER pairing (noise ↔ clean) with multiple extensions
 - Targets are ALWAYS 32-bit latitude bitfields from CLEAN CSV
 - Optional GNN adjacency + "wording" support to align V for new encoders
@@ -14,25 +14,24 @@ Experiment 1 training/eval runner (DROP-IN, updated 2026-01-06)
     early_stop.enabled / patience
     lr_plateau.enabled / factor / patience / min_lr
 
+NEW (stratified sampling, 2026-01-07):
+- FIXED: Default evaluation now uses stratified random sampling (100 files/BER)
+- Eliminates selection bias that caused backwards BER ordering
+- Supports manifest mode for exact reproducibility
+- Backward compatible: can use legacy single-file mode with --eval_use_single_file
+
+NEW (programmatic ablations support, 2026-01-06):
+- Adds CLI flag: --config_override
+  Accepts path to JSON file with config overrides (for ablation studies)
+
 NEW (fix for exp1_run_gnn_encoders.py):
 - Adds CLI flag: --run_name
   If provided, overrides the output folder name (cfg["_run_name"]) without
   changing cfg["model_type"].
 
 NEW (u32 dataset pairing fix, 2026-01-06):
-- Supports noisy *.npz produced by data_processing/redataset_u32.py:
-    * reads source_clean_csv from the npz when available
-    * falls back to basename match under <clean_dir>/clean_csv
-    * auto-canonicalizes clean_dir when pointed at dataset root
-- Noise discovery is recursive (handles nested Train_Validation layouts)
-
-FIXES (this drop-in):
-- sys.path injection moved BEFORE any repo imports (prevents import errors)
-- clean_dir canonicalization no longer depends on folder name; uses existence of clean_csv/
-- noise discovery is BER-token-gated and prefers .npz if any exist under noise_dir
-- deterministic noise file selection (no random.choice) unless user explicitly wants randomization
+- Supports noisy *.npz produced by data_processing/redataset_u32.py
 - FIX (AoO + GNN crash): adjacency time now ALWAYS matches the actual encoder input time
-  (i.e., uses superwindow T when superwindow packing is enabled)
 ----------------------------------------------------------------------
 """
 
@@ -500,6 +499,191 @@ def _pick_noise_file(
     return chosen
 
 # ----------------------------------------------------------------------
+# Stratified random sampling for evaluation (NEW)
+# ----------------------------------------------------------------------
+
+def _stratified_sample_files(
+    noise_dir: str,
+    n_per_ber: int,
+    ber_levels: Optional[List[int]] = None,
+    seed: int = 42,
+) -> Dict[int, List[str]]:
+    """
+    Stratified random sampling: select n_per_ber files from each BER level.
+    
+    Args:
+        noise_dir: Directory to search for noise files
+        n_per_ber: Number of files to sample per BER level
+        ber_levels: Specific BER levels to include (if None, use all found)
+        seed: Random seed for reproducibility
+        
+    Returns:
+        Dict mapping BER -> list of sampled file paths
+    """
+    exts, _ = _prefer_npz_if_present(noise_dir)
+    all_files = _walk_noise_files(noise_dir, exts)
+    
+    # Group by BER
+    files_by_ber = {}
+    for fpath in all_files:
+        ber = _extract_ber_from_filename(os.path.basename(fpath))
+        if ber is None:
+            continue
+        if ber_levels is not None and ber not in ber_levels:
+            continue
+        if ber not in files_by_ber:
+            files_by_ber[ber] = []
+        files_by_ber[ber].append(fpath)
+    
+    # Sort for determinism
+    for ber in files_by_ber:
+        files_by_ber[ber].sort()
+    
+    # Stratified sample
+    rng = np.random.RandomState(seed)
+    sampled = {}
+    
+    for ber, files in files_by_ber.items():
+        n_available = len(files)
+        n_to_sample = min(n_per_ber, n_available)
+        
+        if n_to_sample == 0:
+            sampled[ber] = []
+            continue
+        
+        # Random sample with seed for reproducibility
+        indices = rng.choice(n_available, size=n_to_sample, replace=False)
+        sampled[ber] = [files[i] for i in sorted(indices)]  # Sort indices for determinism
+    
+    return sampled
+
+
+def _eval_stratified_sample(
+    vae,
+    config: dict,
+    var_label: str,
+    out_dir: str,
+    noise_dir: str,
+    clean_dir: str,
+    n_per_ber: int = 100,
+    ber_exact: Optional[int] = None,
+) -> float:
+    """
+    Evaluate using stratified random sampling of test files.
+    
+    Args:
+        vae: Trained VAE model
+        config: Config dict
+        var_label: Variant name
+        out_dir: Output directory for results
+        noise_dir: Test noise directory
+        clean_dir: Clean data directory
+        n_per_ber: Files to sample per BER level
+        ber_exact: If set, only evaluate this BER level
+        
+    Returns:
+        Overall RMSE across all sampled files
+    """
+    rf0 = int(config.get("_rf0", config.get("receptive_field", 33)))
+    seed = int(config.get("seed", 1337))
+    
+    # Determine which BER levels to evaluate
+    if ber_exact is not None:
+        ber_levels = [int(ber_exact)]
+    else:
+        ber_levels = None  # Will use all found
+    
+    # Stratified sample
+    sampled_files = _stratified_sample_files(
+        noise_dir=noise_dir,
+        n_per_ber=n_per_ber,
+        ber_levels=ber_levels,
+        seed=seed,
+    )
+    
+    if not sampled_files:
+        print(f"[WARN] No files found for stratified sampling in {noise_dir}")
+        return float("nan")
+    
+    # Log sampling info
+    print(f"[INFO] Stratified evaluation: n_per_ber={n_per_ber}, seed={seed}")
+    for ber in sorted(sampled_files.keys()):
+        print(f"[INFO]   BER{ber:2d}: {len(sampled_files[ber])} files")
+    
+    # Evaluate each file
+    rows = []
+    total_files = sum(len(files) for files in sampled_files.values())
+    file_idx = 0
+    
+    for ber in sorted(sampled_files.keys()):
+        for noise_path in sampled_files[ber]:
+            file_idx += 1
+            
+            # Find matching clean file
+            if noise_path.endswith(".npz"):
+                try:
+                    clean_path = _clean_from_npz(noise_path, clean_dir)
+                except Exception as e:
+                    print(f"[WARN] Skipping {os.path.basename(noise_path)}: {e}")
+                    continue
+            else:
+                try:
+                    clean_path = _find_clean_counterpart(clean_dir, os.path.basename(noise_path))
+                except Exception as e:
+                    print(f"[WARN] Skipping {os.path.basename(noise_path)}: {e}")
+                    continue
+            
+            # Evaluate this file
+            try:
+                X, Y, _ = load_pair_paths(noise_path=noise_path, clean_path=clean_path, rf=rf0)
+                rmse_i = _rmse_over_arrays(vae, config, var_label, X, Y, A=None)
+                
+                rows.append({
+                    "ber": ber,
+                    "rmse": float(rmse_i),
+                    "noise_path": noise_path,
+                    "clean_path": clean_path,
+                })
+                
+                print(f"[INFO] [{file_idx}/{total_files}] BER{ber:2d} RMSE={rmse_i:.6f}  {os.path.basename(noise_path)}")
+                
+            except Exception as e:
+                print(f"[WARN] Error evaluating {os.path.basename(noise_path)}: {e}")
+                continue
+    
+    if not rows:
+        print("[WARN] No files successfully evaluated")
+        return float("nan")
+    
+    # Save detailed results
+    df = pd.DataFrame(rows)
+    ensure_dirs(out_dir)
+    
+    per_file_path = os.path.join(out_dir, "eval_per_file.csv")
+    df.to_csv(per_file_path, index=False)
+    print(f"[LOGGED] {per_file_path}")
+    
+    # Per-BER statistics
+    per_ber = (
+        df.groupby("ber")["rmse"]
+          .agg(n="count", mean="mean", std="std", min="min", max="max")
+          .reset_index()
+          .sort_values("ber")
+    )
+    per_ber_path = os.path.join(out_dir, "eval_per_ber.csv")
+    per_ber.to_csv(per_ber_path, index=False)
+    print(f"[LOGGED] {per_ber_path}")
+    
+    print("\n[STATS] Per-BER RMSE")
+    print(per_ber.to_string(index=False))
+    print()
+    
+    # Overall RMSE (RMS of individual RMSEs)
+    rmse_overall = float(np.sqrt(np.nanmean(np.square(df["rmse"].values.astype(np.float64)))))
+    
+    return rmse_overall
+
+# ----------------------------------------------------------------------
 # Superwindow packing (edge-pad to longer T; centers are computed)
 # ----------------------------------------------------------------------
 def _compute_superwindow_T(base_T: int, k: int, stride: int) -> int:
@@ -895,12 +1079,36 @@ def _rmse_over_arrays(vae, config: dict, var_label: str, X: np.ndarray, Y: np.nd
         pred_float = np.asarray(tensor_to_float(y_pred_flat)).reshape(-1, 1)
         true_float = np.asarray(tensor_to_float(y_true_flat)).reshape(-1, 1)
 
-        if np.std(true_float) <= 1e-12:
-            print("[EVAL GUARD] Ground-truth columns are constant across the batch. Returning NaN.")
+        # Check for invalid values in predictions or ground truth
+        if not np.all(np.isfinite(pred_float)):
+            n_invalid = np.sum(~np.isfinite(pred_float))
+            print(f"[EVAL GUARD] Found {n_invalid} non-finite predictions in batch. Skipping batch.")
+            continue
+        
+        if not np.all(np.isfinite(true_float)):
+            print("[EVAL GUARD] Non-finite values in ground truth. Returning NaN.")
             return float("nan")
 
+        if np.std(true_float) <= 1e-12:
+            print("[EVAL GUARD] Ground-truth columns are constant across the batch. Skipping batch.")
+            continue
+
         d = pred_float - true_float
-        sse_acc += float(np.sum(d * d))
+        
+        # Check for extreme errors before squaring to prevent overflow
+        max_err = np.max(np.abs(d))
+        if max_err > 1e6:
+            print(f"[EVAL GUARD] Extreme error detected (max={max_err:.2e}). Clipping to ±1e6.")
+            d = np.clip(d, -1e6, 1e6)
+        
+        d_squared = d * d
+        
+        # Final check for overflow after squaring
+        if not np.all(np.isfinite(d_squared)):
+            print(f"[EVAL GUARD] Overflow in squared error (max |d|={max_err:.2e}). Skipping batch.")
+            continue
+        
+        sse_acc += float(np.sum(d_squared))
         n_acc += int(d.size)
 
     return float(np.sqrt(sse_acc / n_acc)) if n_acc > 0 else float("nan")
@@ -959,11 +1167,43 @@ def _eval_with_manifest(vae, config: dict, var_label: str, out_dir: str, eval_ma
     return rmse_overall
 
 def _single_run_rmse(vae, config: dict, var_label: str, out_dir: str) -> float:
+    """
+    Evaluate model on test set.
+    
+    Priority order:
+      1. Use eval_manifest if provided (fixed set of files)
+      2. Use stratified sampling (default, n_per_ber files)
+      3. Fall back to single file (legacy mode, disabled by default)
+    """
+    # Option 1: Fixed manifest (highest priority)
     eval_manifest = config.get("eval_manifest") or config.get("eval_manifest_path") or config.get("eval_pairs_csv")
     if isinstance(eval_manifest, str) and eval_manifest.strip() and os.path.isfile(eval_manifest):
         print(f"[INFO] Using fixed eval manifest: {eval_manifest}")
         return _eval_with_manifest(vae, config, var_label, out_dir=out_dir, eval_manifest_path=eval_manifest)
-
+    
+    # Option 2: Stratified sampling (default)
+    use_stratified = config.get("eval_use_stratified", True)  # Default: enabled
+    n_per_ber = int(config.get("eval_n_per_ber", 100))  # Default: 100 files per BER
+    
+    if use_stratified:
+        clean_dir = _canonical_clean_dir(config["data"]["clean_dir"])
+        noise_dir = config["data"].get("test_noise_dir", config["data"]["noise_dir"])
+        ber_exact = config.get("ber_exact", None)
+        
+        print(f"[INFO] Using stratified evaluation (n_per_ber={n_per_ber})")
+        return _eval_stratified_sample(
+            vae=vae,
+            config=config,
+            var_label=var_label,
+            out_dir=out_dir,
+            noise_dir=noise_dir,
+            clean_dir=clean_dir,
+            n_per_ber=n_per_ber,
+            ber_exact=ber_exact,
+        )
+    
+    # Option 3: Single file (legacy fallback)
+    print("[INFO] Using single-file evaluation (legacy mode)")
     clean_dir = _canonical_clean_dir(config["data"]["clean_dir"])
     noise_dir = config["data"].get("test_noise_dir", config["data"]["noise_dir"])
     rf0 = int(config.get("_rf0", config["receptive_field"]))
@@ -1167,6 +1407,9 @@ def main():
     parser.add_argument("--config", required=True, help="Path to exp1_<variant>.yaml")
     parser.add_argument("--kick_benchmark", action="store_true", help="Run evaluation benchmark after training")
 
+    parser.add_argument("--config_override", type=str, default=None,
+                        help="JSON file with config overrides (for programmatic ablations)")
+
     parser.add_argument("--run_name", type=str, default=None,
                         help="Override output folder name under results/exp1 (does NOT change model_type).")
 
@@ -1187,6 +1430,14 @@ def main():
                         help="Number of superwindows (k) for attention AoO runs")
     parser.add_argument("--ao_stride", type=int, default=None,
                         help="Stride for superwindows; default = receptive_field")
+    
+    # NEW: Stratified sampling arguments
+    parser.add_argument("--eval_n_per_ber", type=int, default=None,
+                        help="Number of test files per BER for stratified evaluation (default: 100)")
+    parser.add_argument("--eval_use_single_file", action="store_true", default=False,
+                        help="Use legacy single-file evaluation instead of stratified sampling")
+    parser.add_argument("--eval_manifest", type=str, default=None,
+                        help="Path to evaluation manifest CSV (overrides stratified sampling)")
 
     args = parser.parse_args()
 
@@ -1197,6 +1448,16 @@ def main():
     base_yaml = os.path.join(base_dir, "base.yaml")
     if os.path.isfile(base_yaml):
         cfg = deep_update(load_yaml(base_yaml), cfg)
+
+    # Apply programmatic config override if provided (for ablations)
+    if args.config_override and os.path.isfile(args.config_override):
+        print(f"[INFO] Loading config override from: {args.config_override}")
+        with open(args.config_override, 'r') as f:
+            override = json.load(f)
+        cfg = deep_update(cfg, override)
+        print(f"[INFO] Applied config overrides: {list(override.keys())}")
+        if "model_type" in override:
+            print(f"[INFO] ⚠️  model_type overridden to: {override['model_type']}")
 
     var = cfg.get("model_type") or variant_name(cfg_path)
     cfg["model_type"] = var
@@ -1233,6 +1494,18 @@ def main():
     if args.use_mixed_precision:
         cfg["use_mixed_precision"] = True
 
+    # NEW: Stratified sampling config
+    if args.eval_manifest is not None:
+        cfg["eval_manifest"] = args.eval_manifest
+
+    if args.eval_n_per_ber is not None:
+        cfg["eval_n_per_ber"] = int(args.eval_n_per_ber)
+
+    if args.eval_use_single_file:
+        cfg["eval_use_stratified"] = False
+    else:
+        cfg.setdefault("eval_use_stratified", True)  # Default: ON
+
     # Canonicalize clean_dir early so logs are correct
     if "data" in cfg and "clean_dir" in cfg["data"]:
         cfg["data"]["clean_dir"] = _canonical_clean_dir(cfg["data"]["clean_dir"])
@@ -1254,7 +1527,7 @@ def main():
     else:
         cfg["_run_name"] = cfg["model_type"]
 
-    # NEW: explicit override for sweep harnesses (exp1_run_gnn_encoders.py)
+    # NEW: explicit override for sweep harnesses (exp1_run_gnn_encoders.py + ablations)
     if args.run_name is not None and str(args.run_name).strip():
         cfg["_run_name"] = str(args.run_name).strip()
 

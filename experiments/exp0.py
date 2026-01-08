@@ -12,6 +12,12 @@
 # - FIX: de-duplicated imports; removed unused imports
 # - FIX: NPZ clean pointer resolution avoids bad os.getcwd() joins for absolute paths
 # - Robust: canonicalizes clean_dir if pointed at dataset root (lla_u32_v1 -> clean_csv)
+#
+# NEW (loss verification, 2026-01-06):
+# - Adds verification that loss configs are actually different between runs
+# - Logs active loss config from training.losses module after each application
+# - Warns if loss config appears unchanged between different loss variants
+# - Adds summary table showing which loss was used for each run
 # ----------------------------------------------------------------------
 
 import os
@@ -72,15 +78,71 @@ def _canonical_clean_dir(clean_dir: str) -> str:
 
 
 # ----------------------------------------------------------------------
-# Loss config: per-run application
+# Loss config: per-run application with verification
 # ----------------------------------------------------------------------
-def _apply_loss_cfg_for_run(run_cfg: dict) -> None:
+def _get_active_loss_config() -> Dict[str, any]:
+    """
+    Extract the currently active loss config from training.losses module.
+    Returns a dict with recon_type and other relevant parameters.
+    """
+    active = {}
+    try:
+        if hasattr(_losses_mod, "_LOSS_CFG") and isinstance(_losses_mod._LOSS_CFG, dict):
+            active = dict(_losses_mod._LOSS_CFG)
+    except Exception:
+        pass
+    
+    # Fallback: try to extract recon_type_id
+    if "recon_type" not in active:
+        try:
+            rid_fn = getattr(_losses_mod, "recon_type_id", None)
+            if callable(rid_fn):
+                rid = int(rid_fn())
+                # Map known IDs to names (adjust based on your training/losses.py)
+                rid_map = {0: "mse", 1: "bce", 2: "huber", 3: "bce_soft_value", 
+                          4: "bce_ieee_weighted", 5: "bce_ieee_weighted_validexp"}
+                active["recon_type"] = rid_map.get(rid, f"unknown_id_{rid}")
+        except Exception:
+            pass
+    
+    return active
+
+
+def _verify_loss_config_applied(expected: dict) -> bool:
+    """
+    Verify that the loss config was actually applied to training.losses module.
+    Returns True if active config matches expected, False otherwise.
+    """
+    active = _get_active_loss_config()
+    expected_type = str(expected.get("recon_type", "")).strip().lower()
+    active_type = str(active.get("recon_type", "")).strip().lower()
+    
+    if not expected_type:
+        print("[WARN] Expected loss config has no recon_type")
+        return False
+    
+    if not active_type:
+        print("[WARN] Active loss config has no recon_type")
+        return False
+    
+    if expected_type != active_type:
+        print(f"[ERROR] Loss config mismatch!")
+        print(f"  Expected: {expected_type}")
+        print(f"  Active:   {active_type}")
+        return False
+    
+    return True
+
+
+def _apply_loss_cfg_for_run(run_cfg: dict) -> dict:
     """
     Ensure training/losses.py uses the intended loss settings for THIS run.
     Prevents "label-only" sweeps where the recon_type changes in logs but
     the model trains with some stale/previous loss config.
 
     Also reduces stale tf.function traces by clearing Keras session.
+    
+    Returns: Active loss config from training.losses module (for logging)
     """
     loss_cfg = run_cfg.get("loss", {})
     if not isinstance(loss_cfg, dict):
@@ -119,16 +181,18 @@ def _apply_loss_cfg_for_run(run_cfg: dict) -> None:
     else:
         print("[WARN] training.losses.configure_loss not found; loss sweep may be label-only.")
 
-    # Best-effort: confirm what losses.py thinks is active
+    # Verify and log what was actually applied
     req = str(loss_cfg.get("recon_type", "")).strip()
-    live = ""
-    try:
-        if hasattr(_losses_mod, "_LOSS_CFG") and isinstance(_losses_mod._LOSS_CFG, dict):
-            live = str(_losses_mod._LOSS_CFG.get("recon_type", "")).strip()
-    except Exception:
-        live = ""
+    active = _get_active_loss_config()
+    live = str(active.get("recon_type", "")).strip()
 
-    print(f"[INFO] Applied loss cfg: requested recon_type='{req}'  losses.py recon_type='{live}'")
+    print(f"[INFO] Applied loss cfg: requested='{req}'  active='{live}'")
+    
+    if req and live and req != live:
+        print(f"[ERROR] ⚠️  Loss config NOT applied correctly!")
+        print(f"        This indicates a label-only sweep - model will use wrong loss!")
+    
+    return active
 
 
 def _with_loss(cfg: dict, loss_cfg: dict) -> dict:
@@ -536,6 +600,7 @@ def main():
         ))
 
     rows: List[Dict] = []
+    loss_tracking: Dict[str, List[str]] = {}  # Track which losses were actually used
 
     # ----------------------------
     # Sweep
@@ -567,11 +632,26 @@ def main():
             out_dir = os.path.join(args.out_root, run_name)
             ensure_dirs(out_dir)
 
-            print(f"\n[RUN] {run_name}")
-            print(f"[INFO] epochs={run_cfg.get('epochs')} ber_limit={run_cfg.get('ber_limit')} loss={run_cfg.get('loss', {})}")
+            print(f"\n{'='*70}")
+            print(f"[RUN] {run_name}")
+            print(f"[INFO] epochs={run_cfg.get('epochs')} ber_limit={run_cfg.get('ber_limit')}")
+            print(f"[INFO] loss_cfg={run_cfg.get('loss', {})}")
+            print(f"{'='*70}")
 
             # CRITICAL: apply loss cfg now (pre-trace) for this run
-            _apply_loss_cfg_for_run(run_cfg)
+            active_loss = _apply_loss_cfg_for_run(run_cfg)
+            active_type = str(active_loss.get("recon_type", "unknown"))
+            
+            # Track what loss was actually active for this run
+            if tag not in loss_tracking:
+                loss_tracking[tag] = []
+            loss_tracking[tag].append(active_type)
+            
+            # Verify loss was applied correctly
+            if not _verify_loss_config_applied(run_cfg.get("loss", {})):
+                print(f"[ERROR] ⚠️⚠️⚠️  LOSS CONFIG MISMATCH FOR {run_name}")
+                print(f"[ERROR] This run will use the WRONG loss function!")
+                print(f"[ERROR] Expected: {tag}, Got: {active_type}")
 
             # Train + eval using exp1_run.py
             rmse, _ = train_one(run_cfg, out_dir)
@@ -580,6 +660,7 @@ def main():
                 "timestamp": datetime.now().isoformat(timespec="seconds"),
                 "variant": run_name,
                 "recon_type": run_cfg.get("loss", {}).get("recon_type", ""),
+                "active_recon_type": active_type,  # NEW: What was actually used
                 "receptive_field": run_cfg.get("receptive_field", ""),
                 "ber_limit": run_cfg.get("ber_limit", ""),
                 "bers": ",".join(str(b) for b in bers),
@@ -599,6 +680,30 @@ def main():
 
             rows.append(row)
             pd.DataFrame([row]).to_csv(os.path.join(out_dir, "eval.csv"), index=False)
+
+    # ----------------------------
+    # Loss verification summary
+    # ----------------------------
+    print("\n" + "="*70)
+    print("=== Loss Configuration Verification ===")
+    print("="*70)
+    
+    all_correct = True
+    for tag, active_types in loss_tracking.items():
+        unique_active = set(active_types)
+        if len(unique_active) == 1 and tag in list(unique_active)[0].lower():
+            print(f"✓ {tag:<30} correctly used in all {len(active_types)} runs")
+        else:
+            print(f"✗ {tag:<30} had MISMATCHES:")
+            for at in unique_active:
+                count = active_types.count(at)
+                print(f"    {at}: {count}/{len(active_types)} runs")
+            all_correct = False
+    
+    if not all_correct:
+        print("\n⚠️  WARNING: Loss configuration mismatches detected!")
+        print("   Some runs may have used incorrect loss functions.")
+        print("   Check the 'active_recon_type' column in results.")
 
     # ----------------------------
     # Aggregate logs

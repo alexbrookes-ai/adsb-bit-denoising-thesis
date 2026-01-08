@@ -4,8 +4,8 @@ experiments/exp1_run_gnn_encoders.py
 
 Experiment 1 runner for the SIX new GNN encoder variants.
 
-Fixes mislabeled results by passing --run_name to exp1_run.py so output dirs are unique
-even when YAML model_type is the same (e.g., all 'gnn').
+Uses --run_name (exp1_run.py) to ensure unique output dirs even when YAML model_type
+is the same across configs.
 
 AoA YAMLs:
   - exp1_gnn_w8_base.yaml
@@ -16,6 +16,17 @@ AoA YAMLs:
 AoO YAMLs:
   - exp1_gnn_w8_sw.yaml
   - exp1_gnn_sef_sw.yaml
+
+DROP-IN UPDATES (2026-01-06):
+- Fix timestamp filtering: exp1_run.py logs ISO timestamps (YYYY-MM-DDTHH:MM:SS),
+  so t0_iso must use isoformat not strftime with a space.
+- Add --clean_results flag to wipe ONLY the relevant run folders before running
+  (safer than rm -rf results/exp1).
+- Deterministic per-rep seed: seed = base_seed + (rep-1) (was +rep).
+- AoO run_name now includes k/stride so folders do not collide across k values
+  when harness is used standalone.
+- Harvest logic: treat variant as AoO if it contains _swx<k>_s<stride> (same),
+  but also preserve base variant label.
 """
 
 import os
@@ -30,6 +41,7 @@ import argparse
 import subprocess
 from datetime import datetime
 from collections import defaultdict
+from typing import List, Dict, Any, Optional
 
 try:
     import pandas as pd
@@ -103,8 +115,19 @@ def _label_from_cfg_path(cfg_path: str) -> str:
     bn = re.sub(r"^exp1_", "", bn)
     return bn
 
-def harvest_eval_csvs(out_root, t0_iso=None):
-    rows = []
+def _maybe_clean_results(out_root: str, run_names: List[str]):
+    """
+    Delete only the specific variant folders under out_root.
+    This is safer than removing all of results/exp1.
+    """
+    for rn in sorted(set(run_names)):
+        p = os.path.join(out_root, rn)
+        if os.path.isdir(p):
+            print(f"[CLEAN] rm -rf {p}")
+            subprocess.run(["rm", "-rf", p], check=False)
+
+def harvest_eval_csvs(out_root, t0_iso: Optional[str] = None):
+    rows: List[Dict[str, Any]] = []
     pattern = os.path.join(out_root, "*", "eval.csv")
     for eval_path in glob.glob(pattern):
         variant_dir = os.path.dirname(eval_path)
@@ -121,8 +144,14 @@ def harvest_eval_csvs(out_root, t0_iso=None):
 
         def _add_row(rec):
             ts_val = rec.get("timestamp", rec.get("time", ""))
-            if t0_iso and ts_val and str(ts_val) < t0_iso:
-                return
+
+            # exp1_run.py uses ISO timestamps like 2026-01-06T22:06:31
+            if t0_iso and ts_val:
+                try:
+                    if str(ts_val) < t0_iso:
+                        return
+                except Exception:
+                    pass
 
             ber_raw = (
                 rec.get("ber_exact", None) or
@@ -231,6 +260,13 @@ def main():
     ap.add_argument("--clean_dir", type=str, default=None)
     ap.add_argument("--noise_dir", type=str, default=None)
 
+    # NEW
+    ap.add_argument(
+        "--clean_results",
+        action="store_true",
+        help="Delete prior run folders for this sweep under results/exp1 before running.",
+    )
+
     args = ap.parse_args()
 
     base_yaml = os.path.join(args.configs_dir, "base.yaml")
@@ -254,7 +290,8 @@ def main():
     if args.clean_dir is not None: passthrough += ["--clean_dir", args.clean_dir]
     if args.noise_dir is not None: passthrough += ["--noise_dir", args.noise_dir]
 
-    t0 = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # IMPORTANT: use ISO format to match exp1_run.py timestamps (YYYY-MM-DDTHH:MM:SS)
+    t0_iso = datetime.now().isoformat(timespec="seconds")
 
     ao_flags_ok = exp1_run_supports_ao_flags(args.run_one_path)
     run_name_ok = exp1_run_supports_run_name(args.run_one_path)
@@ -262,12 +299,31 @@ def main():
         print("[ERROR] exp1_run.py does not support --run_name yet. Apply the exp1_run.py drop-in first.")
         sys.exit(2)
 
+    # NEW: optionally clean only relevant folders
+    if args.clean_results:
+        run_names: List[str] = []
+
+        # AoA names are just derived from cfg file (and do not include BER/rep)
+        for cfg in aoa_cfg_paths:
+            if os.path.isfile(cfg):
+                run_names.append(_label_from_cfg_path(cfg))
+
+        # AoO names must include k/stride because exp1_run.py will create folder name
+        # as <run_name>_swx{k}_s{stride} when --ao_k is used.
+        for cfg in aoo_cfg_paths:
+            if os.path.isfile(cfg):
+                base_run = _label_from_cfg_path(cfg)
+                for k in args.ao_k:
+                    run_names.append(f"{base_run}_swx{int(k)}_s{int(ao_stride)}")
+
+        _maybe_clean_results(out_root=out_root, run_names=run_names)
+
     # Stage 1: AoA
     if not args.skip_aoa:
         print("\n=== Stage 1: AoA (new GNN encoders) ===")
         for ber in args.bers:
             for rep in range(1, args.repeats + 1):
-                seed_val = int(args.seed) + rep
+                seed_val = int(args.seed) + (rep - 1)
                 for cfg in aoa_cfg_paths:
                     if not os.path.isfile(cfg):
                         continue
@@ -301,7 +357,8 @@ def main():
                 for k in args.ao_k:
                     for ber in args.bers:
                         for rep in range(1, args.repeats + 1):
-                            seed_val = int(args.seed) + rep
+                            seed_val = int(args.seed) + (rep - 1)
+                            # NOTE: --run_name is the base; exp1_run.py will append _swx{k}_s{stride} to folder name
                             cmd = [
                                 sys.executable, args.run_one_path,
                                 "--config", cfg,
@@ -319,7 +376,7 @@ def main():
 
     # Harvest
     print("\n=== Harvesting results ===")
-    rows = harvest_eval_csvs(out_root=out_root, t0_iso=t0)
+    rows = harvest_eval_csvs(out_root=out_root, t0_iso=t0_iso)
     if not rows:
         print("[WARN] No new eval.csv rows found under", out_root)
         return

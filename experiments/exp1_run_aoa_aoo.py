@@ -4,6 +4,8 @@ experiments/exp1_run_aoa_aoo.py
 
 Convenience runner for Experiment 1 apples-to-apples (AoA) and apples-to-oranges (AoO)
 comparisons across multiple exact BER levels and repeated trials.
+
+NEW: Programmatic ablation support - configure model variants without creating new YAMLs
 """
 
 import os
@@ -17,6 +19,7 @@ import math
 import time
 import argparse
 import subprocess
+import tempfile
 from datetime import datetime
 
 try:
@@ -41,6 +44,151 @@ ATTN_CONFIGS = [
     "exp1_gnn_attn_swx4_s33.yaml",
 ]
 
+
+# ============================================================================
+# ABLATION CONFIGURATIONS (Edit these to define your experiments)
+# ============================================================================
+
+# Example: GNN encoder architecture ablations
+GNN_ENCODER_ABLATIONS = [
+    {
+        "variant_name": "gnn_gcn_4layer",
+        "model_type": "gnn",
+        "encoder": {
+            "gnn_type": "gcn",
+            "num_layers": 4,
+            "hidden_dim": 64,
+        }
+    },
+    {
+        "variant_name": "gnn_gat_4layer",
+        "model_type": "gnn",
+        "encoder": {
+            "gnn_type": "gat",
+            "num_layers": 4,
+            "hidden_dim": 64,
+            "num_heads": 4,
+        }
+    },
+    {
+        "variant_name": "gnn_gin_4layer",
+        "model_type": "gnn",
+        "encoder": {
+            "gnn_type": "gin",
+            "num_layers": 4,
+            "hidden_dim": 64,
+        }
+    },
+    {
+        "variant_name": "gnn_gcn_8layer",
+        "model_type": "gnn",
+        "encoder": {
+            "gnn_type": "gcn",
+            "num_layers": 8,
+            "hidden_dim": 64,
+        }
+    },
+]
+
+# Example: Loss function ablations
+LOSS_ABLATIONS = [
+    {
+        "variant_name": "cnn_bce",
+        "model_type": "cnn",
+        "loss": {
+            "recon_type": "bce"
+        }
+    },
+    {
+        "variant_name": "cnn_mse",
+        "model_type": "cnn",
+        "loss": {
+            "recon_type": "mse"
+        }
+    },
+    {
+        "variant_name": "cnn_soft_value",
+        "model_type": "cnn",
+        "loss": {
+            "recon_type": "bce_soft_value",
+            "soft_value_lambda": 0.5,
+            "soft_value_scale": 90.0,
+        }
+    },
+    {
+        "variant_name": "cnn_huber",
+        "model_type": "cnn",
+        "loss": {
+            "recon_type": "huber",
+            "huber_delta": 1.0,
+        }
+    },
+]
+
+# Example: CNN depth ablations
+CNN_DEPTH_ABLATIONS = [
+    {
+        "variant_name": "cnn_shallow",
+        "model_type": "cnn",
+        "encoder": {
+            "num_conv_layers": 2,
+            "filters": [32, 64],
+        }
+    },
+    {
+        "variant_name": "cnn_medium",
+        "model_type": "cnn",
+        "encoder": {
+            "num_conv_layers": 4,
+            "filters": [32, 64, 128, 256],
+        }
+    },
+    {
+        "variant_name": "cnn_deep",
+        "model_type": "cnn",
+        "encoder": {
+            "num_conv_layers": 6,
+            "filters": [32, 64, 128, 256, 512, 512],
+        }
+    },
+]
+
+# Example: Latent dimension ablations
+LATENT_DIM_ABLATIONS = [
+    {
+        "variant_name": "cnn_latent8",
+        "model_type": "cnn",
+        "latent_dim": 8,
+    },
+    {
+        "variant_name": "cnn_latent16",
+        "model_type": "cnn",
+        "latent_dim": 16,
+    },
+    {
+        "variant_name": "cnn_latent32",
+        "model_type": "cnn",
+        "latent_dim": 32,
+    },
+    {
+        "variant_name": "cnn_latent64",
+        "model_type": "cnn",
+        "latent_dim": 64,
+    },
+]
+
+# Map ablation mode names to config sets
+ABLATION_MODES = {
+    "gnn_encoder": GNN_ENCODER_ABLATIONS,
+    "loss": LOSS_ABLATIONS,
+    "cnn_depth": CNN_DEPTH_ABLATIONS,
+    "latent_dim": LATENT_DIM_ABLATIONS,
+}
+
+
+# ============================================================================
+# Helper Functions
+# ============================================================================
 
 def load_yaml_safe(path):
     import yaml
@@ -82,6 +230,26 @@ def exp1_run_supports_ao_flags(run_one_path):
         return ("--ao_k" in txt) and ("--ao_stride" in txt)
     except Exception:
         return False
+
+
+def exp1_run_supports_config_override(run_one_path):
+    """Check if exp1_run.py supports --config_override flag."""
+    try:
+        with open(run_one_path, "r", encoding="utf-8") as f:
+            txt = f.read()
+        return "--config_override" in txt
+    except Exception:
+        return False
+
+
+def extract_param_count(tail_lines):
+    """Extract total parameter count from exp1_run.py output."""
+    for line in reversed(tail_lines):
+        if "Total params:" in line or "total params:" in line.lower():
+            match = re.search(r"(?:Total|total)\s+params?:?\s*([\d,]+)", line, re.IGNORECASE)
+            if match:
+                return match.group(1)
+    return None
 
 
 def _parse_ts(ts_val: str):
@@ -256,6 +424,13 @@ def main():
     ap.add_argument("--run_one_path", default=os.path.join(EXP_DIR, "exp1_run.py"),
                     help="Path to exp1_run.py")
 
+    # NEW: Ablation mode selection
+    ap.add_argument("--ablation_mode", type=str, default=None,
+                    choices=list(ABLATION_MODES.keys()) + ["none"],
+                    help="Programmatic ablation mode (overrides --configs if set)")
+    ap.add_argument("--base_config", type=str, default="base.yaml",
+                    help="Base config YAML to use with ablation mode (default: base.yaml)")
+
     ap.add_argument("--ao_k", type=int, nargs="*", default=[4],
                     help="List of K (num_windows) for apples-to-oranges attention runs")
     ap.add_argument("--ao_stride", type=int, default=None,
@@ -286,6 +461,12 @@ def main():
 
     args = ap.parse_args()
 
+    # Validate exp1_run.py supports required features
+    if args.ablation_mode and args.ablation_mode != "none":
+        if not exp1_run_supports_config_override(args.run_one_path):
+            sys.exit(f"[ERROR] {args.run_one_path} does not support --config_override flag.\n"
+                     "Please update exp1_run.py first (see instructions).")
+
     base_yaml = os.path.join(args.configs_dir, "base.yaml")
     if not os.path.exists(base_yaml):
         sys.exit(f"[ERROR] base.yaml not found at {base_yaml}")
@@ -295,8 +476,22 @@ def main():
     base_rf = int(base_cfg.get("receptive_field", 33))
     ao_stride = args.ao_stride if args.ao_stride is not None else base_rf
 
-    cfg_paths = [os.path.join(args.configs_dir, c) for c in DEFAULT_CONFIGS]
-    attn_cfg_paths = [os.path.join(args.configs_dir, c) for c in ATTN_CONFIGS]
+    # Determine which configs to run
+    if args.ablation_mode and args.ablation_mode != "none":
+        print(f"\n[INFO] Using programmatic ablation mode: {args.ablation_mode}")
+        ablation_configs = ABLATION_MODES[args.ablation_mode]
+        base_config_path = os.path.join(args.configs_dir, args.base_config)
+        
+        if not os.path.exists(base_config_path):
+            sys.exit(f"[ERROR] Base config not found: {base_config_path}")
+        
+        print(f"[INFO] Base config: {base_config_path}")
+        print(f"[INFO] Running {len(ablation_configs)} ablation variants")
+    else:
+        print(f"\n[INFO] Using traditional config file mode")
+        ablation_configs = None
+        cfg_paths = [os.path.join(args.configs_dir, c) for c in DEFAULT_CONFIGS]
+        attn_cfg_paths = [os.path.join(args.configs_dir, c) for c in ATTN_CONFIGS]
 
     # Pass-through args common to runs
     passthrough = []
@@ -311,24 +506,81 @@ def main():
     # Timestamp filter: keep only rows written after script starts
     t0_dt = datetime.now()
 
+    # Track parameter counts to verify different models
+    param_counts = {}
+
     # -----------------------------
     # Stage 1: Apples-to-Apples
     # -----------------------------
     if not args.skip_aoa:
         print("\n=== Stage 1: Apples-to-Apples (AoA) ===")
-        for ber in args.bers:
-            for rep in range(int(args.repeats)):  # rep = 0..repeats-1
-                seed_val = int(args.seed) + rep
-                for cfg in cfg_paths:
-                    cmd = [
-                        sys.executable, args.run_one_path,
-                        "--config", cfg,
-                        "--ber_exact", str(int(ber)),
-                        "--seed", str(seed_val),
-                    ] + passthrough
-                    rc, _ = run_cmd(cmd)
-                    if rc != 0:
-                        print(f"[WARN] AoA run failed for {cfg} (BER={ber}, rep={rep})")
+        
+        if ablation_configs is not None:
+            # Programmatic ablation mode
+            for abl_orig in ablation_configs:
+                # Deep copy to avoid modifying the original
+                abl = dict(abl_orig)
+                variant_name = abl.pop("variant_name")
+                
+                for ber in args.bers:
+                    for rep in range(int(args.repeats)):
+                        seed_val = int(args.seed) + rep
+                        run_name = f"{variant_name}_ber{ber}_rep{rep}"
+                        
+                        # Create temporary JSON override file
+                        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as tf:
+                            json.dump(abl, tf, indent=2)
+                            override_path = tf.name
+                        
+                        try:
+                            cmd = [
+                                sys.executable, args.run_one_path,
+                                "--config", base_config_path,
+                                "--config_override", override_path,
+                                "--ber_exact", str(int(ber)),
+                                "--seed", str(seed_val),
+                                "--run_name", run_name,
+                            ] + passthrough
+                            
+                            rc, tail = run_cmd(cmd)
+                            
+                            # Extract and log parameter count
+                            param_count = extract_param_count(tail)
+                            if param_count:
+                                param_counts[variant_name] = param_count
+                                print(f"  → Model '{variant_name}' has {param_count} parameters")
+                            
+                            if rc != 0:
+                                print(f"[WARN] Ablation '{variant_name}' failed (BER={ber}, rep={rep})")
+                        finally:
+                            # Clean up temp file
+                            try:
+                                os.unlink(override_path)
+                            except Exception:
+                                pass
+        else:
+            # Traditional config file mode
+            for ber in args.bers:
+                for rep in range(int(args.repeats)):
+                    seed_val = int(args.seed) + rep
+                    for cfg in cfg_paths:
+                        cmd = [
+                            sys.executable, args.run_one_path,
+                            "--config", cfg,
+                            "--ber_exact", str(int(ber)),
+                            "--seed", str(seed_val),
+                        ] + passthrough
+                        rc, tail = run_cmd(cmd)
+                        
+                        # Extract and log parameter count
+                        variant = os.path.basename(cfg).replace(".yaml", "").replace("exp1_", "")
+                        param_count = extract_param_count(tail)
+                        if param_count:
+                            param_counts[variant] = param_count
+                            print(f"  → Model '{variant}' has {param_count} parameters")
+                        
+                        if rc != 0:
+                            print(f"[WARN] AoA run failed for {cfg} (BER={ber}, rep={rep})")
     else:
         print("\n[INFO] Skipping AoA stage as requested.")
 
@@ -338,26 +590,101 @@ def main():
     if not args.skip_aoo:
         print("\n=== Stage 2: Apples-to-Oranges (AoO) on attention variants ===")
         if exp1_run_supports_ao_flags(args.run_one_path):
-            for cfg in attn_cfg_paths:
-                for k in args.ao_k:
-                    for ber in args.bers:
-                        for rep in range(int(args.repeats)):
-                            seed_val = int(args.seed) + rep
-                            cmd = [
-                                sys.executable, args.run_one_path,
-                                "--config", cfg,
-                                "--ao_k", str(int(k)),
-                                "--ao_stride", str(int(ao_stride)),
-                                "--ber_exact", str(int(ber)),
-                                "--seed", str(seed_val),
-                            ] + passthrough
-                            rc, _ = run_cmd(cmd)
-                            if rc != 0:
-                                print(f"[WARN] AoO run failed for {cfg} (k={k}, stride={ao_stride}, BER={ber}, rep={rep})")
+            if ablation_configs is not None:
+                # Filter to attention variants only
+                attn_ablations = [a for a in ablation_configs if "attn" in a.get("variant_name", "").lower()]
+                if not attn_ablations:
+                    print("[INFO] No attention variants in current ablation mode; skipping AoO.")
+                else:
+                    for abl_orig in attn_ablations:
+                        abl = dict(abl_orig)
+                        variant_name = abl.pop("variant_name")
+                        
+                        for k in args.ao_k:
+                            for ber in args.bers:
+                                for rep in range(int(args.repeats)):
+                                    seed_val = int(args.seed) + rep
+                                    run_name = f"{variant_name}_swx{k}_s{ao_stride}_ber{ber}_rep{rep}"
+                                    
+                                    with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as tf:
+                                        json.dump(abl, tf, indent=2)
+                                        override_path = tf.name
+                                    
+                                    try:
+                                        cmd = [
+                                            sys.executable, args.run_one_path,
+                                            "--config", base_config_path,
+                                            "--config_override", override_path,
+                                            "--ao_k", str(int(k)),
+                                            "--ao_stride", str(int(ao_stride)),
+                                            "--ber_exact", str(int(ber)),
+                                            "--seed", str(seed_val),
+                                            "--run_name", run_name,
+                                        ] + passthrough
+                                        
+                                        rc, tail = run_cmd(cmd)
+                                        
+                                        param_count = extract_param_count(tail)
+                                        if param_count:
+                                            param_counts[f"{variant_name}_aoo"] = param_count
+                                            print(f"  → Model '{variant_name}' (AoO) has {param_count} parameters")
+                                        
+                                        if rc != 0:
+                                            print(f"[WARN] AoO ablation '{variant_name}' failed (k={k}, stride={ao_stride}, BER={ber}, rep={rep})")
+                                    finally:
+                                        try:
+                                            os.unlink(override_path)
+                                        except Exception:
+                                            pass
+            else:
+                # Traditional mode
+                for cfg in attn_cfg_paths:
+                    for k in args.ao_k:
+                        for ber in args.bers:
+                            for rep in range(int(args.repeats)):
+                                seed_val = int(args.seed) + rep
+                                cmd = [
+                                    sys.executable, args.run_one_path,
+                                    "--config", cfg,
+                                    "--ao_k", str(int(k)),
+                                    "--ao_stride", str(int(ao_stride)),
+                                    "--ber_exact", str(int(ber)),
+                                    "--seed", str(seed_val),
+                                ] + passthrough
+                                rc, tail = run_cmd(cmd)
+                                
+                                variant = os.path.basename(cfg).replace(".yaml", "").replace("exp1_", "")
+                                param_count = extract_param_count(tail)
+                                if param_count:
+                                    param_counts[f"{variant}_aoo"] = param_count
+                                    print(f"  → Model '{variant}' (AoO) has {param_count} parameters")
+                                
+                                if rc != 0:
+                                    print(f"[WARN] AoO run failed for {cfg} (k={k}, stride={ao_stride}, BER={ber}, rep={rep})")
         else:
             print("[WARN] exp1_run.py does not appear to support --ao_k / --ao_stride; skipping AoO stage.")
     else:
         print("\n[INFO] Skipping AoO stage as requested.")
+
+    # -----------------------------
+    # Parameter Count Summary
+    # -----------------------------
+    if param_counts:
+        print("\n=== Model Parameter Counts ===")
+        for variant, count in sorted(param_counts.items()):
+            print(f"{variant:<40} {count:>15} parameters")
+        
+        # Check for duplicates (warning sign!)
+        unique_counts = set(param_counts.values())
+        if len(unique_counts) < len(param_counts):
+            print("\n⚠️  [WARN] Multiple variants have identical parameter counts!")
+            print("    This may indicate the same model is being run multiple times.")
+            from collections import Counter
+            count_freq = Counter(param_counts.values())
+            for count, freq in count_freq.items():
+                if freq > 1:
+                    dupes = [v for v, c in param_counts.items() if c == count]
+                    print(f"    {count} parameters: {', '.join(dupes)}")
 
     # -----------------------------
     # Harvest + Save Summary

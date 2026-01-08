@@ -2,7 +2,9 @@
 """
 experiments/exp1_run.py
 ----------------------------------------------------------------------
-Experiment 1 training/eval runner (DROP-IN, updated 2026-01-07)
+Experiment 1 training/eval runner (DROP-IN, updated 2026-01-08)
+
+Core:
 - Robust BER pairing (noise ↔ clean) with multiple extensions
 - Targets are ALWAYS 32-bit latitude bitfields from CLEAN CSV
 - Optional GNN adjacency + "wording" support to align V for new encoders
@@ -15,24 +17,25 @@ Experiment 1 training/eval runner (DROP-IN, updated 2026-01-07)
     lr_plateau.enabled / factor / patience / min_lr
 
 NEW (stratified sampling, 2026-01-07):
-- FIXED: Default evaluation now uses stratified random sampling (100 files/BER)
-- Eliminates selection bias that caused backwards BER ordering
+- Default evaluation now uses stratified random sampling (eval_n_per_ber files/BER)
 - Supports manifest mode for exact reproducibility
 - Backward compatible: can use legacy single-file mode with --eval_use_single_file
 
 NEW (programmatic ablations support, 2026-01-06):
-- Adds CLI flag: --config_override
-  Accepts path to JSON file with config overrides (for ablation studies)
+- Adds CLI flag: --config_override (JSON) with config overrides
 
 NEW (fix for exp1_run_gnn_encoders.py):
-- Adds CLI flag: --run_name
-  If provided, overrides the output folder name (cfg["_run_name"]) without
-  changing cfg["model_type"].
+- Adds CLI flag: --run_name to override output folder name (does NOT change model_type)
 
 NEW (u32 dataset pairing fix, 2026-01-06):
 - Supports noisy *.npz produced by data_processing/redataset_u32.py
-- FIX (AoO + GNN crash): adjacency time now ALWAYS matches the actual encoder input time
+- FIX (AoO + GNN crash): adjacency time ALWAYS matches actual encoder input time
 ----------------------------------------------------------------------
+
+Notes:
+- If train_curriculum.enabled AND train_curriculum.per_epoch are both true,
+  training runs in a custom per-epoch loop (dataset may change each epoch).
+  In that mode, we implement best-checkpoint + early-stop + lr-plateau manually.
 """
 
 import os, sys, re, glob, json, time, random, argparse, subprocess, math, hashlib
@@ -98,6 +101,9 @@ _import_custom_registry()
 import training.losses as _losses_mod
 _configure_loss = getattr(_losses_mod, "configure_loss", None)
 
+# ----------------------------------------------------------------------
+# Small utils
+# ----------------------------------------------------------------------
 def ensure_dirs(*paths):
     for p in paths:
         if p:
@@ -121,6 +127,9 @@ def variant_name(model_type_or_config_path: str) -> str:
     m = re.match(r"exp1_(.+?)\.ya?ml$", bn)
     return m.group(1) if m else model_type_or_config_path
 
+# ----------------------------------------------------------------------
+# Loss config plumbing
+# ----------------------------------------------------------------------
 def _mirror_loss_cfg_to_top_level(config: dict):
     loss = config.get("loss", {})
     if not isinstance(loss, dict) or not loss:
@@ -131,8 +140,7 @@ def _mirror_loss_cfg_to_top_level(config: dict):
         "huber_delta",
         "soft_value_normalize",
         "soft_value_scale",
-        "soft_value_clip_err_abs",
-        "soft_value_clip_err_abs",  # keep legacy
+        "soft_value_clip_err_abs",  # legacy key name used by some losses
         "soft_value_clip_abs",
         "soft_value_warmup_steps",
         "soft_value_apply_to",
@@ -274,23 +282,10 @@ def _set_threads_and_memory(config: dict):
 # ----------------------------------------------------------------------
 BER_TOKEN_RE = re.compile(r"BER(\d{1,3})(?=[^/]*$)")
 
-# Legacy noise formats supported (but .npz preferred if present)
 LEGACY_NOISE_EXTS = (".gv", ".csv.gz", ".csv", ".gz")
 NPZ_EXT = (".npz",)
 
 def _canonical_clean_dir(clean_dir: str) -> str:
-    """
-    Canonicalize clean_dir robustly.
-
-    Accepts:
-      - dataset root (contains clean_csv/ subdir)
-      - clean_csv/ directory itself
-      - legacy clean directory
-
-    Rule:
-      - If <clean_dir>/clean_csv exists, use it.
-      - Else use clean_dir as-is.
-    """
     if not clean_dir:
         return clean_dir
     cd = os.path.abspath(clean_dir)
@@ -326,7 +321,7 @@ def _derive_clean_prefixes(noise_name: str) -> List[str]:
     return out
 
 def _pick_best_by_ext(matches: List[str]) -> str:
-    priority = {".csv.gz": 0, ".gz": 1, ".csv": 2, ".gv": 3, ".npz": 9}
+    priority = {".csv.gz": 0, ".gz": 1, ".csv": 2, ".gv": 3}
     def score(name: str) -> int:
         for ext, pr in priority.items():
             if name.endswith(ext):
@@ -358,14 +353,6 @@ def _find_clean_counterpart(clean_dir: str, noise_name: str) -> str:
     )
 
 def _clean_from_npz(noise_npz_path: str, clean_dir: str) -> str:
-    """
-    Resolve clean CSV for u32 noise NPZ.
-
-    Priority:
-      1) npz['source_clean_csv'] if exists and file exists
-      2) basename(npz['source_clean_csv']) under canonical clean_dir
-      3) fuzzy match by stem (strip _{uniform|burst|mixed}_BERxx)
-    """
     clean_dir = _canonical_clean_dir(clean_dir)
 
     src = None
@@ -412,11 +399,6 @@ def _clean_from_npz(noise_npz_path: str, clean_dir: str) -> str:
     )
 
 def _walk_noise_files(noise_dir: str, exts: Tuple[str, ...]) -> List[str]:
-    """
-    Walk recursively, returning only files that:
-      - end with one of exts
-      - contain a BER token in the basename
-    """
     out = []
     for root, _, files in os.walk(noise_dir):
         for f in files:
@@ -428,19 +410,12 @@ def _walk_noise_files(noise_dir: str, exts: Tuple[str, ...]) -> List[str]:
     return sorted(out)
 
 def _prefer_npz_if_present(noise_dir: str) -> Tuple[Tuple[str, ...], str]:
-    """
-    If any BER-tagged .npz exist under noise_dir, restrict discovery to .npz only.
-    Otherwise, allow legacy extensions.
-    """
     npz_files = _walk_noise_files(noise_dir, NPZ_EXT)
     if npz_files:
         return NPZ_EXT, "npz_only"
     return LEGACY_NOISE_EXTS, "legacy"
 
 def _stable_pick(paths: List[str], seed: int, ber: int, tag: str) -> str:
-    """
-    Deterministic pick from a list without using global random state.
-    """
     if not paths:
         raise ValueError("stable_pick called with empty list")
     h = hashlib.sha256(f"{seed}|{ber}|{tag}".encode("utf-8")).digest()
@@ -498,193 +473,94 @@ def _pick_noise_file(
     print(f"[INFO] Selected noise file: {os.path.basename(chosen)} (mode {picked_desc})")
     return chosen
 
-# ----------------------------------------------------------------------
-# Stratified random sampling for evaluation (NEW)
-# ----------------------------------------------------------------------
+def _pick_noise_file_with_type(
+    noise_dir: str,
+    ber_limit: int,
+    noise_type: str,
+    ber_exact: Optional[int] = None,
+    seed: int = 1337,
+    pick_tag: str = "train",
+) -> str:
+    exts, _ = _prefer_npz_if_present(noise_dir)
+    files = _walk_noise_files(noise_dir, exts)
 
+    with_ber = [(p, _extract_ber_from_filename(os.path.basename(p))) for p in files]
+    with_ber = [(p, b) for (p, b) in with_ber if b is not None]
+    if not with_ber:
+        raise FileNotFoundError(f"No BER-tagged noise files found under {noise_dir}.")
+
+    noise_type_lower = str(noise_type).lower().strip()
+    type_pattern = f"_{noise_type_lower}_"
+
+    with_ber_and_type = [(p, b) for (p, b) in with_ber if type_pattern in os.path.basename(p).lower()]
+    if not with_ber_and_type:
+        print(f"[WARN] No files found with noise type '{noise_type}', using any type")
+        with_ber_and_type = with_ber
+
+    if ber_exact is not None:
+        target = int(ber_exact)
+        exact = [p for (p, b) in with_ber_and_type if b == target]
+        if exact:
+            valid = exact
+        else:
+            leq = [(p, b) for (p, b) in with_ber_and_type if b <= target]
+            if leq:
+                best_b = max(b for (_, b) in leq)
+                valid = [p for (p, b) in leq if b == best_b]
+            else:
+                closest_b = min((b for (_, b) in with_ber_and_type), key=lambda b: abs(b - target))
+                valid = [p for (p, b) in with_ber_and_type if b == closest_b]
+        chosen = _stable_pick(sorted(valid), seed=seed, ber=target, tag=f"{pick_tag}_{noise_type_lower}")
+    else:
+        valid = [p for (p, b) in with_ber_and_type if b <= int(ber_limit)]
+        if not valid:
+            min_b = min(b for (_, b) in with_ber_and_type)
+            valid = [p for (p, b) in with_ber_and_type if b == min_b]
+            chosen = _stable_pick(sorted(valid), seed=seed, ber=min_b, tag=f"{pick_tag}_{noise_type_lower}")
+        else:
+            chosen = _stable_pick(sorted(valid), seed=seed, ber=int(ber_limit), tag=f"{pick_tag}_{noise_type_lower}")
+
+    print(f"[INFO] Selected noise file: {os.path.basename(chosen)} (type={noise_type_lower})")
+    return chosen
+
+# ----------------------------------------------------------------------
+# Stratified random sampling for evaluation
+# ----------------------------------------------------------------------
 def _stratified_sample_files(
     noise_dir: str,
     n_per_ber: int,
     ber_levels: Optional[List[int]] = None,
     seed: int = 42,
 ) -> Dict[int, List[str]]:
-    """
-    Stratified random sampling: select n_per_ber files from each BER level.
-    
-    Args:
-        noise_dir: Directory to search for noise files
-        n_per_ber: Number of files to sample per BER level
-        ber_levels: Specific BER levels to include (if None, use all found)
-        seed: Random seed for reproducibility
-        
-    Returns:
-        Dict mapping BER -> list of sampled file paths
-    """
     exts, _ = _prefer_npz_if_present(noise_dir)
     all_files = _walk_noise_files(noise_dir, exts)
-    
-    # Group by BER
-    files_by_ber = {}
+
+    files_by_ber: Dict[int, List[str]] = {}
     for fpath in all_files:
         ber = _extract_ber_from_filename(os.path.basename(fpath))
         if ber is None:
             continue
         if ber_levels is not None and ber not in ber_levels:
             continue
-        if ber not in files_by_ber:
-            files_by_ber[ber] = []
-        files_by_ber[ber].append(fpath)
-    
-    # Sort for determinism
+        files_by_ber.setdefault(ber, []).append(fpath)
+
     for ber in files_by_ber:
         files_by_ber[ber].sort()
-    
-    # Stratified sample
-    rng = np.random.RandomState(seed)
-    sampled = {}
-    
+
+    rng = np.random.RandomState(int(seed))
+    sampled: Dict[int, List[str]] = {}
     for ber, files in files_by_ber.items():
         n_available = len(files)
-        n_to_sample = min(n_per_ber, n_available)
-        
-        if n_to_sample == 0:
+        n_to_sample = min(int(n_per_ber), n_available)
+        if n_to_sample <= 0:
             sampled[ber] = []
             continue
-        
-        # Random sample with seed for reproducibility
-        indices = rng.choice(n_available, size=n_to_sample, replace=False)
-        sampled[ber] = [files[i] for i in sorted(indices)]  # Sort indices for determinism
-    
+        idx = rng.choice(n_available, size=n_to_sample, replace=False)
+        sampled[ber] = [files[i] for i in sorted(idx)]
     return sampled
 
-
-def _eval_stratified_sample(
-    vae,
-    config: dict,
-    var_label: str,
-    out_dir: str,
-    noise_dir: str,
-    clean_dir: str,
-    n_per_ber: int = 100,
-    ber_exact: Optional[int] = None,
-) -> float:
-    """
-    Evaluate using stratified random sampling of test files.
-    
-    Args:
-        vae: Trained VAE model
-        config: Config dict
-        var_label: Variant name
-        out_dir: Output directory for results
-        noise_dir: Test noise directory
-        clean_dir: Clean data directory
-        n_per_ber: Files to sample per BER level
-        ber_exact: If set, only evaluate this BER level
-        
-    Returns:
-        Overall RMSE across all sampled files
-    """
-    rf0 = int(config.get("_rf0", config.get("receptive_field", 33)))
-    seed = int(config.get("seed", 1337))
-    
-    # Determine which BER levels to evaluate
-    if ber_exact is not None:
-        ber_levels = [int(ber_exact)]
-    else:
-        ber_levels = None  # Will use all found
-    
-    # Stratified sample
-    sampled_files = _stratified_sample_files(
-        noise_dir=noise_dir,
-        n_per_ber=n_per_ber,
-        ber_levels=ber_levels,
-        seed=seed,
-    )
-    
-    if not sampled_files:
-        print(f"[WARN] No files found for stratified sampling in {noise_dir}")
-        return float("nan")
-    
-    # Log sampling info
-    print(f"[INFO] Stratified evaluation: n_per_ber={n_per_ber}, seed={seed}")
-    for ber in sorted(sampled_files.keys()):
-        print(f"[INFO]   BER{ber:2d}: {len(sampled_files[ber])} files")
-    
-    # Evaluate each file
-    rows = []
-    total_files = sum(len(files) for files in sampled_files.values())
-    file_idx = 0
-    
-    for ber in sorted(sampled_files.keys()):
-        for noise_path in sampled_files[ber]:
-            file_idx += 1
-            
-            # Find matching clean file
-            if noise_path.endswith(".npz"):
-                try:
-                    clean_path = _clean_from_npz(noise_path, clean_dir)
-                except Exception as e:
-                    print(f"[WARN] Skipping {os.path.basename(noise_path)}: {e}")
-                    continue
-            else:
-                try:
-                    clean_path = _find_clean_counterpart(clean_dir, os.path.basename(noise_path))
-                except Exception as e:
-                    print(f"[WARN] Skipping {os.path.basename(noise_path)}: {e}")
-                    continue
-            
-            # Evaluate this file
-            try:
-                X, Y, _ = load_pair_paths(noise_path=noise_path, clean_path=clean_path, rf=rf0)
-                rmse_i = _rmse_over_arrays(vae, config, var_label, X, Y, A=None)
-                
-                rows.append({
-                    "ber": ber,
-                    "rmse": float(rmse_i),
-                    "noise_path": noise_path,
-                    "clean_path": clean_path,
-                })
-                
-                print(f"[INFO] [{file_idx}/{total_files}] BER{ber:2d} RMSE={rmse_i:.6f}  {os.path.basename(noise_path)}")
-                
-            except Exception as e:
-                print(f"[WARN] Error evaluating {os.path.basename(noise_path)}: {e}")
-                continue
-    
-    if not rows:
-        print("[WARN] No files successfully evaluated")
-        return float("nan")
-    
-    # Save detailed results
-    df = pd.DataFrame(rows)
-    ensure_dirs(out_dir)
-    
-    per_file_path = os.path.join(out_dir, "eval_per_file.csv")
-    df.to_csv(per_file_path, index=False)
-    print(f"[LOGGED] {per_file_path}")
-    
-    # Per-BER statistics
-    per_ber = (
-        df.groupby("ber")["rmse"]
-          .agg(n="count", mean="mean", std="std", min="min", max="max")
-          .reset_index()
-          .sort_values("ber")
-    )
-    per_ber_path = os.path.join(out_dir, "eval_per_ber.csv")
-    per_ber.to_csv(per_ber_path, index=False)
-    print(f"[LOGGED] {per_ber_path}")
-    
-    print("\n[STATS] Per-BER RMSE")
-    print(per_ber.to_string(index=False))
-    print()
-    
-    # Overall RMSE (RMS of individual RMSEs)
-    rmse_overall = float(np.sqrt(np.nanmean(np.square(df["rmse"].values.astype(np.float64)))))
-    
-    return rmse_overall
-
 # ----------------------------------------------------------------------
-# Superwindow packing (edge-pad to longer T; centers are computed)
+# Superwindow packing
 # ----------------------------------------------------------------------
 def _compute_superwindow_T(base_T: int, k: int, stride: int) -> int:
     return int(base_T + (k - 1) * stride)
@@ -730,7 +606,7 @@ def _maybe_pack_superwindows(
     return (X_sw.astype(np.float32), Y_sw.astype(np.float32)), (new_T, input_shape[1])
 
 # ----------------------------------------------------------------------
-# Datasets
+# TF Dataset
 # ----------------------------------------------------------------------
 def _make_tf_dataset(X: np.ndarray, Y: np.ndarray, A: Optional[np.ndarray], batch: int, shuffle: bool):
     if A is None:
@@ -739,7 +615,7 @@ def _make_tf_dataset(X: np.ndarray, Y: np.ndarray, A: Optional[np.ndarray], batc
         ds = tf.data.Dataset.from_tensor_slices(((X, A), Y))
     if shuffle and len(X) > 0:
         ds = ds.shuffle(min(len(X), 4096), reshuffle_each_iteration=True)
-    return ds.batch(batch).prefetch(tf.data.AUTOTUNE)
+    return ds.batch(int(batch)).prefetch(tf.data.AUTOTUNE)
 
 # ----------------------------------------------------------------------
 # GNN helpers
@@ -758,14 +634,13 @@ def _maybe_build_adjacency_batch(config: dict, X_np: np.ndarray):
     IMPORTANT (AoO+GNN correctness):
       Adjacency time MUST match the time length of the tensor fed to the GNN branch.
       Therefore we ALWAYS build adjacency from X_np as provided (superwindowed if enabled).
-      DO NOT slice back to base_T here.
     """
     var = str(config.get("model_type", ""))
     use_gnn = any(tag in var for tag in ("cnn_gnn", "gnn"))
     if not use_gnn:
         return None
 
-    X_for_adj = X_np  # <-- keep exact time length (superwindowed or not)
+    X_for_adj = X_np
     T_used = int(X_for_adj.shape[1])
     print(f"[INFO] GNN adjacency: using encoder input T={T_used}")
 
@@ -891,7 +766,7 @@ def _make_optimizer(config: dict):
     return cls(**kwargs)
 
 # ----------------------------------------------------------------------
-# Encoder input feeding & latent normalization (for eval/priming)
+# Encoder feeding & latent normalization (eval)
 # ----------------------------------------------------------------------
 def _input_names(model) -> List[str]:
     try:
@@ -928,6 +803,7 @@ def _to_numpy(x, dtype=np.float32):
 def _cap_windows(X: np.ndarray, Y: np.ndarray, cap: Optional[int]) -> Tuple[np.ndarray, np.ndarray]:
     if cap is None:
         return X, Y
+    cap = int(cap)
     if X.shape[0] > cap:
         print(f"[INFO] Window cap applied: {cap} (from {X.shape[0]})")
         return X[:cap], Y[:cap]
@@ -972,7 +848,7 @@ def load_pair_paths(noise_path: str, clean_path: str, rf: int) -> Tuple[np.ndarr
     return X, Y, {"noise_path": noise_path, "clean_path": clean_path}
 
 # ----------------------------------------------------------------------
-# Curriculum warmup
+# Curriculum warmup (fixed warmup stages)
 # ----------------------------------------------------------------------
 def _maybe_curriculum_warmup(vae, config: dict, var_label: str):
     cur = config.get("train_curriculum", {})
@@ -1001,8 +877,11 @@ def _maybe_curriculum_warmup(vae, config: dict, var_label: str):
     cap = int(cur.get("window_cap", 256))
 
     for ber in stages:
-        Xc, Yc, _ = load_one_pair(clean_dir, train_noise_dir, config["ber_limit"], rf0, ber_exact=int(ber),
-                                  seed=int(config.get("seed", 1337)), pick_tag=f"cur_fixed_{ber}")
+        Xc, Yc, _ = load_one_pair(
+            clean_dir, train_noise_dir, int(config["ber_limit"]), rf0,
+            ber_exact=int(ber), seed=int(config.get("seed", 1337)),
+            pick_tag=f"cur_fixed_{ber}"
+        )
         Xc, Yc = _cap_windows(Xc, Yc, cap)
         (Xc, Yc), _ = _maybe_pack_superwindows(Xc, Yc, input_shape=(rf0, 32), config=config, variant=var_label)
         print(f"[INFO] Curriculum stage BER {ber}: window cap {cap}")
@@ -1012,7 +891,7 @@ def _maybe_curriculum_warmup(vae, config: dict, var_label: str):
         print(f"[INFO] Curriculum stage BER {ber}: completed 1 epoch.")
 
 # ----------------------------------------------------------------------
-# Eval helpers (bit-aware)
+# Eval helpers
 # ----------------------------------------------------------------------
 def _compute_centers_for_eval(X: np.ndarray, config: dict) -> List[int]:
     meta = config.get("_sw_meta")
@@ -1079,12 +958,11 @@ def _rmse_over_arrays(vae, config: dict, var_label: str, X: np.ndarray, Y: np.nd
         pred_float = np.asarray(tensor_to_float(y_pred_flat)).reshape(-1, 1)
         true_float = np.asarray(tensor_to_float(y_true_flat)).reshape(-1, 1)
 
-        # Check for invalid values in predictions or ground truth
         if not np.all(np.isfinite(pred_float)):
             n_invalid = np.sum(~np.isfinite(pred_float))
             print(f"[EVAL GUARD] Found {n_invalid} non-finite predictions in batch. Skipping batch.")
             continue
-        
+
         if not np.all(np.isfinite(true_float)):
             print("[EVAL GUARD] Non-finite values in ground truth. Returning NaN.")
             return float("nan")
@@ -1094,20 +972,17 @@ def _rmse_over_arrays(vae, config: dict, var_label: str, X: np.ndarray, Y: np.nd
             continue
 
         d = pred_float - true_float
-        
-        # Check for extreme errors before squaring to prevent overflow
-        max_err = np.max(np.abs(d))
+
+        max_err = float(np.max(np.abs(d)))
         if max_err > 1e6:
             print(f"[EVAL GUARD] Extreme error detected (max={max_err:.2e}). Clipping to ±1e6.")
             d = np.clip(d, -1e6, 1e6)
-        
+
         d_squared = d * d
-        
-        # Final check for overflow after squaring
         if not np.all(np.isfinite(d_squared)):
             print(f"[EVAL GUARD] Overflow in squared error (max |d|={max_err:.2e}). Skipping batch.")
             continue
-        
+
         sse_acc += float(np.sum(d_squared))
         n_acc += int(d.size)
 
@@ -1161,35 +1036,125 @@ def _eval_with_manifest(vae, config: dict, var_label: str, out_dir: str, eval_ma
     per_ber.to_csv(per_ber_path, index=False)
     print(f"[LOGGED] {per_ber_path}")
     print("[STATS] Per-BER RMSE")
-    print(per_ber)
+    print(per_ber.to_string(index=False))
+    print()
 
     rmse_overall = float(np.sqrt(np.nanmean(np.square(df["rmse"].values.astype(np.float64))))) if len(df) else float("nan")
     return rmse_overall
 
+def _eval_stratified_sample(
+    vae,
+    config: dict,
+    var_label: str,
+    out_dir: str,
+    noise_dir: str,
+    clean_dir: str,
+    n_per_ber: int = 100,
+    ber_exact: Optional[int] = None,
+) -> float:
+    rf0 = int(config.get("_rf0", config.get("receptive_field", 33)))
+    seed = int(config.get("seed", 1337))
+
+    ber_levels = [int(ber_exact)] if ber_exact is not None else None
+
+    sampled_files = _stratified_sample_files(
+        noise_dir=noise_dir,
+        n_per_ber=int(n_per_ber),
+        ber_levels=ber_levels,
+        seed=seed,
+    )
+
+    if not sampled_files:
+        print(f"[WARN] No files found for stratified sampling in {noise_dir}")
+        return float("nan")
+
+    print(f"[INFO] Stratified evaluation: n_per_ber={int(n_per_ber)}, seed={seed}")
+    for ber in sorted(sampled_files.keys()):
+        print(f"[INFO]   BER{ber:2d}: {len(sampled_files[ber])} files")
+
+    rows = []
+    total_files = sum(len(files) for files in sampled_files.values())
+    file_idx = 0
+
+    clean_dir = _canonical_clean_dir(clean_dir)
+
+    for ber in sorted(sampled_files.keys()):
+        for noise_path in sampled_files[ber]:
+            file_idx += 1
+
+            try:
+                if noise_path.endswith(".npz"):
+                    clean_path = _clean_from_npz(noise_path, clean_dir)
+                else:
+                    clean_path = _find_clean_counterpart(clean_dir, os.path.basename(noise_path))
+            except Exception as e:
+                print(f"[WARN] Skipping {os.path.basename(noise_path)}: {e}")
+                continue
+
+            try:
+                X, Y, _ = load_pair_paths(noise_path=noise_path, clean_path=clean_path, rf=rf0)
+                rmse_i = _rmse_over_arrays(vae, config, var_label, X, Y, A=None)
+
+                rows.append({
+                    "ber": int(ber),
+                    "rmse": float(rmse_i),
+                    "noise_path": noise_path,
+                    "clean_path": clean_path,
+                })
+
+                print(f"[INFO] [{file_idx}/{total_files}] BER{ber:2d} RMSE={rmse_i:.6f}  {os.path.basename(noise_path)}")
+            except Exception as e:
+                print(f"[WARN] Error evaluating {os.path.basename(noise_path)}: {e}")
+                continue
+
+    if not rows:
+        print("[WARN] No files successfully evaluated")
+        return float("nan")
+
+    df = pd.DataFrame(rows)
+    ensure_dirs(out_dir)
+
+    per_file_path = os.path.join(out_dir, "eval_per_file.csv")
+    df.to_csv(per_file_path, index=False)
+    print(f"[LOGGED] {per_file_path}")
+
+    per_ber = (
+        df.groupby("ber")["rmse"]
+          .agg(n="count", mean="mean", std="std", min="min", max="max")
+          .reset_index()
+          .sort_values("ber")
+    )
+    per_ber_path = os.path.join(out_dir, "eval_per_ber.csv")
+    per_ber.to_csv(per_ber_path, index=False)
+    print(f"[LOGGED] {per_ber_path}")
+
+    print("\n[STATS] Per-BER RMSE")
+    print(per_ber.to_string(index=False))
+    print()
+
+    rmse_overall = float(np.sqrt(np.nanmean(np.square(df["rmse"].values.astype(np.float64)))))
+    return rmse_overall
+
 def _single_run_rmse(vae, config: dict, var_label: str, out_dir: str) -> float:
     """
-    Evaluate model on test set.
-    
-    Priority order:
-      1. Use eval_manifest if provided (fixed set of files)
-      2. Use stratified sampling (default, n_per_ber files)
-      3. Fall back to single file (legacy mode, disabled by default)
+    Priority:
+      1) eval_manifest (CSV) if provided
+      2) stratified sampling (default)
+      3) single-file (legacy)
     """
-    # Option 1: Fixed manifest (highest priority)
     eval_manifest = config.get("eval_manifest") or config.get("eval_manifest_path") or config.get("eval_pairs_csv")
     if isinstance(eval_manifest, str) and eval_manifest.strip() and os.path.isfile(eval_manifest):
         print(f"[INFO] Using fixed eval manifest: {eval_manifest}")
         return _eval_with_manifest(vae, config, var_label, out_dir=out_dir, eval_manifest_path=eval_manifest)
-    
-    # Option 2: Stratified sampling (default)
-    use_stratified = config.get("eval_use_stratified", True)  # Default: enabled
-    n_per_ber = int(config.get("eval_n_per_ber", 100))  # Default: 100 files per BER
-    
+
+    use_stratified = bool(config.get("eval_use_stratified", True))
+    n_per_ber = int(config.get("eval_n_per_ber", 100))
+
+    clean_dir = _canonical_clean_dir(config["data"]["clean_dir"])
+    noise_dir = config["data"].get("test_noise_dir", config["data"]["noise_dir"])
+    ber_exact = config.get("ber_exact", None)
+
     if use_stratified:
-        clean_dir = _canonical_clean_dir(config["data"]["clean_dir"])
-        noise_dir = config["data"].get("test_noise_dir", config["data"]["noise_dir"])
-        ber_exact = config.get("ber_exact", None)
-        
         print(f"[INFO] Using stratified evaluation (n_per_ber={n_per_ber})")
         return _eval_stratified_sample(
             vae=vae,
@@ -1201,21 +1166,16 @@ def _single_run_rmse(vae, config: dict, var_label: str, out_dir: str) -> float:
             n_per_ber=n_per_ber,
             ber_exact=ber_exact,
         )
-    
-    # Option 3: Single file (legacy fallback)
+
     print("[INFO] Using single-file evaluation (legacy mode)")
-    clean_dir = _canonical_clean_dir(config["data"]["clean_dir"])
-    noise_dir = config["data"].get("test_noise_dir", config["data"]["noise_dir"])
     rf0 = int(config.get("_rf0", config["receptive_field"]))
     ber_limit = int(config["ber_limit"])
-    ber_exact = config.get("ber_exact", None)
-
     X, Y, _ = load_one_pair(clean_dir, noise_dir, ber_limit, rf0, ber_exact=ber_exact,
                             seed=int(config.get("seed", 1337)), pick_tag="eval")
     return _rmse_over_arrays(vae, config, var_label, X, Y, A=None)
 
 # ----------------------------------------------------------------------
-# Soft-value metadata
+# Soft-value metadata defaults
 # ----------------------------------------------------------------------
 def _inject_soft_value_normalization_metadata(config: dict):
     loss = config.setdefault("loss", {}) or {}
@@ -1281,7 +1241,7 @@ def train_one(config: dict, out_dir: str):
     A = _maybe_build_adjacency_batch(config, X)
 
     val_split = float(config.get("val_split", 0.2))
-    n = X.shape[0]
+    n = int(X.shape[0])
     if n <= 1:
         n_tr = n
         n_val = 0
@@ -1320,11 +1280,10 @@ def train_one(config: dict, out_dir: str):
     bs = int(config.get("batch_size", 32))
     epochs = int(config.get("epochs", 30))
 
-    cbs = _make_callbacks(out_dir, config)
-
     ds_tr = _make_tf_dataset(X_tr, Y_tr, A_tr, batch=bs, shuffle=True)
     ds_val = _make_tf_dataset(X_val, Y_val, A_val, batch=bs, shuffle=False)
 
+    # Curriculum flags
     _cur = config.get("train_curriculum", {})
     if isinstance(_cur, bool):
         _cur = {"enabled": bool(_cur)}
@@ -1333,43 +1292,166 @@ def train_one(config: dict, out_dir: str):
         _cur = {}
         config["train_curriculum"] = _cur
 
-    per_epoch_cur = bool(_cur.get("per_epoch", False)) and bool(_cur.get("enabled", False))
+    per_epoch_cur = bool(_cur.get("enabled", False)) and bool(_cur.get("per_epoch", False))
+
+    history = None
 
     if per_epoch_cur:
-        print("[INFO] Using per-epoch curriculum (deterministic file reload per epoch).")
-        stage_bers = config.get("train_curriculum", {}).get("bers", [10, 20, 30])
+        print("[INFO] Using per-epoch curriculum (dataset may change every epoch).")
+
+        # Manual early-stop / lr-plateau settings (because callbacks don't persist across separate fit() calls)
+        es_cfg = config.get("early_stop", {}) or {}
+        lp_cfg = config.get("lr_plateau", {}) or {}
+        es_enabled = bool(es_cfg.get("enabled", True))
+        es_patience = int(es_cfg.get("patience", 8))
+        lp_enabled = bool(lp_cfg.get("enabled", True))
+        lp_factor = float(lp_cfg.get("factor", 0.5))
+        lp_patience = int(lp_cfg.get("patience", 1))
+        lp_min_lr = float(lp_cfg.get("min_lr", 1e-6))
+
+        # best checkpoint paths
+        ckpt_dir = os.path.join(out_dir, "ckpt")
+        ensure_dirs(ckpt_dir)
+        best_enc_w = os.path.join(ckpt_dir, "best_encoder.weights.h5")
+        best_dec_w = os.path.join(ckpt_dir, "best_decoder.weights.h5")
+
+        best_val = float("inf")
+        bad_es = 0
+        bad_lp = 0
+
+        stage_bers = _cur.get("bers", [10, 20, 30])
         stage_bers = [int(x) for x in stage_bers] if stage_bers else [10, 20, 30]
 
-        for ep in range(epochs):
-            target_ber = stage_bers[min(ep % len(stage_bers), len(stage_bers) - 1)]
-            print(f"[CURRICULUM] epoch={ep} target_ber={target_ber} (cap ≤{ber_limit})")
+        noise_types = _cur.get("noise_types", ["uniform", "burst", "mixed"])
+        balance_noise = bool(_cur.get("balance_noise_types", True))
 
-            Xe, Ye, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf=config["_rf0"], ber_exact=target_ber,
-                                      seed=seed, pick_tag=f"cur_epoch_{ep}")
-            Xe, Ye = _cap_windows(Xe, Ye, int(config.get("max_train_windows", 256)))
-            (Xe, Ye), _ = _maybe_pack_superwindows(Xe, Ye, input_shape=(config["_rf0"], 32), config=config, variant=var)
-            Ae = _maybe_build_adjacency_batch(config, Xe) if any(tag in var for tag in ("cnn_gnn", "gnn")) else None
+        if balance_noise and noise_types:
+            combos = [(ber, ntype) for ber in stage_bers for ntype in noise_types]
+            print(f"[CURRICULUM] combos={len(combos)}  bers={stage_bers}  noise_types={noise_types}")
 
-            n_e = Xe.shape[0]
-            if n_e <= 1:
-                n_tr_e = n_e
-                n_val_e = 0
-            else:
-                n_val_e = max(1, int(round(n_e * val_split)))
-                n_tr_e = max(1, n_e - n_val_e)
+            for ep in range(epochs):
+                target_ber, target_noise_type = combos[ep % len(combos)]
+                print(f"[CURRICULUM] epoch={ep+1}/{epochs} target_ber={target_ber} noise_type={target_noise_type}")
 
-            Xe_tr, Xe_val = Xe[:n_tr_e], Xe[n_tr_e:n_tr_e + n_val_e]
-            Ye_tr, Ye_val = Ye[:n_tr_e], Ye[n_tr_e:n_tr_e + n_val_e]
-            Ae_tr, Ae_val = (None, None) if Ae is None else (Ae[:n_tr_e], Ae[n_tr_e:n_tr_e + n_val_e])
+                noise_path = _pick_noise_file_with_type(
+                    train_noise_dir, ber_limit, noise_type=target_noise_type,
+                    ber_exact=target_ber, seed=seed, pick_tag=f"cur_epoch_{ep}"
+                )
+                if noise_path.endswith(".npz"):
+                    clean_path = _clean_from_npz(noise_path, clean_dir)
+                else:
+                    clean_path = _find_clean_counterpart(clean_dir, os.path.basename(noise_path))
 
-            ds_tr_e = _make_tf_dataset(Xe_tr, Ye_tr, Ae_tr, batch=bs, shuffle=True)
-            ds_val_e = _make_tf_dataset(Xe_val, Ye_val, Ae_val, batch=bs, shuffle=False)
+                Xe, Ye, _ = load_pair_paths(noise_path=noise_path, clean_path=clean_path, rf=config["_rf0"])
+                Xe, Ye = _cap_windows(Xe, Ye, int(config.get("max_train_windows", 256)))
+                (Xe, Ye), _ = _maybe_pack_superwindows(Xe, Ye, input_shape=(config["_rf0"], 32), config=config, variant=var)
+                Ae = _maybe_build_adjacency_batch(config, Xe) if any(tag in var for tag in ("cnn_gnn", "gnn")) else None
 
-            vae.fit(ds_tr_e, validation_data=ds_val_e, epochs=1, callbacks=cbs if ep == 0 else None, verbose=0)
-        history = None
+                # split
+                n_e = int(Xe.shape[0])
+                if n_e <= 1:
+                    n_tr_e, n_val_e = n_e, 0
+                else:
+                    n_val_e = max(1, int(round(n_e * val_split)))
+                    n_tr_e = max(1, n_e - n_val_e)
+
+                Xe_tr, Xe_val = Xe[:n_tr_e], Xe[n_tr_e:n_tr_e + n_val_e]
+                Ye_tr, Ye_val = Ye[:n_tr_e], Ye[n_tr_e:n_tr_e + n_val_e]
+                Ae_tr, Ae_val = (None, None) if Ae is None else (Ae[:n_tr_e], Ae[n_tr_e:n_tr_e + n_val_e])
+
+                ds_tr_e = _make_tf_dataset(Xe_tr, Ye_tr, Ae_tr, batch=bs, shuffle=True)
+                ds_val_e = _make_tf_dataset(Xe_val, Ye_val, Ae_val, batch=bs, shuffle=False)
+
+                history = vae.fit(ds_tr_e, validation_data=ds_val_e, epochs=1, verbose=0)
+
+                # manual monitor
+                val_loss = None
+                try:
+                    val_loss = float(history.history.get("val_loss", [None])[-1])
+                except Exception:
+                    val_loss = None
+
+                if val_loss is None or not math.isfinite(val_loss):
+                    print("[CURRICULUM] val_loss unavailable/non-finite; continuing (no ES/LR updates).")
+                    continue
+
+                improved = val_loss < best_val - 1e-12
+                if improved:
+                    best_val = val_loss
+                    bad_es = 0
+                    bad_lp = 0
+                    try:
+                        vae.encoder.save_weights(best_enc_w)
+                        vae.decoder.save_weights(best_dec_w)
+                        print(f"[CURRICULUM] best val_loss={best_val:.6f}  (saved best weights)")
+                    except Exception as e:
+                        print(f"[WARN] Failed saving best weights: {e}")
+                else:
+                    bad_es += 1
+                    bad_lp += 1
+                    print(f"[CURRICULUM] val_loss={val_loss:.6f}  best={best_val:.6f}  bad_es={bad_es} bad_lp={bad_lp}")
+
+                # LR plateau
+                if lp_enabled and bad_lp >= max(1, lp_patience):
+                    try:
+                        lr = float(keras.backend.get_value(vae.optimizer.learning_rate))
+                        new_lr = max(lr * lp_factor, lp_min_lr)
+                        keras.backend.set_value(vae.optimizer.learning_rate, new_lr)
+                        print(f"[CURRICULUM] ReduceLROnPlateau: lr {lr:.3e} -> {new_lr:.3e}")
+                    except Exception as e:
+                        print(f"[WARN] LR plateau adjust failed: {e}")
+                    bad_lp = 0
+
+                # Early stop
+                if es_enabled and bad_es >= max(1, es_patience):
+                    print(f"[CURRICULUM] EarlyStopping triggered (patience={es_patience}).")
+                    break
+
+            # If we saved best weights, restore them
+            if os.path.isfile(best_enc_w) and os.path.isfile(best_dec_w):
+                try:
+                    vae.encoder.load_weights(best_enc_w)
+                    vae.decoder.load_weights(best_dec_w)
+                    print("[CURRICULUM] Restored best weights for final save/eval.")
+                except Exception as e:
+                    print(f"[WARN] Failed to restore best weights: {e}")
+
+        else:
+            print(f"[CURRICULUM] BER-only schedule: {stage_bers}")
+            for ep in range(epochs):
+                target_ber = stage_bers[ep % len(stage_bers)]
+                print(f"[CURRICULUM] epoch={ep+1}/{epochs} target_ber={target_ber}")
+
+                Xe, Ye, _ = load_one_pair(clean_dir, train_noise_dir, ber_limit, rf=config["_rf0"], ber_exact=target_ber,
+                                          seed=seed, pick_tag=f"cur_epoch_{ep}")
+                Xe, Ye = _cap_windows(Xe, Ye, int(config.get("max_train_windows", 256)))
+                (Xe, Ye), _ = _maybe_pack_superwindows(Xe, Ye, input_shape=(config["_rf0"], 32), config=config, variant=var)
+                Ae = _maybe_build_adjacency_batch(config, Xe) if any(tag in var for tag in ("cnn_gnn", "gnn")) else None
+
+                n_e = int(Xe.shape[0])
+                if n_e <= 1:
+                    n_tr_e, n_val_e = n_e, 0
+                else:
+                    n_val_e = max(1, int(round(n_e * val_split)))
+                    n_tr_e = max(1, n_e - n_val_e)
+
+                Xe_tr, Xe_val = Xe[:n_tr_e], Xe[n_tr_e:n_tr_e + n_val_e]
+                Ye_tr, Ye_val = Ye[:n_tr_e], Ye[n_tr_e:n_tr_e + n_val_e]
+                Ae_tr, Ae_val = (None, None) if Ae is None else (Ae[:n_tr_e], Ae[n_tr_e:n_tr_e + n_val_e])
+
+                ds_tr_e = _make_tf_dataset(Xe_tr, Ye_tr, Ae_tr, batch=bs, shuffle=True)
+                ds_val_e = _make_tf_dataset(Xe_val, Ye_val, Ae_val, batch=bs, shuffle=False)
+
+                history = vae.fit(ds_tr_e, validation_data=ds_val_e, epochs=1, verbose=0)
+
     else:
+        # NORMAL TRAINING PATH (standard callbacks)
+        cbs = _make_callbacks(out_dir, config)
         history = vae.fit(ds_tr, validation_data=ds_val, epochs=epochs, callbacks=cbs, verbose=1)
 
+    # ------------------------------------------------------------------
+    # Save model
+    # ------------------------------------------------------------------
     model_dir = os.path.join(out_dir, "model")
     ensure_dirs(model_dir)
     try:
@@ -1430,8 +1512,8 @@ def main():
                         help="Number of superwindows (k) for attention AoO runs")
     parser.add_argument("--ao_stride", type=int, default=None,
                         help="Stride for superwindows; default = receptive_field")
-    
-    # NEW: Stratified sampling arguments
+
+    # Stratified sampling arguments
     parser.add_argument("--eval_n_per_ber", type=int, default=None,
                         help="Number of test files per BER for stratified evaluation (default: 100)")
     parser.add_argument("--eval_use_single_file", action="store_true", default=False,
@@ -1449,10 +1531,9 @@ def main():
     if os.path.isfile(base_yaml):
         cfg = deep_update(load_yaml(base_yaml), cfg)
 
-    # Apply programmatic config override if provided (for ablations)
     if args.config_override and os.path.isfile(args.config_override):
         print(f"[INFO] Loading config override from: {args.config_override}")
-        with open(args.config_override, 'r') as f:
+        with open(args.config_override, "r") as f:
             override = json.load(f)
         cfg = deep_update(cfg, override)
         print(f"[INFO] Applied config overrides: {list(override.keys())}")
@@ -1494,7 +1575,6 @@ def main():
     if args.use_mixed_precision:
         cfg["use_mixed_precision"] = True
 
-    # NEW: Stratified sampling config
     if args.eval_manifest is not None:
         cfg["eval_manifest"] = args.eval_manifest
 
@@ -1504,14 +1584,12 @@ def main():
     if args.eval_use_single_file:
         cfg["eval_use_stratified"] = False
     else:
-        cfg.setdefault("eval_use_stratified", True)  # Default: ON
+        cfg.setdefault("eval_use_stratified", True)
 
-    # Canonicalize clean_dir early so logs are correct
     if "data" in cfg and "clean_dir" in cfg["data"]:
         cfg["data"]["clean_dir"] = _canonical_clean_dir(cfg["data"]["clean_dir"])
 
-    # Build a default run name (model_type or model_type + AoO suffix),
-    # but allow --run_name to override the folder name at the very end.
+    # AoO superwindow config
     if args.ao_k is not None:
         ao_k = int(args.ao_k)
         ao_stride = int(args.ao_stride) if args.ao_stride is not None else int(cfg.get("receptive_field", 33))
@@ -1527,7 +1605,6 @@ def main():
     else:
         cfg["_run_name"] = cfg["model_type"]
 
-    # NEW: explicit override for sweep harnesses (exp1_run_gnn_encoders.py + ablations)
     if args.run_name is not None and str(args.run_name).strip():
         cfg["_run_name"] = str(args.run_name).strip()
 

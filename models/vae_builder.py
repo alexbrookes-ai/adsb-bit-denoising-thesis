@@ -103,13 +103,15 @@ def build_vae(config: Dict[str, Any]) -> VAE:
     # ---------------------------
     # VAE latent head
     # ---------------------------
-    z_mean = layers.Dense(latent_dim, name="z_mean")(enc_seq)
-    z_log_var = layers.Dense(latent_dim, name="z_log_var")(enc_seq)
+    # 1. Force pooling of the encoder features immediately
+    # This collapses (B, 33, D) -> (B, D)
+    pooled_enc = _maybe_pool_time(enc_seq, "enc_seq_pool")
 
-    # If encoder is sequence-shaped, pool to (B, D)
-    z_mean = _maybe_pool_time(z_mean, "z_mean_pool")
-    z_log_var = _maybe_pool_time(z_log_var, "z_log_var_pool")
+    # 2. Project the FLAT features to the latent space
+    z_mean = layers.Dense(latent_dim, name="z_mean")(pooled_enc)
+    z_log_var = layers.Dense(latent_dim, name="z_log_var")(pooled_enc)
 
+    # 3. Sample - This is now guaranteed to be (Batch, latent_dim)
     z = Sampling(name="z")([z_mean, z_log_var])
 
     encoder_model = keras.Model(

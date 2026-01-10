@@ -173,13 +173,14 @@ def _mdn_moe_bernoulli_decoder(
 
     mixed_probs = layers.Lambda(_mix, name="mdn_mixed_probs")([weights, probs_k])  # (B,T,D)
 
-    dec = Model(z_in, mixed_probs, name="vae_decoder_mdn_moe")
+    dec = Model(
+        inputs=z_in, 
+        outputs=[mixed_probs, gate_log_pi, expert_logits], 
+        name="vae_decoder_mdn_moe"
+    )
 
-    # Expose MDN params for "true MDN likelihood" in train_step
-    dec.mdn_gate_log_pi = gate_log_pi
-    dec.mdn_expert_logits = expert_logits
+    # Keep these for backwards compatibility checks if needed
     dec.mdn_n_components = K
-
     return dec
 
 

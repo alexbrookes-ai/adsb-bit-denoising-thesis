@@ -1,3 +1,4 @@
+import tensorflow as tf; tf.config.run_functions_eagerly(True)
 #!/usr/bin/env python3
 """
 experiments/exp1_run.py
@@ -1078,7 +1079,22 @@ def _rmse_over_arrays(vae, config: dict, var_label: str, X: np.ndarray, Y: np.nd
             z = enc_out
 
         z = _normalize_latent(z, centers)
-        y_hat = decoder(z, training=False)
+        decoder_out = decoder(z, training=False)
+
+        # Handle MDN decoder outputs
+        if isinstance(decoder_out, (list, tuple)) and len(decoder_out) == 3:
+            y_hat = decoder_out[0]  # Extract reconstruction bits
+        else:
+            y_hat = decoder_out  # Standard decoder
+
+        # --- FIX: Handle MDN decoder outputs ---
+        if isinstance(decoder_out, (list, tuple)) and len(decoder_out) == 3:
+            # MDN path: [recon_bits, gate_log_pi, expert_logits]
+            y_hat = decoder_out[0]
+        else:
+            # Standard path
+            y_hat = decoder_out
+        # ---------------------------------------
 
         y_hat_t = tf.convert_to_tensor(y_hat)
         if len(y_hat_t.shape) == 2:
@@ -1197,7 +1213,20 @@ def _collect_bits_from_arrays(
             z = enc_out
 
         z = _normalize_latent(z, centers)
-        y_hat = decoder(z, training=False)
+        decoder_out = decoder(z, training=False)
+
+        # Handle MDN decoder outputs
+        if isinstance(decoder_out, (list, tuple)) and len(decoder_out) == 3:
+            y_hat = decoder_out[0]  # Extract reconstruction bits
+        else:
+            y_hat = decoder_out  # Standard decoder
+
+        # --- FIX: Handle MDN decoder outputs ---
+        if isinstance(decoder_out, (list, tuple)) and len(decoder_out) == 3:
+            y_hat = decoder_out[0]
+        else:
+            y_hat = decoder_out
+        # ---------------------------------------
 
         y_hat_t = tf.convert_to_tensor(y_hat)
         if len(y_hat_t.shape) == 2:
@@ -1885,6 +1914,81 @@ def _kick_benchmark(config_dir: str, variant: str):
         subprocess.run(cmd, check=True)
     except subprocess.CalledProcessError as e:
         print(f"[WARN] Benchmark invocation failed: {e}")
+
+def evaluate_one_file(vae, noise_path, clean_path, config, out_dir, variant):
+    """
+    Updated: Handles MDN/MoE dictionary outputs and standard VAE outputs.
+    Extracts only the reconstruction bits for RMSE calculation.
+    """
+    # 1. Load data
+    (X_np, Y_np), _ = load_one_pair_by_paths(noise_path, clean_path)
+    
+    # Apply superwindowing if configured
+    (X_sw, Y_sw), _ = _maybe_pack_superwindows(X_np, Y_np, X_np.shape[1:], config, variant)
+    A = _maybe_build_adjacency_batch(config, X_sw)
+    
+    batch_size = config.get("batch_size", 128)
+    ds = _make_tf_dataset(X_sw, Y_sw, A, batch=batch_size, shuffle=False)
+
+    all_p_bits = []
+    all_y_bits = []
+
+    # 2. Inference Loop
+    for batch in ds:
+        if A is None:
+            x_batch, y_batch = batch
+        else:
+            (x_batch, _), y_batch = batch
+            
+        # Get raw model output
+        out = vae(x_batch, training=False)
+
+        # --- EXTRACT RECONSTRUCTION BITS ONLY ---
+        if isinstance(out, dict):
+            # For MDN/MoE: Get 'recon_x' or the largest tensor
+            p_recon = out.get("recon_x", list(out.values())[0])
+        elif isinstance(out, (list, tuple)):
+            # If model returns [bits, pi, mu, sigma], take index 0
+            p_recon = out[0]
+        else:
+            # Standard CNN/VAE output
+            p_recon = out
+        # -----------------------------------------
+
+        all_p_bits.append(p_recon)
+        all_y_bits.append(y_batch)
+
+    # 3. Process Results
+    y_pred_probs = tf.concat(all_p_bits, axis=0)
+    y_true_bits = tf.concat(all_y_bits, axis=0)
+
+    # Handle window slicing (get the center window for RMSE)
+    sw_meta = config.get("_sw_meta", {})
+    k = sw_meta.get("k", 1)
+    mid = k // 2
+    t_total = y_pred_probs.shape[1]
+    t_win = t_total // k
+    
+    y_pred_center = y_pred_probs[:, mid*t_win : (mid+1)*t_win, :]
+    y_true_center = y_true_bits[:, mid*t_win : (mid+1)*t_win, :]
+
+    # 4. RMSE Calculation
+    p_float = tensor_to_float(y_pred_center)
+    y_float = tensor_to_float(y_true_center)
+
+    mse = np.mean((p_float - y_float)**2)
+    rmse = np.sqrt(mse)
+
+    # 5. Optional bit logging
+    if config.get("eval_save_bits_npz", False):
+        fn = os.path.basename(noise_path)
+        np.savez_compressed(
+            os.path.join(out_dir, f"bits_{fn}"), 
+            y_pred_probs=y_pred_probs.numpy().astype("float16"),
+            y_true_bits=y_true_bits.numpy().astype("uint8")
+        )
+
+    return rmse
 
 # ----------------------------------------------------------------------
 # Main

@@ -1,13 +1,41 @@
 # training/losses.py
+# ---------------------------------------------------------------------
+# Drop-in (updated 2026-01-09, MDN graph-safe rank checks)
+#
+# Goals:
+# - Graph-safe recon_type selection (no label-only sweeps under tf.function)
+# - Stable BCE / entropy (clip probs), stable warmup, no traced-constant caching
+# - IEEE-weighted BCE via eager module-scope tf.Variable weights (safe under tracing)
+# - Optional posterior-quality regularizers: Brier / Entropy / ValidFloat (NaN/Inf mass)
+# - Scope control: all | center | center_k (time axis only)
+# - NEW: MDN/MoE Bernoulli NLL support (logits-stable, mixture logsumexp)
+#
+# IMPORTANT MDN FIX:
+# - Do NOT use ops.ndim(...) inside Python conditionals.
+#   Keras 3 can return symbolic values, causing:
+#     "A symbolic KerasTensor cannot be used as a boolean."
+# - Use x.shape.rank for Python branching ONLY when rank is known.
+# ---------------------------------------------------------------------
+
 import tensorflow as tf
 import numpy as np
 from keras import ops
+
+
+def _rank(x):
+    """Return static rank as Python int when available, else None."""
+    try:
+        s = getattr(x, "shape", None)
+        return None if s is None else s.rank
+    except Exception:
+        return None
+
 
 # ---------------------------------------------------------------------
 # Global loss config (set once from runner / builder)
 # ---------------------------------------------------------------------
 _LOSS_CFG = {
-    "recon_type": "bce",          # "bce" | "mse" | "bce_soft_value" | "bce_ieee_weighted"
+    "recon_type": "bce",
     "loss_scope": "all",          # "all" | "center" | "center_k"
     "center_k": 0,
 
@@ -37,23 +65,57 @@ _LOSS_CFG = {
         "exp_max": 254.0,
     },
 
-    # IEEE-weighted BCE group multipliers (simple & stable)
+    # Legacy IEEE-weighted BCE group multipliers
     "ieee_weight_sign": 6.0,
     "ieee_weight_exp": 3.0,
     "ieee_weight_mant": 1.0,
+
+    # Optional per-field weights
+    "ieee_field_weights": None,        # dict or None
+    "ieee_weighted_scope": None,       # if set, overrides loss_scope for ieee-weighted variants
+
+    # Posterior-quality knobs (safe defaults)
+    "brier_lambda": 0.10,
+    "entropy_lambda": 0.005,
+    "entropy_scope": None,             # if set, overrides loss_scope for entropy term
+    "validfloat_lambda": 0.02,
+    "validfloat_forbid": ["nan", "inf"],
+    "validfloat_scope": None,          # if set, overrides loss_scope for validfloat term
+
+    # MDN knobs (defaults ok)
+    "mdn_scope": None,                 # if set, overrides loss_scope for mdn_nll
 }
 
 # Soft-value warmup step counter
 _SV_STEP = tf.Variable(0, dtype=tf.int64, trainable=False, name="soft_value_step")
 
-# ---------------------------------------------------------------------
-# CRITICAL FIX:
-# Keep IEEE weights in a MODULE-SCOPE tf.Variable created eagerly.
-# Never cache a tf.constant created inside a traced function.
-# ---------------------------------------------------------------------
+# IEEE weights must be eager module-scope tf.Variable (safe under tracing)
 _IEEE_W_VAR = tf.Variable(tf.ones([32], dtype=tf.float32), trainable=False, name="ieee_bit_weights")
 
+# recon_type selection graph-safe id
+_RECON_TYPE_TO_ID = {
+    "bce": 0,
+    "mse": 1,
+    "bce_soft_value": 2,
+    "bce_ieee_weighted": 3,
+    "bce_ieee_weighted_brier": 4,
+    "bce_ieee_weighted_entropy": 5,
+    "bce_ieee_weighted_validfloat": 6,
+    "mdn_moe_nll": 7,
+}
+_RECON_ID = tf.Variable(_RECON_TYPE_TO_ID["bce"], dtype=tf.int32, trainable=False, name="recon_type_id")
 
+
+def recon_type_id() -> int:
+    try:
+        return int(_RECON_ID.numpy())
+    except Exception:
+        return -1
+
+
+# ---------------------------------------------------------------------
+# IEEE weight computation
+# ---------------------------------------------------------------------
 def _recompute_ieee_weight_vec_from_cfg() -> tf.Tensor:
     cfg = _LOSS_CFG
     ieee = cfg.get("ieee", {}) or {}
@@ -61,6 +123,37 @@ def _recompute_ieee_weight_vec_from_cfg() -> tf.Tensor:
     s_i = int(ieee.get("sign_idx", 0))
     e0, e1 = int(ieee.get("exp_start", 1)), int(ieee.get("exp_end", 9))
     m0, m1 = int(ieee.get("mant_start", 9)), int(ieee.get("mant_end", 32))
+
+    w = [1.0] * 32
+
+    fw = cfg.get("ieee_field_weights", None)
+    if isinstance(fw, dict) and fw:
+        w_sign = float(fw.get("sign", cfg.get("ieee_weight_sign", 6.0)))
+        w_exp_msb = float(fw.get("exp_msb", cfg.get("ieee_weight_exp", 3.0)))
+        w_exp_lsb = float(fw.get("exp_lsb", cfg.get("ieee_weight_exp", 3.0)))
+        w_mant_msb = float(fw.get("mant_msb", cfg.get("ieee_weight_mant", 1.0)))
+        w_mant_lsb = float(fw.get("mant_lsb", cfg.get("ieee_weight_mant", 1.0)))
+
+        if 0 <= s_i < 32:
+            w[s_i] = w_sign
+
+        e0c, e1c = max(0, e0), min(32, e1)
+        e_len = max(0, e1c - e0c)
+        e_split = e0c + (e_len // 2)
+        for i in range(e0c, e_split):
+            w[i] = w_exp_msb
+        for i in range(e_split, e1c):
+            w[i] = w_exp_lsb
+
+        m0c, m1c = max(0, m0), min(32, m1)
+        m_len = max(0, m1c - m0c)
+        m_split = m0c + (m_len // 2)
+        for i in range(m0c, m_split):
+            w[i] = w_mant_msb
+        for i in range(m_split, m1c):
+            w[i] = w_mant_lsb
+
+        return tf.constant(w, dtype=tf.float32)
 
     w_sign = float(cfg.get("ieee_weight_sign", 6.0))
     w_exp = float(cfg.get("ieee_weight_exp", 3.0))
@@ -78,7 +171,6 @@ def _recompute_ieee_weight_vec_from_cfg() -> tf.Tensor:
 
 
 def configure_loss(cfg: dict):
-    """Merge cfg into global loss config. Call once per run (before training)."""
     global _LOSS_CFG
     if not cfg:
         return
@@ -89,11 +181,16 @@ def configure_loss(cfg: dict):
         else:
             _LOSS_CFG[k] = v
 
-    # Update the eager variable (safe under tf.function capture)
+    try:
+        mode = str(_LOSS_CFG.get("recon_type", "bce")).lower().strip()
+        rid = int(_RECON_TYPE_TO_ID.get(mode, _RECON_TYPE_TO_ID["bce"]))
+        _RECON_ID.assign(rid)
+    except Exception:
+        pass
+
     try:
         _IEEE_W_VAR.assign(_recompute_ieee_weight_vec_from_cfg())
     except Exception:
-        # last-resort: ignore; default weights remain ones
         pass
 
 
@@ -108,32 +205,27 @@ def reset_soft_value_warmup():
 # Reductions
 # ---------------------------------------------------------------------
 def _per_sample_mean_over_time_bits(t):
-    ndim = ops.ndim(t)
-    if ndim is None:
-        if hasattr(t, "shape") and t.shape is not None and len(t.shape) >= 3:
+    r = _rank(t)
+    if r is not None:
+        if r >= 3:
             return ops.mean(t, axis=(1, 2))
-        if hasattr(t, "shape") and t.shape is not None and len(t.shape) == 2:
+        if r == 2:
             return ops.mean(t, axis=1)
         return t
-    if ndim >= 3:
-        return ops.mean(t, axis=(1, 2))
-    if ndim == 2:
-        return ops.mean(t, axis=1)
+
+    # Fallback (unknown rank): try common cases without branching on tensors.
+    # If rank is unknown here, just return t; callers should still ops.mean safely.
     return t
 
 
 def _per_sample_mean_over_latent(t):
-    ndim = ops.ndim(t)
-    if ndim is None:
-        if hasattr(t, "shape") and t.shape is not None and len(t.shape) == 3:
+    r = _rank(t)
+    if r is not None:
+        if r == 3:
             return ops.mean(t, axis=(1, 2))
-        if hasattr(t, "shape") and t.shape is not None and len(t.shape) == 2:
+        if r == 2:
             return ops.mean(t, axis=1)
         return t
-    if ndim == 3:
-        return ops.mean(t, axis=(1, 2))
-    if ndim == 2:
-        return ops.mean(t, axis=1)
     return t
 
 
@@ -154,21 +246,21 @@ def _mse_per_bit(y_true, y_pred):
 
 
 # ---------------------------------------------------------------------
-# Scope selection
+# Scope selection (time axis only)
 # ---------------------------------------------------------------------
-def _center_index(T: tf.Tensor) -> tf.Tensor:
-    return tf.cast(T // 2, tf.int32)
+def _center_index(T):
+    return ops.cast(T // 2, "int32")
 
 
-def _apply_scope_timewise(per_elem_bt32: tf.Tensor, scope: str, center_k: int) -> tf.Tensor:
+def _apply_scope_timewise(per_elem_bt32, scope: str, center_k: int):
     scope = (scope or "all").lower()
-    if per_elem_bt32.shape.rank != 3:
+    if _rank(per_elem_bt32) != 3:
         return per_elem_bt32
 
     if scope == "all":
         return per_elem_bt32
 
-    T = tf.shape(per_elem_bt32)[1]
+    T = ops.shape(per_elem_bt32)[1]
     c = _center_index(T)
 
     if scope == "center":
@@ -178,27 +270,33 @@ def _apply_scope_timewise(per_elem_bt32: tf.Tensor, scope: str, center_k: int) -
         k = int(center_k or 0)
         if k <= 0:
             return per_elem_bt32[:, c:c + 1, :]
-        lo = tf.maximum(0, c - k)
-        hi = tf.minimum(T, c + k + 1)
+        lo = ops.maximum(0, c - k)
+        hi = ops.minimum(T, c + k + 1)
         return per_elem_bt32[:, lo:hi, :]
 
     return per_elem_bt32
 
 
 # ---------------------------------------------------------------------
-# IEEE-weighted BCE (structure-aware without decoding floats)
+# IEEE-weighted BCE
 # ---------------------------------------------------------------------
-def _get_ieee_bit_weight_vec() -> tf.Tensor:
-    # IMPORTANT: return the eager-captured Variable value, not a cached constant
+def _get_ieee_bit_weight_vec():
     return tf.identity(_IEEE_W_VAR)
 
 
+def _get_scope_for_key(key: str, default_scope: str) -> str:
+    v = _LOSS_CFG.get(key, None)
+    if v is None or v == "":
+        return default_scope
+    return str(v).lower()
+
+
 def _weighted_bce(y_true, y_pred, scope: str = "all", center_k: int = 0):
-    per_elem = _bce_per_bit(y_true, y_pred)  # (B,T,32)
-    if per_elem.shape.rank == 3:
+    per_elem = _bce_per_bit(y_true, y_pred)  # (B,T,32) or (B,32)
+    if _rank(per_elem) == 3:
         per_elem = _apply_scope_timewise(per_elem, scope=scope, center_k=center_k)
 
-    w = _get_ieee_bit_weight_vec()  # (32,) via captured variable
+    w = _get_ieee_bit_weight_vec()  # (32,)
     per_elem_w = per_elem * w
 
     per_sample = _per_sample_mean_over_time_bits(per_elem_w)
@@ -206,11 +304,74 @@ def _weighted_bce(y_true, y_pred, scope: str = "all", center_k: int = 0):
 
 
 # ---------------------------------------------------------------------
-# Soft IEEE decode for bce_soft_value (kept as-is)
+# Posterior-quality regularizers
+# ---------------------------------------------------------------------
+def _brier_penalty(y_true, y_pred, scope: str = "all", center_k: int = 0):
+    y_true = tf.cast(y_true, tf.float32)
+    y_pred = tf.cast(y_pred, tf.float32)
+
+    per_elem = tf.square(y_pred - y_true)
+    if _rank(per_elem) == 3:
+        per_elem = _apply_scope_timewise(per_elem, scope=scope, center_k=center_k)
+
+    per_sample = _per_sample_mean_over_time_bits(per_elem)
+    return ops.mean(per_sample)
+
+
+def _entropy_penalty(y_pred, scope: str = "all", center_k: int = 0, eps: float = 1e-7):
+    p = tf.cast(y_pred, tf.float32)
+    p = tf.clip_by_value(p, eps, 1.0 - eps)
+
+    ent = -(p * tf.math.log(p) + (1.0 - p) * tf.math.log(1.0 - p))
+    if _rank(ent) == 3:
+        ent = _apply_scope_timewise(ent, scope=scope, center_k=center_k)
+
+    per_sample = _per_sample_mean_over_time_bits(ent)
+    return ops.mean(per_sample)
+
+
+def _nan_inf_prob_mass(y_pred, scope: str = "all", center_k: int = 0):
+    cfg = _LOSS_CFG.get("ieee", {}) or {}
+    e0, e1 = int(cfg.get("exp_start", 1)), int(cfg.get("exp_end", 9))
+    m0, m1 = int(cfg.get("mant_start", 9)), int(cfg.get("mant_end", 32))
+
+    p = tf.cast(y_pred, tf.float32)
+    p = tf.clip_by_value(p, 1e-7, 1.0 - 1e-7)
+
+    if _rank(p) == 3:
+        p = _apply_scope_timewise(p, scope=scope, center_k=center_k)
+
+    exp_bits = p[..., e0:e1]
+    mant_bits = p[..., m0:m1]
+
+    p_exp_all_ones = tf.reduce_prod(exp_bits, axis=-1)
+    p_mant_all_zeros = tf.reduce_prod(1.0 - mant_bits, axis=-1)
+
+    p_inf = p_exp_all_ones * p_mant_all_zeros
+    p_nan = p_exp_all_ones * (1.0 - p_mant_all_zeros)
+
+    if _rank(p_inf) == 2:
+        p_inf = tf.reduce_mean(p_inf, axis=1)
+        p_nan = tf.reduce_mean(p_nan, axis=1)
+
+    forbid = _LOSS_CFG.get("validfloat_forbid", ["nan", "inf"])
+    forbid = [str(x).lower() for x in (forbid or [])]
+
+    penalty = tf.constant(0.0, tf.float32)
+    if "inf" in forbid:
+        penalty = penalty + tf.reduce_mean(p_inf)
+    if "nan" in forbid:
+        penalty = penalty + tf.reduce_mean(p_nan)
+
+    return tf.cast(penalty, tf.float32)
+
+
+# ---------------------------------------------------------------------
+# Soft IEEE decode for bce_soft_value
 # ---------------------------------------------------------------------
 def _infer_padding_mask_from_y_true(y_true_bits):
     y = tf.cast(y_true_bits, tf.float32)
-    if y.shape.rank == 2:
+    if _rank(y) == 2:
         return tf.ones((tf.shape(y)[0],), dtype=tf.float32)
 
     valid = tf.reduce_any(tf.not_equal(y, 0.0), axis=-1)  # (B,T)
@@ -314,7 +475,7 @@ def _soft_value_huber(y_true_bits, y_pred_probs, delta=1.0):
 
     scope = str(_LOSS_CFG.get("soft_value_scope", "center")).lower()
 
-    if hub.shape.rank == 1:
+    if _rank(hub) == 1:
         return ops.mean(hub)
 
     use_mask = bool(_LOSS_CFG.get("soft_value_use_padding_mask", True))
@@ -362,36 +523,39 @@ def _maybe_debug_print(bce_scalar, sv, lam_eff):
 
 
 # ---------------------------------------------------------------------
-# Public recon loss selector
+# reconstruction_loss (non-MDN)
 # ---------------------------------------------------------------------
 def reconstruction_loss(y_true, y_pred):
-    mode = str(_LOSS_CFG.get("recon_type", "bce")).lower()
-    scope = str(_LOSS_CFG.get("loss_scope", _LOSS_CFG.get("soft_value_scope", "all"))).lower()
-    k = int(_LOSS_CFG.get("center_k", _LOSS_CFG.get("soft_value_center_k", 0)) or 0)
+    base_scope = str(_LOSS_CFG.get("loss_scope", _LOSS_CFG.get("soft_value_scope", "all"))).lower()
+    base_k = int(_LOSS_CFG.get("center_k", _LOSS_CFG.get("soft_value_center_k", 0)) or 0)
 
-    if mode == "mse":
-        per_elem = _mse_per_bit(y_true, y_pred)
-        if per_elem.shape.rank == 3:
-            per_elem = _apply_scope_timewise(per_elem, scope=scope, center_k=k)
+    rid = tf.cast(_RECON_ID.read_value(), tf.int32)
+
+    def _loss_bce():
+        per_elem = _bce_per_bit(y_true, y_pred)
+        if _rank(per_elem) == 3:
+            per_elem = _apply_scope_timewise(per_elem, scope=base_scope, center_k=base_k)
         per_sample = _per_sample_mean_over_time_bits(per_elem)
         return ops.mean(per_sample)
 
-    if mode == "bce_ieee_weighted":
-        return _weighted_bce(y_true, y_pred, scope=scope, center_k=k)
+    def _loss_mse():
+        per_elem = _mse_per_bit(y_true, y_pred)
+        if _rank(per_elem) == 3:
+            per_elem = _apply_scope_timewise(per_elem, scope=base_scope, center_k=base_k)
+        per_sample = _per_sample_mean_over_time_bits(per_elem)
+        return ops.mean(per_sample)
 
-    if mode == "bce_soft_value":
+    def _loss_soft_value():
         per_elem = _bce_per_bit(y_true, y_pred)
-        if per_elem.shape.rank == 3:
-            per_elem = _apply_scope_timewise(per_elem, scope=scope, center_k=k)
+        if _rank(per_elem) == 3:
+            per_elem = _apply_scope_timewise(per_elem, scope=base_scope, center_k=base_k)
         per_sample = _per_sample_mean_over_time_bits(per_elem)
         bce_scalar = ops.mean(per_sample)
 
         base_lam = float(_LOSS_CFG.get("soft_value_lambda", 0.1))
         lam_eff = _lambda_with_warmup(base_lam)
-
         delta = float(_LOSS_CFG.get("huber_delta", 1.0))
         sv = _soft_value_huber(y_true, y_pred, delta=delta)
-
         _maybe_debug_print(bce_scalar, sv, lam_eff)
 
         try:
@@ -401,20 +565,152 @@ def reconstruction_loss(y_true, y_pred):
 
         return bce_scalar + lam_eff * sv
 
-    # default BCE
-    per_elem = _bce_per_bit(y_true, y_pred)
-    if per_elem.shape.rank == 3:
-        per_elem = _apply_scope_timewise(per_elem, scope=scope, center_k=k)
-    per_sample = _per_sample_mean_over_time_bits(per_elem)
-    return ops.mean(per_sample)
+    def _loss_ieee_weighted():
+        scope = _get_scope_for_key("ieee_weighted_scope", base_scope)
+        return _weighted_bce(y_true, y_pred, scope=scope, center_k=base_k)
+
+    def _loss_ieee_weighted_brier():
+        scope = _get_scope_for_key("ieee_weighted_scope", base_scope)
+        base = _weighted_bce(y_true, y_pred, scope=scope, center_k=base_k)
+        lam = float(_LOSS_CFG.get("brier_lambda", 0.10))
+        brier = _brier_penalty(y_true, y_pred, scope=scope, center_k=base_k)
+        return base + tf.constant(lam, tf.float32) * brier
+
+    def _loss_ieee_weighted_entropy():
+        scope = _get_scope_for_key("ieee_weighted_scope", base_scope)
+        base = _weighted_bce(y_true, y_pred, scope=scope, center_k=base_k)
+        lam = float(_LOSS_CFG.get("entropy_lambda", 0.005))
+        ent_scope = _get_scope_for_key("entropy_scope", scope)
+        ent = _entropy_penalty(y_pred, scope=ent_scope, center_k=base_k)
+        return base + tf.constant(lam, tf.float32) * ent
+
+    def _loss_ieee_weighted_validfloat():
+        scope = _get_scope_for_key("ieee_weighted_scope", base_scope)
+        base = _weighted_bce(y_true, y_pred, scope=scope, center_k=base_k)
+        lam = float(_LOSS_CFG.get("validfloat_lambda", 0.02))
+        vf_scope = _get_scope_for_key("validfloat_scope", scope)
+        pen = _nan_inf_prob_mass(y_pred, scope=vf_scope, center_k=base_k)
+        return base + tf.constant(lam, tf.float32) * pen
+
+    def _loss_mdn_fallback():
+        return _loss_bce()
+
+    branch_fns = [
+        _loss_bce,                    # 0
+        _loss_mse,                    # 1
+        _loss_soft_value,             # 2
+        _loss_ieee_weighted,          # 3
+        _loss_ieee_weighted_brier,    # 4
+        _loss_ieee_weighted_entropy,  # 5
+        _loss_ieee_weighted_validfloat,  # 6
+        _loss_mdn_fallback,           # 7
+    ]
+    rid_safe = tf.clip_by_value(rid, 0, len(branch_fns) - 1)
+    return tf.switch_case(branch_index=rid_safe, branch_fns=branch_fns, default=_loss_bce)
+
+
+def reconstruction_loss_mdn(y_true, y_pred, gate_log_pi=None, expert_logits=None):
+    """
+    Keras 3 compatible MDN/MoE Bernoulli NLL.
+    Uses only keras.ops (not tf.*) for KerasTensor compatibility.
+    """
+    if gate_log_pi is None or expert_logits is None:
+        raise ValueError("reconstruction_loss_mdn requires gate_log_pi and expert_logits (got None).")
+
+    # All operations use ops.* (not tf.*)
+    y = ops.cast(y_true, "float32")
+    if _rank(y) == 2:
+        y = ops.expand_dims(y, axis=1)
+
+    B = ops.shape(y)[0]
+    T = ops.shape(y)[1]
+
+    xlog = expert_logits
+    rx = _rank(xlog)
+
+    if rx == 3:
+        xlog = ops.expand_dims(xlog, axis=1)
+        rx = 4
+
+    if rx is not None and rx != 4:
+        raise ValueError(f"expert_logits rank must be 3 or 4; got rank={rx}")
+
+    x_shape = getattr(xlog, "shape", None)
+    y_shape = getattr(y, "shape", None)
+    yT_static = None
+    if y_shape is not None and len(y_shape) >= 2:
+        yT_static = y_shape[1]
+
+    if x_shape is not None and len(x_shape) == 4 and yT_static is not None and x_shape[1] == yT_static:
+        x_tkd = ops.cast(xlog, "float32")
+    else:
+        x_tkd = ops.cast(ops.transpose(xlog, (0, 2, 1, 3)), "float32")
+
+    K = ops.shape(x_tkd)[2]
+
+    glp = gate_log_pi
+    g_shape = getattr(glp, "shape", None)
+    g_rank = None if g_shape is None else len(g_shape)
+
+    logK = -ops.log(ops.cast(K, "float32"))
+    glp_uniform = ops.ones((B, T, K), dtype="float32") * logK
+
+    if g_rank == 2:
+        glp = ops.expand_dims(ops.cast(glp, "float32"), axis=1)
+        glp = ops.tile(glp, (1, T, 1))
+    elif g_rank == 3:
+        glp = ops.cast(glp, "float32")
+        if g_shape is not None and g_shape[1] == 1:
+            glp = ops.tile(glp, (1, T, 1))
+        elif yT_static is not None and g_shape is not None and g_shape[2] == yT_static:
+            glp = ops.transpose(glp, (0, 2, 1))
+    else:
+        glp = glp_uniform
+
+    if g_shape is None:
+        glp = glp_uniform
+
+    labels = ops.expand_dims(ops.cast(y >= 0.5, "float32"), axis=2)
+    logits = x_tkd
+
+    zeros = ops.zeros_like(logits)
+    relu_logits = ops.maximum(logits, zeros)
+    neg_abs = -ops.abs(logits)
+    bce_bits = relu_logits - logits * labels + ops.log1p(ops.exp(neg_abs))
+
+    nll_expert = ops.sum(bce_bits, axis=-1)
+
+    mdn_scope = _get_scope_for_key("mdn_scope", _LOSS_CFG.get("loss_scope", "all"))
+    mdn_k = int(_LOSS_CFG.get("center_k", 0) or 0)
+    mdn_scope = (mdn_scope or "all").lower()
+
+    if mdn_scope != "all":
+        c = _center_index(T)
+        if mdn_scope == "center":
+            nll_expert = nll_expert[:, c:c + 1, :]
+            glp = glp[:, c:c + 1, :]
+        elif mdn_scope == "center_k":
+            kk = int(mdn_k or 0)
+            lo = ops.maximum(0, c - kk)
+            hi = ops.minimum(T, c + kk + 1)
+            nll_expert = nll_expert[:, lo:hi, :]
+            glp = glp[:, lo:hi, :]
+
+    log_terms = glp - nll_expert
+    m = ops.max(log_terms, axis=-1, keepdims=True)
+    lse = ops.log(ops.sum(ops.exp(log_terms - m), axis=-1)) + ops.squeeze(m, axis=-1)
+    nll = -lse
+
+    return ops.mean(nll)
 
 
 # ---------------------------------------------------------------------
 # KL + total loss
 # ---------------------------------------------------------------------
 def kl_divergence(z_mean, z_log_var):
-    z_mean = tf.cast(z_mean, tf.float32)
-    z_log_var = tf.cast(z_log_var, tf.float32)
+    """KL divergence using only keras.ops"""
+    z_mean = ops.cast(z_mean, "float32")
+    z_log_var = ops.cast(z_log_var, "float32")
     kl = -0.5 * (1.0 + z_log_var - ops.square(z_mean) - ops.exp(z_log_var))
     per_sample = _per_sample_mean_over_latent(kl)
     return ops.mean(per_sample)
@@ -423,5 +719,13 @@ def kl_divergence(z_mean, z_log_var):
 def vae_loss(y_true, y_pred, z_mean, z_log_var, beta: float = 1.0):
     recon = reconstruction_loss(y_true, y_pred)
     kl = kl_divergence(z_mean, z_log_var)
-    total = recon + float(beta) * kl
+    total = recon + ops.cast(beta, "float32") * kl
+    return total, recon, kl
+
+
+def vae_loss_mdn(y_true, y_pred, z_mean, z_log_var, beta: float = 1.0, gate_log_pi=None, expert_logits=None):
+    """MDN-aware VAE loss using keras.ops throughout"""
+    recon = reconstruction_loss_mdn(y_true, y_pred, gate_log_pi=gate_log_pi, expert_logits=expert_logits)
+    kl = kl_divergence(z_mean, z_log_var)
+    total = recon + ops.cast(beta, "float32") * kl
     return total, recon, kl

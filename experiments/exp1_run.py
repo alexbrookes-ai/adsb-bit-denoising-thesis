@@ -2,7 +2,7 @@
 """
 experiments/exp1_run.py
 ----------------------------------------------------------------------
-Experiment 1 training/eval runner (DROP-IN, updated 2026-01-08)
+Experiment 1 training/eval runner (DROP-IN, updated 2026-01-09)
 
 Core:
 - Robust BER pairing (noise ↔ clean) with multiple extensions
@@ -30,7 +30,23 @@ NEW (fix for exp1_run_gnn_encoders.py):
 NEW (u32 dataset pairing fix, 2026-01-06):
 - Supports noisy *.npz produced by data_processing/redataset_u32.py
 - FIX (AoO + GNN crash): adjacency time ALWAYS matches actual encoder input time
-----------------------------------------------------------------------
+
+NEW (posterior export for exp0 metrics, 2026-01-09):
+- Optional export of bit posteriors (y_pred_probs) + y_true_bits as NPZ during eval
+  so exp0 can compute Brier/entropy/validfloat outside the training graph.
+  Config knobs:
+    eval_save_bits_npz: bool (default False)
+    eval_bits_cap: int (#samples, where a sample=one 32-bit vector after center gather)
+    eval_bits_dtype: "float16"|"float32" (default "float16")
+
+IMPORTANT FIX (checkpoint correctness, 2026-01-09):
+- ModelCheckpoint now saves WEIGHTS ONLY (best.weights.h5) to avoid saving an unbuilt .keras.
+- After training (non per-epoch curriculum), best weights are explicitly re-loaded BEFORE evaluation.
+- A best-effort "warm build" forward pass is attempted before fit so checkpoints/weights have shapes.
+
+NEW (MDN/MoE NLL integration, 2026-01-09):
+- If config.decoder.type contains "mdn" and loss.recon_type is not set, we default it to "mdn_moe_nll"
+  so the VAE uses the true mixture NLL path (vae_loss_mdn in training/losses.py).
 
 Notes:
 - If train_curriculum.enabled AND train_curriculum.per_epoch are both true,
@@ -131,24 +147,43 @@ def variant_name(model_type_or_config_path: str) -> str:
 # Loss config plumbing
 # ----------------------------------------------------------------------
 def _mirror_loss_cfg_to_top_level(config: dict):
+    """
+    Mirrors selected loss keys so legacy code paths (or older model hooks)
+    that read top-level config continue to work.
+    """
     loss = config.get("loss", {})
     if not isinstance(loss, dict) or not loss:
         return
+
     keys = [
         "recon_type",
+
+        # soft-value
         "soft_value_lambda",
         "huber_delta",
         "soft_value_normalize",
         "soft_value_scale",
-        "soft_value_clip_err_abs",  # legacy key name used by some losses
+        "soft_value_clip_err_abs",
         "soft_value_clip_abs",
         "soft_value_warmup_steps",
         "soft_value_apply_to",
         "soft_value_scope",
-        "validexp_lambda",
-        "validexp_scope",
-        "ieee_weighted_scope",
-        "ieee_field_weights",
+        "soft_value_center_k",
+        "soft_value_use_padding_mask",
+        "soft_value_debug",
+        "soft_value_debug_every",
+
+        # IEEE weighting (group multipliers)
+        "ieee_weight_sign",
+        "ieee_weight_exp",
+        "ieee_weight_mant",
+        "ieee",
+
+        # posterior-quality regularizers
+        "brier_lambda",
+        "entropy_lambda",
+        "validfloat_lambda",
+        "validfloat_forbid",
     ]
     for k in keys:
         if k in loss:
@@ -560,17 +595,77 @@ def _stratified_sample_files(
     return sampled
 
 # ----------------------------------------------------------------------
-# Superwindow packing
+# Superwindow packing (TRUE context extension)
 # ----------------------------------------------------------------------
-def _compute_superwindow_T(base_T: int, k: int, stride: int) -> int:
-    return int(base_T + (k - 1) * stride)
+def _compute_superwindow_T(base_T: int, k: int, stride: int, mode: str) -> int:
+    """
+    mode:
+      - "concat": new_T = k * base_T  (true context by concatenating k real windows)
+      - "pad":    new_T = base_T + (k-1)*stride (legacy edge-pad behavior)
+    """
+    mode = str(mode).lower().strip()
+    if mode == "pad":
+        return int(base_T + (k - 1) * stride)
+    return int(k * base_T)
 
-def _pack_superwindow_single(x: np.ndarray, base_T: int, k: int, stride: int) -> np.ndarray:
-    new_T = _compute_superwindow_T(base_T, k, stride)
-    pad = new_T - base_T
-    left = pad // 2
-    right = pad - left
-    return np.pad(x, ((left, right), (0, 0)), mode="edge")
+def _pack_superwindow_concat(
+    X: np.ndarray,
+    base_T: int,
+    k: int,
+    stride: int,
+    center_mode: str = "middle",
+    pad_mode: str = "edge",
+) -> np.ndarray:
+    """
+    Build TRUE superwindows by concatenating k REAL base windows from the dataset.
+
+    X: (N, base_T, F) where N is number of sliding windows from one file.
+    Returns: (N, k*base_T, F)
+
+    For each i, choose neighbor window indices:
+      i + (j - mid)*stride   for j in [0..k-1]
+    and concatenate in order.
+    """
+    if X.ndim != 3:
+        raise ValueError(f"_pack_superwindow_concat expects X rank-3 (N,T,F); got {X.shape}")
+
+    N, T, F = X.shape
+    if int(T) != int(base_T):
+        base_T = int(T)
+
+    if k <= 1:
+        return X.astype(np.float32)
+
+    stride = int(stride)
+    if stride <= 0:
+        stride = 1
+
+    center_mode = str(center_mode).lower().strip()
+    if center_mode == "left":
+        mid = 0
+    elif center_mode == "right":
+        mid = k - 1
+    else:
+        mid = k // 2
+
+    idx = np.arange(N, dtype=np.int64)[:, None] + (np.arange(k, dtype=np.int64)[None, :] - mid) * stride
+
+    if pad_mode == "wrap":
+        idx = np.mod(idx, N)
+        chunks = X[idx]
+    elif pad_mode == "zeros":
+        chunks = np.zeros((N, k, base_T, F), dtype=X.dtype)
+        valid = (idx >= 0) & (idx < N)
+        for j in range(k):
+            m = valid[:, j]
+            if np.any(m):
+                chunks[m, j, :, :] = X[idx[m, j]]
+    else:
+        idx = np.clip(idx, 0, N - 1)
+        chunks = X[idx]
+
+    X_sw = chunks.reshape(N, k * base_T, F)
+    return X_sw.astype(np.float32)
 
 def _maybe_pack_superwindows(
     X: np.ndarray,
@@ -587,22 +682,49 @@ def _maybe_pack_superwindows(
 
     sw = config.get("attn_superwindow", {}) or {}
     k = int(sw.get("num_windows", 3))
-    stride = int(sw.get("stride", config.get("receptive_field", input_shape[0])))
+    stride = int(sw.get("stride", 1))  # stride in WINDOW-INDEX units here
+
+    mode = str(sw.get("mode", "concat")).lower().strip()
+    center_mode = str(sw.get("center_mode", "middle")).lower().strip()
+    pad_mode = str(sw.get("pad_mode", "edge")).lower().strip()
 
     base_T = int(input_shape[0])
-    new_T = _compute_superwindow_T(base_T, k, stride)
+    new_T = _compute_superwindow_T(base_T, k, stride, mode=mode)
 
-    config["_sw_meta"] = {"base_T": base_T, "k": k, "stride": stride, "new_T": new_T}
+    config["_sw_meta"] = {
+        "base_T": base_T,
+        "k": k,
+        "stride": stride,
+        "new_T": new_T,
+        "mode": mode,
+        "center_mode": center_mode,
+        "pad_mode": pad_mode,
+    }
 
     if int(config.get("receptive_field", base_T)) != new_T:
         config["receptive_field"] = new_T
         enc_cfg = config.setdefault("encoder", {})
         enc_cfg["input_length"] = new_T
 
-    X_sw = np.stack([_pack_superwindow_single(x, base_T, k, stride) for x in X], axis=0)
-    Y_sw = np.stack([_pack_superwindow_single(y, base_T, k, stride) for y in Y], axis=0)
+    if mode == "pad":
+        def _pack_pad_single(x: np.ndarray) -> np.ndarray:
+            pad = new_T - base_T
+            left = pad // 2
+            right = pad - left
+            return np.pad(x, ((left, right), (0, 0)), mode="edge")
 
-    print(f"[INFO] Superwindow ON ({variant}): k={k} stride={stride} -> new_T={new_T}")
+        X_sw = np.stack([_pack_pad_single(x) for x in X], axis=0)
+        Y_sw = np.stack([_pack_pad_single(y) for y in Y], axis=0)
+        print(f"[INFO] Superwindow PAD ({variant}): k={k} stride={stride} -> new_T={new_T}")
+        return (X_sw.astype(np.float32), Y_sw.astype(np.float32)), (new_T, input_shape[1])
+
+    X_sw = _pack_superwindow_concat(X, base_T=base_T, k=k, stride=stride, center_mode=center_mode, pad_mode=pad_mode)
+    Y_sw = _pack_superwindow_concat(Y, base_T=base_T, k=k, stride=stride, center_mode=center_mode, pad_mode=pad_mode)
+
+    print(
+        f"[INFO] Superwindow CONCAT ({variant}): k={k} stride={stride} (window-index) -> new_T={new_T} "
+        f"(center_mode={center_mode}, pad_mode={pad_mode})"
+    )
     return (X_sw.astype(np.float32), Y_sw.astype(np.float32)), (new_T, input_shape[1])
 
 # ----------------------------------------------------------------------
@@ -672,6 +794,10 @@ def _maybe_build_adjacency_batch(config: dict, X_np: np.ndarray):
 # Callbacks & Optimizer
 # ----------------------------------------------------------------------
 def _make_callbacks(out_dir: str, config: dict):
+    """
+    Returns:
+      callbacks, best_weights_path_or_none
+    """
     ensure_dirs(out_dir)
 
     ckpt_cfg = config.get("checkpoints", {}) or {}
@@ -689,18 +815,20 @@ def _make_callbacks(out_dir: str, config: dict):
     lp_min_lr = float(lp_cfg.get("min_lr", 1e-6))
 
     callbacks = []
+    best_w_path = None
 
+    # IMPORTANT FIX: save weights-only to avoid unbuilt .keras checkpoints.
     if ckpt_enabled:
         ckpt_dir = os.path.join(out_dir, "ckpt")
         ensure_dirs(ckpt_dir)
-        ckpt_path = os.path.join(ckpt_dir, "best.keras")
+        best_w_path = os.path.join(ckpt_dir, "best.weights.h5")
         callbacks.append(
             ModelCheckpoint(
-                ckpt_path,
+                best_w_path,
                 monitor="val_loss",
                 mode="min",
                 save_best_only=True,
-                save_weights_only=False,
+                save_weights_only=True,
                 verbose=1,
             )
         )
@@ -735,7 +863,7 @@ def _make_callbacks(out_dir: str, config: dict):
         f"lr_plateau={'on' if lp_enabled else 'off'}(factor={lp_factor}, patience={lp_patience}, min_lr={lp_min_lr})"
     )
 
-    return callbacks
+    return callbacks, best_w_path
 
 def _make_optimizer(config: dict):
     opt_cfg = config.get("optimizer", {}) or {}
@@ -898,13 +1026,20 @@ def _compute_centers_for_eval(X: np.ndarray, config: dict) -> List[int]:
     if meta and config.get("use_superwindow_packing", False):
         base_T = int(meta["base_T"])
         k = int(meta["k"])
-        stride = int(meta["stride"])
-        new_T = int(meta["new_T"])
-        centers = [j * stride + (base_T // 2) for j in range(k)]
-        centers = [c for c in centers if 0 <= c < new_T] or [new_T // 2]
-    else:
-        centers = [X.shape[1] // 2]
-    return centers
+        mode = str(meta.get("mode", "concat")).lower().strip()
+
+        if mode == "pad":
+            stride = int(meta["stride"])
+            new_T = int(meta["new_T"])
+            centers = [j * stride + (base_T // 2) for j in range(k)]
+            centers = [c for c in centers if 0 <= c < new_T] or [new_T // 2]
+            return centers
+
+        centers = [j * base_T + (base_T // 2) for j in range(k)]
+        centers = [c for c in centers if 0 <= c < int(X.shape[1])] or [int(X.shape[1]) // 2]
+        return centers
+
+    return [X.shape[1] // 2]
 
 def _rmse_over_arrays(vae, config: dict, var_label: str, X: np.ndarray, Y: np.ndarray, A: Optional[np.ndarray]) -> float:
     X, Y = _cap_windows(X, Y, int(config.get("eval_cap_single_run", 1024)))
@@ -988,6 +1123,138 @@ def _rmse_over_arrays(vae, config: dict, var_label: str, X: np.ndarray, Y: np.nd
 
     return float(np.sqrt(sse_acc / n_acc)) if n_acc > 0 else float("nan")
 
+# ----------------------------------------------------------------------
+# NEW: posterior bits collection + NPZ export (for exp0 metrics)
+# ----------------------------------------------------------------------
+def _eval_bits_enabled(config: dict) -> bool:
+    return bool(config.get("eval_save_bits_npz", False))
+
+def _eval_bits_cap(config: dict) -> int:
+    try:
+        return int(config.get("eval_bits_cap", 200000))
+    except Exception:
+        return 200000
+
+def _eval_bits_dtype(config: dict):
+    dt = str(config.get("eval_bits_dtype", "float16")).lower().strip()
+    return np.float32 if dt == "float32" else np.float16
+
+def _collect_bits_from_arrays(
+    vae,
+    config: dict,
+    var_label: str,
+    X: np.ndarray,
+    Y: np.ndarray,
+    A: Optional[np.ndarray],
+    centers: Optional[List[int]] = None,
+    cap: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Returns (y_true_bits_uint8, y_pred_probs_float) where each row is one 32-bit vector.
+    Uses same center-gather semantics as RMSE eval, but does NOT decode floats.
+    """
+    if cap is None:
+        cap = _eval_bits_cap(config)
+    cap = int(cap)
+
+    X, Y = _cap_windows(X, Y, int(config.get("eval_cap_single_run", 1024)))
+
+    rf0 = int(config.get("_rf0", config.get("receptive_field", X.shape[1])))
+    (X, Y), _ = _maybe_pack_superwindows(X, Y, input_shape=(rf0, 32), config=config, variant=var_label)
+
+    use_gnn = any(tag in str(var_label) for tag in ("cnn_gnn", "gnn"))
+    A_eff = _maybe_build_adjacency_batch(config, X) if (use_gnn and A is None) else A
+
+    if centers is None:
+        centers = _compute_centers_for_eval(X, config)
+
+    bs = int(config.get("eval_batch_size", 128))
+
+    encoder = vae.encoder
+    decoder = vae.decoder
+
+    true_chunks: List[np.ndarray] = []
+    pred_chunks: List[np.ndarray] = []
+    n_collected = 0
+
+    for i in range(0, X.shape[0], bs):
+        if n_collected >= cap:
+            break
+
+        j = min(X.shape[0], i + bs)
+        xb = X[i:j]
+        yb = Y[i:j]
+        Ab = A_eff[i:j] if A_eff is not None else None
+
+        enc_feed = _make_encoder_feed(encoder, xb, Ab)
+        enc_out = encoder(enc_feed, training=False)
+
+        if isinstance(enc_out, dict) and "z" in enc_out:
+            z = enc_out["z"]
+        elif isinstance(enc_out, (list, tuple)):
+            z = enc_out[-1]
+        else:
+            z = enc_out
+
+        z = _normalize_latent(z, centers)
+        y_hat = decoder(z, training=False)
+
+        y_hat_t = tf.convert_to_tensor(y_hat)
+        if len(y_hat_t.shape) == 2:
+            y_hat_t = tf.reshape(y_hat_t, (int(y_hat_t.shape[0]), 1, int(y_hat_t.shape[-1])))
+
+        y_pred_c = tf.gather(y_hat_t, indices=centers, axis=1)
+        y_true_c = tf.gather(tf.convert_to_tensor(yb), indices=centers, axis=1)
+
+        y_pred_flat = tf.reshape(y_pred_c, (-1, int(y_hat_t.shape[-1])))
+        y_true_flat = tf.reshape(y_true_c, (-1, int(y_hat_t.shape[-1])))
+
+        yp = y_pred_flat.numpy()
+        yt = y_true_flat.numpy()
+
+        yp = np.clip(yp, 0.0, 1.0)
+        yt01 = (yt >= 0.5).astype(np.uint8)
+
+        remaining = cap - n_collected
+        if yp.shape[0] > remaining:
+            yp = yp[:remaining]
+            yt01 = yt01[:remaining]
+
+        pred_chunks.append(yp.astype(_eval_bits_dtype(config), copy=False))
+        true_chunks.append(yt01.astype(np.uint8, copy=False))
+        n_collected += int(yp.shape[0])
+
+    if not true_chunks:
+        return np.zeros((0, 32), dtype=np.uint8), np.zeros((0, 32), dtype=_eval_bits_dtype(config))
+
+    y_true_bits = np.concatenate(true_chunks, axis=0)
+    y_pred_probs = np.concatenate(pred_chunks, axis=0)
+    return y_true_bits, y_pred_probs
+
+def _save_eval_bits_npz(
+    out_dir: str,
+    y_true_bits: np.ndarray,
+    y_pred_probs: np.ndarray,
+    ber_per_row: Optional[np.ndarray],
+    meta: Dict[str, Any],
+):
+    ensure_dirs(out_dir)
+    path = os.path.join(out_dir, "eval_bits.npz")
+    meta_json = json.dumps(meta, sort_keys=True)
+    if ber_per_row is None:
+        ber_per_row = np.full((y_true_bits.shape[0],), -1, dtype=np.int16)
+    np.savez_compressed(
+        path,
+        y_true_bits=y_true_bits.astype(np.uint8),
+        y_pred_probs=y_pred_probs,
+        ber=ber_per_row.astype(np.int16),
+        meta_json=np.array(meta_json),
+    )
+    print(f"[LOGGED] {path}  (rows={y_true_bits.shape[0]}, pred_dtype={y_pred_probs.dtype})")
+
+# ----------------------------------------------------------------------
+# Eval with manifest
+# ----------------------------------------------------------------------
 def _eval_with_manifest(vae, config: dict, var_label: str, out_dir: str, eval_manifest_path: str) -> float:
     dfm = pd.read_csv(eval_manifest_path)
     required = {"ber", "noise_path", "clean_path"}
@@ -1000,6 +1267,13 @@ def _eval_with_manifest(vae, config: dict, var_label: str, out_dir: str, eval_ma
     if ber_exact is not None:
         dfm = dfm[dfm["ber"].astype(int) == int(ber_exact)].reset_index(drop=True)
         print(f"[INFO] Eval manifest filtered to ber_exact={int(ber_exact)} (n={len(dfm)})")
+
+    collect_bits = _eval_bits_enabled(config)
+    cap = _eval_bits_cap(config)
+    bits_true_chunks: List[np.ndarray] = []
+    bits_pred_chunks: List[np.ndarray] = []
+    bits_ber_chunks: List[np.ndarray] = []
+    bits_rows = 0
 
     rows = []
     for idx, r in dfm.iterrows():
@@ -1018,6 +1292,17 @@ def _eval_with_manifest(vae, config: dict, var_label: str, out_dir: str, eval_ma
             "clean_path": clean_path,
         })
         print(f"[INFO] Eval manifest item {idx+1}/{len(dfm)}: BER={ber} rmse={rmse_i:.6f}  noise={os.path.basename(noise_path)}")
+
+        if collect_bits and bits_rows < cap:
+            centers = _compute_centers_for_eval(X, config)
+            yt, yp = _collect_bits_from_arrays(
+                vae, config, var_label, X, Y, A=None, centers=centers, cap=(cap - bits_rows)
+            )
+            if yt.shape[0] > 0:
+                bits_true_chunks.append(yt)
+                bits_pred_chunks.append(yp)
+                bits_ber_chunks.append(np.full((yt.shape[0],), ber, dtype=np.int16))
+                bits_rows += int(yt.shape[0])
 
     df = pd.DataFrame(rows)
     ensure_dirs(out_dir)
@@ -1039,9 +1324,26 @@ def _eval_with_manifest(vae, config: dict, var_label: str, out_dir: str, eval_ma
     print(per_ber.to_string(index=False))
     print()
 
+    if collect_bits and bits_true_chunks:
+        y_true_bits = np.concatenate(bits_true_chunks, axis=0)
+        y_pred_probs = np.concatenate(bits_pred_chunks, axis=0)
+        ber_vec = np.concatenate(bits_ber_chunks, axis=0)
+        meta = {
+            "source": "eval_manifest",
+            "eval_manifest_path": os.path.abspath(eval_manifest_path),
+            "variant": str(var_label),
+            "cap_rows": int(cap),
+            "rows_saved": int(y_true_bits.shape[0]),
+            "pred_dtype": str(y_pred_probs.dtype),
+        }
+        _save_eval_bits_npz(out_dir, y_true_bits, y_pred_probs, ber_vec, meta)
+
     rmse_overall = float(np.sqrt(np.nanmean(np.square(df["rmse"].values.astype(np.float64))))) if len(df) else float("nan")
     return rmse_overall
 
+# ----------------------------------------------------------------------
+# Stratified evaluation
+# ----------------------------------------------------------------------
 def _eval_stratified_sample(
     vae,
     config: dict,
@@ -1071,6 +1373,13 @@ def _eval_stratified_sample(
     print(f"[INFO] Stratified evaluation: n_per_ber={int(n_per_ber)}, seed={seed}")
     for ber in sorted(sampled_files.keys()):
         print(f"[INFO]   BER{ber:2d}: {len(sampled_files[ber])} files")
+
+    collect_bits = _eval_bits_enabled(config)
+    cap = _eval_bits_cap(config)
+    bits_true_chunks: List[np.ndarray] = []
+    bits_pred_chunks: List[np.ndarray] = []
+    bits_ber_chunks: List[np.ndarray] = []
+    bits_rows = 0
 
     rows = []
     total_files = sum(len(files) for files in sampled_files.values())
@@ -1103,6 +1412,18 @@ def _eval_stratified_sample(
                 })
 
                 print(f"[INFO] [{file_idx}/{total_files}] BER{ber:2d} RMSE={rmse_i:.6f}  {os.path.basename(noise_path)}")
+
+                if collect_bits and bits_rows < cap:
+                    centers = _compute_centers_for_eval(X, config)
+                    yt, yp = _collect_bits_from_arrays(
+                        vae, config, var_label, X, Y, A=None, centers=centers, cap=(cap - bits_rows)
+                    )
+                    if yt.shape[0] > 0:
+                        bits_true_chunks.append(yt)
+                        bits_pred_chunks.append(yp)
+                        bits_ber_chunks.append(np.full((yt.shape[0],), int(ber), dtype=np.int16))
+                        bits_rows += int(yt.shape[0])
+
             except Exception as e:
                 print(f"[WARN] Error evaluating {os.path.basename(noise_path)}: {e}")
                 continue
@@ -1131,6 +1452,22 @@ def _eval_stratified_sample(
     print("\n[STATS] Per-BER RMSE")
     print(per_ber.to_string(index=False))
     print()
+
+    if collect_bits and bits_true_chunks:
+        y_true_bits = np.concatenate(bits_true_chunks, axis=0)
+        y_pred_probs = np.concatenate(bits_pred_chunks, axis=0)
+        ber_vec = np.concatenate(bits_ber_chunks, axis=0)
+        meta = {
+            "source": "eval_stratified",
+            "noise_dir": os.path.abspath(noise_dir),
+            "clean_dir": os.path.abspath(clean_dir),
+            "n_per_ber": int(n_per_ber),
+            "variant": str(var_label),
+            "cap_rows": int(cap),
+            "rows_saved": int(y_true_bits.shape[0]),
+            "pred_dtype": str(y_pred_probs.dtype),
+        }
+        _save_eval_bits_npz(out_dir, y_true_bits, y_pred_probs, ber_vec, meta)
 
     rmse_overall = float(np.sqrt(np.nanmean(np.square(df["rmse"].values.astype(np.float64)))))
     return rmse_overall
@@ -1189,6 +1526,67 @@ def _inject_soft_value_normalization_metadata(config: dict):
     config["loss"] = loss
 
 # ----------------------------------------------------------------------
+# NEW: MDN auto-loss helper
+# ----------------------------------------------------------------------
+def _maybe_enable_mdn_nll(config: dict):
+    """
+    If decoder looks like an MDN/MoE decoder and user didn't explicitly set recon_type,
+    default to the true mixture NLL path.
+    """
+    dec = config.get("decoder", {}) or {}
+    dec_type = str(dec.get("type", "")).lower().strip()
+
+    loss = config.setdefault("loss", {}) or {}
+    rt = str(loss.get("recon_type", "")).lower().strip()
+
+    if ("mdn" in dec_type) and (rt == "" or rt == "bce" or rt == "mse"):
+        # Only auto-set if missing or obviously non-MDN defaults.
+        loss["recon_type"] = "mdn_moe_nll"
+        config["loss"] = loss
+        print("[INFO] MDN decoder detected -> setting loss.recon_type='mdn_moe_nll' (auto).")
+
+# ----------------------------------------------------------------------
+# NEW: warm-build helper (best-effort)
+# ----------------------------------------------------------------------
+def _warm_build_best_effort(vae, X_tr: np.ndarray, A_tr: Optional[np.ndarray]):
+    """
+    Best-effort to build the Keras graph/weights before callbacks save weights.
+    Tries vae(...) first, then falls back to encoder/decoder calls.
+    """
+    try:
+        if X_tr is None or len(X_tr) == 0:
+            return
+        x0 = X_tr[:1]
+        if A_tr is None:
+            try:
+                _ = vae(x0, training=False)
+                return
+            except Exception:
+                pass
+        else:
+            a0 = A_tr[:1]
+            try:
+                _ = vae((x0, a0), training=False)
+                return
+            except Exception:
+                pass
+
+        try:
+            feed0 = _make_encoder_feed(vae.encoder, x0, (A_tr[:1] if A_tr is not None else None))
+            enc_out = vae.encoder(feed0, training=False)
+            if isinstance(enc_out, dict) and "z" in enc_out:
+                z = enc_out["z"]
+            elif isinstance(enc_out, (list, tuple)):
+                z = enc_out[-1]
+            else:
+                z = enc_out
+            _ = vae.decoder(tf.convert_to_tensor(z), training=False)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+# ----------------------------------------------------------------------
 # Training
 # ----------------------------------------------------------------------
 def train_one(config: dict, out_dir: str):
@@ -1210,6 +1608,14 @@ def train_one(config: dict, out_dir: str):
             print(f"[WARN] Mixed precision enable failed: {e}")
 
     _inject_soft_value_normalization_metadata(config)
+
+    # Defaults for posterior export (safe)
+    config.setdefault("eval_save_bits_npz", False)
+    config.setdefault("eval_bits_cap", 200000)
+    config.setdefault("eval_bits_dtype", "float16")
+
+    # MDN auto-loss selection (before configuring losses module)
+    _maybe_enable_mdn_nll(config)
 
     _apply_loss_cfg(config)
     _assert_loss_not_label_only(config)
@@ -1258,6 +1664,8 @@ def train_one(config: dict, out_dir: str):
     vae = build_vae(config)
     _inject_loss_cfg_into_model_best_effort(vae, config)
 
+    # Re-apply after model build (in case builder mutates loss cfg)
+    _maybe_enable_mdn_nll(config)
     _apply_loss_cfg(config)
     _assert_loss_not_label_only(config)
 
@@ -1269,11 +1677,8 @@ def train_one(config: dict, out_dir: str):
     )
     print("[INFO] VAE compiled.")
 
-    try:
-        feed0 = _make_encoder_feed(vae.encoder, X_tr[:1], A_tr[:1] if A_tr is not None else None)
-        _ = vae.encoder(feed0, training=False)
-    except Exception:
-        pass
+    # Warm-build before fit so weight checkpointing is robust.
+    _warm_build_best_effort(vae, X_tr, A_tr)
 
     _maybe_curriculum_warmup(vae, config, var)
 
@@ -1283,7 +1688,6 @@ def train_one(config: dict, out_dir: str):
     ds_tr = _make_tf_dataset(X_tr, Y_tr, A_tr, batch=bs, shuffle=True)
     ds_val = _make_tf_dataset(X_val, Y_val, A_val, batch=bs, shuffle=False)
 
-    # Curriculum flags
     _cur = config.get("train_curriculum", {})
     if isinstance(_cur, bool):
         _cur = {"enabled": bool(_cur)}
@@ -1295,11 +1699,11 @@ def train_one(config: dict, out_dir: str):
     per_epoch_cur = bool(_cur.get("enabled", False)) and bool(_cur.get("per_epoch", False))
 
     history = None
+    best_w_path = None
 
     if per_epoch_cur:
         print("[INFO] Using per-epoch curriculum (dataset may change every epoch).")
 
-        # Manual early-stop / lr-plateau settings (because callbacks don't persist across separate fit() calls)
         es_cfg = config.get("early_stop", {}) or {}
         lp_cfg = config.get("lr_plateau", {}) or {}
         es_enabled = bool(es_cfg.get("enabled", True))
@@ -1309,7 +1713,6 @@ def train_one(config: dict, out_dir: str):
         lp_patience = int(lp_cfg.get("patience", 1))
         lp_min_lr = float(lp_cfg.get("min_lr", 1e-6))
 
-        # best checkpoint paths
         ckpt_dir = os.path.join(out_dir, "ckpt")
         ensure_dirs(ckpt_dir)
         best_enc_w = os.path.join(ckpt_dir, "best_encoder.weights.h5")
@@ -1347,7 +1750,6 @@ def train_one(config: dict, out_dir: str):
                 (Xe, Ye), _ = _maybe_pack_superwindows(Xe, Ye, input_shape=(config["_rf0"], 32), config=config, variant=var)
                 Ae = _maybe_build_adjacency_batch(config, Xe) if any(tag in var for tag in ("cnn_gnn", "gnn")) else None
 
-                # split
                 n_e = int(Xe.shape[0])
                 if n_e <= 1:
                     n_tr_e, n_val_e = n_e, 0
@@ -1364,7 +1766,6 @@ def train_one(config: dict, out_dir: str):
 
                 history = vae.fit(ds_tr_e, validation_data=ds_val_e, epochs=1, verbose=0)
 
-                # manual monitor
                 val_loss = None
                 try:
                     val_loss = float(history.history.get("val_loss", [None])[-1])
@@ -1391,7 +1792,6 @@ def train_one(config: dict, out_dir: str):
                     bad_lp += 1
                     print(f"[CURRICULUM] val_loss={val_loss:.6f}  best={best_val:.6f}  bad_es={bad_es} bad_lp={bad_lp}")
 
-                # LR plateau
                 if lp_enabled and bad_lp >= max(1, lp_patience):
                     try:
                         lr = float(keras.backend.get_value(vae.optimizer.learning_rate))
@@ -1402,12 +1802,10 @@ def train_one(config: dict, out_dir: str):
                         print(f"[WARN] LR plateau adjust failed: {e}")
                     bad_lp = 0
 
-                # Early stop
                 if es_enabled and bad_es >= max(1, es_patience):
                     print(f"[CURRICULUM] EarlyStopping triggered (patience={es_patience}).")
                     break
 
-            # If we saved best weights, restore them
             if os.path.isfile(best_enc_w) and os.path.isfile(best_dec_w):
                 try:
                     vae.encoder.load_weights(best_enc_w)
@@ -1445,9 +1843,16 @@ def train_one(config: dict, out_dir: str):
                 history = vae.fit(ds_tr_e, validation_data=ds_val_e, epochs=1, verbose=0)
 
     else:
-        # NORMAL TRAINING PATH (standard callbacks)
-        cbs = _make_callbacks(out_dir, config)
+        cbs, best_w_path = _make_callbacks(out_dir, config)
         history = vae.fit(ds_tr, validation_data=ds_val, epochs=epochs, callbacks=cbs, verbose=1)
+
+        # IMPORTANT FIX: explicitly reload best weights before evaluation.
+        if best_w_path and os.path.isfile(best_w_path):
+            try:
+                vae.load_weights(best_w_path)
+                print(f"[INFO] Restored best checkpoint weights: {best_w_path}")
+            except Exception as e:
+                print(f"[WARN] Failed to load best checkpoint weights ({best_w_path}): {e}")
 
     # ------------------------------------------------------------------
     # Save model
@@ -1521,6 +1926,14 @@ def main():
     parser.add_argument("--eval_manifest", type=str, default=None,
                         help="Path to evaluation manifest CSV (overrides stratified sampling)")
 
+    # Posterior export knobs (optional)
+    parser.add_argument("--eval_save_bits_npz", action="store_true", default=False,
+                        help="Export eval_bits.npz with y_true_bits + y_pred_probs for exp0 metrics.")
+    parser.add_argument("--eval_bits_cap", type=int, default=None,
+                        help="Max rows to save into eval_bits.npz (row=one 32-bit vector).")
+    parser.add_argument("--eval_bits_dtype", type=str, default=None,
+                        help="Storage dtype for y_pred_probs in eval_bits.npz: float16|float32")
+
     args = parser.parse_args()
 
     cfg_path = args.config
@@ -1569,8 +1982,9 @@ def main():
     if args.noise_dir is not None:
         d = cfg.setdefault("data", {})
         d["noise_dir"] = args.noise_dir
-        d.setdefault("train_noise_dir", args.noise_dir)
-        d.setdefault("test_noise_dir", args.noise_dir)
+        # make explicit for clarity (override both)
+        d["train_noise_dir"] = args.noise_dir
+        d["test_noise_dir"] = args.noise_dir
 
     if args.use_mixed_precision:
         cfg["use_mixed_precision"] = True
@@ -1589,6 +2003,14 @@ def main():
     if "data" in cfg and "clean_dir" in cfg["data"]:
         cfg["data"]["clean_dir"] = _canonical_clean_dir(cfg["data"]["clean_dir"])
 
+    # Posterior export flags
+    if args.eval_save_bits_npz:
+        cfg["eval_save_bits_npz"] = True
+    if args.eval_bits_cap is not None:
+        cfg["eval_bits_cap"] = int(args.eval_bits_cap)
+    if args.eval_bits_dtype is not None:
+        cfg["eval_bits_dtype"] = str(args.eval_bits_dtype)
+
     # AoO superwindow config
     if args.ao_k is not None:
         ao_k = int(args.ao_k)
@@ -1605,6 +2027,7 @@ def main():
     else:
         cfg["_run_name"] = cfg["model_type"]
 
+    # FIX: exp1_run_gnn_encoders expects --run_name support
     if args.run_name is not None and str(args.run_name).strip():
         cfg["_run_name"] = str(args.run_name).strip()
 

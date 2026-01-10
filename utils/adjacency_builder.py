@@ -41,6 +41,15 @@ class AdjacencyConfig:
         Word mode: if >0, add identity persistence (i->i) with this extra weight each step.
                  (There are no separate “bucket” nodes in word mode.)
 
+    wordnode_coupling_mode (Word mode only):
+        - "none":               diagonal-only (legacy behavior)
+        - "changed_to_changed": only changed nodes send to changed nodes (off-diagonal)
+        - "all_to_changed":     all nodes send to changed nodes (off-diagonal)
+
+    wordnode_coupling_alpha (Word mode only):
+        Total off-diagonal mass *per changed target node* to distribute across allowed sources.
+        The mass is evenly split across allowed sources (excluding self).
+
     dtype:
         Output dtype for adjacency matrices.
 
@@ -50,6 +59,10 @@ class AdjacencyConfig:
     bit_order: str = "msb_first"
     add_identity_for_unchanged: bool = True
     bucket_persistence: float = 1.0
+    # --- NEW (word-node coupling) ---
+    wordnode_coupling_mode: str = "changed_to_changed"
+    wordnode_coupling_alpha: float = 0.1
+    # -------------------------------
     dtype: np.dtype = np.float32
     eps: float = 1e-12
 
@@ -371,11 +384,22 @@ def build_wordnode_adjacency(
     Output:
       - (B,T-1,N,N)
 
-    Rule:
-      - identity edge i->i if unchanged (optional)
-      - if changed, connect i_{t-1} -> i_t with weight 1.0 (always)
-      - bucket_persistence (>0) adds cfg.bucket_persistence to i->i every step
-        (acts like “temporal persistence” since we don’t have extra bucket nodes)
+    Base rule (always):
+      - start with identity edges i->i = 1.0 each step
+
+    Optional boosts:
+      - if cfg.add_identity_for_unchanged: unchanged words get +1.0 on diagonal
+      - if cfg.bucket_persistence > 0: diagonal gets +bucket_persistence each step
+
+    Optional coupling (NEW; makes it a real graph, not just per-node scaling):
+      cfg.wordnode_coupling_mode:
+        - "none":               no off-diagonal edges
+        - "changed_to_changed": changed nodes send to changed nodes (excluding self)
+        - "all_to_changed":     all nodes send to changed nodes (excluding self)
+
+      cfg.wordnode_coupling_alpha:
+        For each changed target j, distribute total mass alpha evenly across allowed sources i!=j:
+          A[i, j] += alpha / K   (K = number of allowed sources for that target)
     """
     bw = _ensure_wordnode_view(bits_words)  # (B,T,N,8)
     B, T, N, _ = bw.shape
@@ -387,30 +411,54 @@ def build_wordnode_adjacency(
     # word ints: (B,T,N)
     w = _to_word_ints(bw, order=cfg.bit_order)
 
+    mode = (cfg.wordnode_coupling_mode or "none").lower().strip()
+    alpha = float(cfg.wordnode_coupling_alpha)
+
     for b in range(B):
         for t in range(T - 1):
             prev = w[b, t]     # (N,)
             curr = w[b, t + 1] # (N,)
             same = (prev == curr)
+            changed = ~same
 
             A = out[b, t]
 
-            # Always allow self-transition (stability), so encoder has a sane base adjacency
-            # (even if add_identity_for_unchanged=False, we still keep a minimal self edge)
+            # Base identity
             np.fill_diagonal(A, 1.0)
 
+            # Optional unchanged boost
             if cfg.add_identity_for_unchanged:
-                # unchanged gets an extra boost
-                for i in np.where(same)[0]:
-                    A[i, i] += 1.0
+                idx = np.where(same)[0]
+                if idx.size:
+                    A[idx, idx] += 1.0
 
-            # For changed words, keep i->i as 1.0 (already set). Optionally you can
-            # add extra cross-word coupling here later; we keep it conservative.
-
+            # Optional persistence boost (diagonal)
             if cfg.bucket_persistence > 0:
-                # persistence boost on diagonal
-                for i in range(N):
-                    A[i, i] += cfg.bucket_persistence
+                np.fill_diagonal(A, np.diag(A) + cfg.bucket_persistence)
+
+            # Optional off-diagonal coupling (the important part)
+            if alpha > 0 and mode != "none" and N > 1:
+                tgt_idx = np.where(changed)[0]
+                if tgt_idx.size:
+                    if mode == "all_to_changed":
+                        src_all = np.arange(N)
+                        for j in tgt_idx:
+                            src = src_all[src_all != j]
+                            K = int(src.size)
+                            if K > 0:
+                                A[src, j] += (alpha / K)
+                    elif mode == "changed_to_changed":
+                        src_changed = np.where(changed)[0]
+                        for j in tgt_idx:
+                            src = src_changed[src_changed != j]
+                            K = int(src.size)
+                            if K > 0:
+                                A[src, j] += (alpha / K)
+                    else:
+                        raise ValueError(
+                            f"Unknown wordnode_coupling_mode '{cfg.wordnode_coupling_mode}'. "
+                            f"Expected 'none', 'changed_to_changed', or 'all_to_changed'."
+                        )
 
     return out
 

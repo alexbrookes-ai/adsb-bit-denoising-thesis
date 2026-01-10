@@ -11,6 +11,10 @@
 # - Apply per-run loss config via training.losses.configure_loss(config['loss'])
 #   (global module config used by training/losses.py reconstruction_loss).
 # - Do NOT require separate YAMLs per loss; exp0 injects config['loss'] per run.
+#
+# NEW (MDN decoder plumbing, backwards compatible):
+# - Pass full config into build_decoder(..., config=config) so decoder can
+#   optionally switch to mdn_moe while default remains the original MLP.
 # ----------------------------------------------------------------------
 
 from __future__ import annotations
@@ -74,6 +78,10 @@ def build_vae(config: Dict[str, Any]) -> VAE:
       - latent_dim (int) optional
       - beta (float) optional
       - loss (dict) optional: recon_type, soft_value_lambda, huber_delta, ...
+      - decoder (dict) optional:
+          type: "mlp" (default) | "mdn_moe"
+          n_components: int (for mdn_moe)
+          hidden / dropout / l2 / temperature (optional knobs)
     """
     if not isinstance(config, dict):
         raise TypeError(f"build_vae expects config dict; got {type(config)}")
@@ -113,7 +121,8 @@ def build_vae(config: Dict[str, Any]) -> VAE:
     # ---------------------------
     # Decoder
     # ---------------------------
-    decoder = build_decoder(output_shape=input_shape, latent_dim=latent_dim)
+    # NEW: pass config for optional MDN/MoE decoder; default remains MLP.
+    decoder = build_decoder(output_shape=input_shape, latent_dim=latent_dim, config=config)
 
     # ---------------------------
     # VAE wrapper

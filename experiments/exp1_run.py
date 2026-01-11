@@ -1215,11 +1215,11 @@ def _collect_bits_from_arrays(
         z = _normalize_latent(z, centers)
         decoder_out = decoder(z, training=False)
 
-        # Handle MDN decoder outputs
-        if isinstance(decoder_out, (list, tuple)) and len(decoder_out) == 3:
-            y_hat = decoder_out[0]  # Extract reconstruction bits
-        else:
-            y_hat = decoder_out  # Standard decoder
+        # # Handle MDN decoder outputs
+        # if isinstance(decoder_out, (list, tuple)) and len(decoder_out) == 3:
+        #     y_hat = decoder_out[0]  # Extract reconstruction bits
+        # else:
+        #     y_hat = decoder_out  # Standard decoder
 
         # --- FIX: Handle MDN decoder outputs ---
         if isinstance(decoder_out, (list, tuple)) and len(decoder_out) == 3:

@@ -178,6 +178,13 @@ def _normalize_loader_return(ret: Any) -> Tuple[np.ndarray, np.ndarray, Any]:
 # ---------------------------------------------------------------------
 # Decode helpers
 # ---------------------------------------------------------------------
+def _sanitize_floats(a: np.ndarray) -> np.ndarray:
+    """
+    Replace NaN/Inf with 0.0 so metrics don't become NaN and pandas 'count' stays correct.
+    """
+    a = np.asarray(a, dtype=np.float64)
+    return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0, copy=False)
+
 def bits_windows_to_float_series(X_bits: np.ndarray) -> np.ndarray:
     """
     (N,T,32) -> (N,T) floats using repo tensor_to_float.
@@ -189,7 +196,9 @@ def bits_windows_to_float_series(X_bits: np.ndarray) -> np.ndarray:
     N, T, _ = X_bits.shape
     flat = X_bits.reshape(-1, 32)
     f = np.asarray(tensor_to_float(tf.convert_to_tensor(flat))).reshape(N, T)
-    return f.astype(np.float64, copy=False)
+    f = _sanitize_floats(f)
+    return f
+
 
 
 def decode_centers_from_bits(X_bits: np.ndarray, centers: List[int]) -> np.ndarray:
@@ -204,12 +213,14 @@ def decode_centers_from_bits(X_bits: np.ndarray, centers: List[int]) -> np.ndarr
             raise ValueError(f"center {c} out of range [0,{T-1}]")
     gathered = X_bits[:, centers, :].reshape(-1, 32)
     f = np.asarray(tensor_to_float(tf.convert_to_tensor(gathered))).reshape(N, len(centers))
-    return f.astype(np.float64, copy=False)
+    f = _sanitize_floats(f)
+    return f
+
 
 
 def rmse(pred: np.ndarray, true: np.ndarray) -> float:
-    pred = np.asarray(pred, dtype=np.float64)
-    true = np.asarray(true, dtype=np.float64)
+    pred = _sanitize_floats(pred)
+    true = _sanitize_floats(true)
     if pred.shape != true.shape:
         raise ValueError(f"RMSE shape mismatch: pred {pred.shape} vs true {true.shape}")
     d = pred - true
@@ -396,6 +407,7 @@ def kalman_rts_positions(z: np.ndarray, params: Kalman1DParams) -> np.ndarray:
 
 def predict_kf_from_bits(X_bits: np.ndarray, centers: List[int], params: Kalman1DParams) -> np.ndarray:
     z = bits_windows_to_float_series(X_bits)
+    z = _sanitize_floats(z)
     x = kalman_forward_positions(z, params)
     centers = [int(c) for c in centers]
     return x[:, centers]
@@ -403,9 +415,11 @@ def predict_kf_from_bits(X_bits: np.ndarray, centers: List[int], params: Kalman1
 
 def predict_rts_from_bits(X_bits: np.ndarray, centers: List[int], params: Kalman1DParams) -> np.ndarray:
     z = bits_windows_to_float_series(X_bits)
+    z = _sanitize_floats(z)
     x = kalman_rts_positions(z, params)
     centers = [int(c) for c in centers]
     return x[:, centers]
+
 
 
 # ---------------------------------------------------------------------

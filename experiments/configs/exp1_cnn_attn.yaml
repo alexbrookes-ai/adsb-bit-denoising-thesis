@@ -29,3 +29,12 @@ lr_plateau:
   factor: 0.5
   patience: 1
   min_lr: 1.0e-5
+
+paths:
+  out_root: results/exp1
+
+data:
+  clean_dir: data/datasets/lla_u32_v1
+  train_noise_dir: data/Train_Validation
+  test_noise_dir: data/Test
+  noise_dir: data/Train_Validation

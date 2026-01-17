@@ -102,14 +102,13 @@ _RECON_TYPE_TO_ID = {
     "bce_ieee_weighted_validfloat": 6,
     "mdn_moe_nll": 7,
 }
-_RECON_ID = tf.Variable(_RECON_TYPE_TO_ID["bce"], dtype=tf.int32, trainable=False, name="recon_type_id")
+
+# IMPORTANT: python int (NOT tf.Variable) to avoid CPU/GPU/XLA resource handle issues
+_RECON_ID_PY = int(_RECON_TYPE_TO_ID["bce"])
 
 
 def recon_type_id() -> int:
-    try:
-        return int(_RECON_ID.numpy())
-    except Exception:
-        return -1
+    return int(_RECON_ID_PY)
 
 
 # ---------------------------------------------------------------------
@@ -180,12 +179,12 @@ def configure_loss(cfg: dict):
         else:
             _LOSS_CFG[k] = v
 
+    global _RECON_ID_PY
     try:
         mode = str(_LOSS_CFG.get("recon_type", "bce")).lower().strip()
-        rid = int(_RECON_TYPE_TO_ID.get(mode, _RECON_TYPE_TO_ID["bce"]))
-        _RECON_ID.assign(rid)
+        _RECON_ID_PY = int(_RECON_TYPE_TO_ID.get(mode, _RECON_TYPE_TO_ID["bce"]))
     except Exception:
-        pass
+        _RECON_ID_PY = int(_RECON_TYPE_TO_ID["bce"])
 
     try:
         _IEEE_W_VAR.assign(_recompute_ieee_weight_vec_from_cfg())
@@ -536,7 +535,7 @@ def reconstruction_loss(y_true, y_pred):
     base_scope = str(_LOSS_CFG.get("loss_scope", _LOSS_CFG.get("soft_value_scope", "all"))).lower()
     base_k = int(_LOSS_CFG.get("center_k", _LOSS_CFG.get("soft_value_center_k", 0)) or 0)
 
-    rid = ops.cast(_RECON_ID.read_value(), tf.int32)
+    rid = tf.constant(int(_RECON_ID_PY), dtype=tf.int32)
 
     def _loss_bce():
         per_elem = _bce_per_bit(y_true, y_pred)

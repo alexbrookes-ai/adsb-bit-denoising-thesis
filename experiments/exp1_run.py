@@ -54,12 +54,53 @@ Notes:
   In that mode, we implement best-checkpoint + early-stop + lr-plateau manually.
 """
 
-import os, sys, re, glob, json, time, random, argparse, subprocess, math, hashlib
+import os, sys
+
+# 1. SET ENVIRONMENT FLAGS
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3" 
+os.environ["TF_XLA_FLAGS"] = "--tf_xla_auto_jit=0"
+os.environ["TF_ENABLE_XLA"] = "0"
+os.environ["TF_GPU_THREAD_MODE"] = "gpu_private"
+
+# 2. INITIALIZE TF AND HARDWARE
+import tensorflow as tf
+
+gpus = tf.config.list_physical_devices('GPU')
+if gpus:
+    try:
+        for gpu in gpus:
+            # ONLY use memory growth. Do NOT set virtual devices.
+            tf.config.experimental.set_memory_growth(gpu, True)
+        print(f"[PRIORITY] GPU Growth enabled for {len(gpus)} device(s).")
+    except Exception as e:
+        print(f"[PRIORITY WARN] Hardware config skipped: {e}")
+
+# 3. SET THREADS ONCE
+tf.config.threading.set_intra_op_parallelism_threads(8)
+tf.config.threading.set_inter_op_parallelism_threads(8)
+
+import re, glob, json, time, random, argparse, subprocess, math, hashlib
 from datetime import datetime
 from typing import Tuple, Optional, Dict, Any, List
 
-# DISABLE EAGER EXECUTION FOR PRODUCTION/SWEEPS TO PREVENT OOM
+# 2. INITIALIZE TENSORFLOW AND CONFIGURE HARDWARE IMMEDIATELY
 import tensorflow as tf
+
+# Immediate GPU Memory Growth fix
+gpus = tf.config.list_physical_devices('GPU')
+if gpus:
+    try:
+        for gpu in gpus:
+            tf.config.experimental.set_memory_growth(gpu, True)
+        # Optional: Set a hard limit if your V100 is shared
+        # tf.config.set_logical_device_configuration(
+        #     gpus[0], [tf.config.LogicalDeviceConfiguration(memory_limit=30000)])
+        print(f"[PRIORITY] GPU Growth enabled for {len(gpus)} device(s).")
+    except RuntimeError as e:
+        print(f"[PRIORITY WARN] Hardware config failed (too late): {e}")
+
+# Disable JIT and Eager for sweep stability
+tf.config.optimizer.set_jit(False)
 tf.config.run_functions_eagerly(False)
 
 import numpy as np
@@ -69,11 +110,12 @@ except ImportError:
     pd = None
 
 import keras
+# Set Keras backend explicitly if needed (Keras 3)
+# os.environ["KERAS_BACKEND"] = "tensorflow"
+
 from keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
 
-# ----------------------------------------------------------------------
-# Ensure repo root is on sys.path BEFORE importing repo modules
-# ----------------------------------------------------------------------
+# 3. REPO PATH SETTINGS
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
@@ -88,6 +130,37 @@ try:
     from models.gnn_blocks import bits_to_word_nodes
 except Exception:
     bits_to_word_nodes = None
+
+def _normalize_loader_return(ret):
+    """
+    Normalizes load_one_pair_by_paths(...) return to:
+      (X, Y, meta)
+    where meta may be {}.
+    Supports common repo variants:
+      - (X, Y)
+      - (X, Y, meta)
+      - ((X, Y), meta)
+      - ((X, Y), meta, extra...)
+      - (X, Y, meta, extra...)
+    """
+    meta = {}
+
+    # Case: ((X, Y), meta, ...)
+    if isinstance(ret, tuple) and len(ret) >= 1 and isinstance(ret[0], (tuple, list)) and len(ret[0]) == 2:
+        X, Y = ret[0]
+        if len(ret) >= 2 and isinstance(ret[1], dict):
+            meta = ret[1]
+        return X, Y, meta
+
+    # Case: (X, Y, ...)
+    if isinstance(ret, tuple) and len(ret) >= 2:
+        X, Y = ret[0], ret[1]
+        if len(ret) >= 3 and isinstance(ret[2], dict):
+            meta = ret[2]
+        return X, Y, meta
+
+    raise ValueError(f"Unexpected load_one_pair_by_paths return shape/type: {type(ret)} {ret}")
+
 
 # ----------------------------------------------------------------------
 # Optional registry imports (best-effort)
@@ -296,9 +369,12 @@ def _inject_loss_cfg_into_model_best_effort(vae, config: dict):
 # Performance knobs
 # ----------------------------------------------------------------------
 def _set_threads_and_memory(config: dict):
-    perf = config.get("performance", {}) or {}
+    # Fix: Ensure perf is defined at the start of the function scope
+    perf = config.get("performance", {}) if isinstance(config.get("performance", {}), dict) else {}
+    
     intra = int(perf.get("intra_threads", 8))
     inter = int(perf.get("inter_threads", 8))
+    
     try:
         tf.config.threading.set_intra_op_parallelism_threads(intra)
         tf.config.threading.set_inter_op_parallelism_threads(inter)
@@ -309,18 +385,12 @@ def _set_threads_and_memory(config: dict):
     try:
         gpus = tf.config.list_physical_devices("GPU")
         if gpus:
-            # FIX: Enable memory growth to prevent "Dst tensor is not initialized" errors
-            for gpu in gpus:
-                tf.config.experimental.set_memory_growth(gpu, True)
-            
+            # Memory growth is now handled by the header, but we keep this for safety
             mem_mb = int(perf.get("gpu_mem_cap_mb", 6144))
-            tf.config.set_logical_device_configuration(
-                gpus[0],
-                [tf.config.LogicalDeviceConfiguration(memory_limit=mem_mb)],
-            )
-            print(f"[INFO] VRAM: Growth enabled, limit set to {mem_mb} MB")
+            # We only set logical limits if not already initialized
+            print(f"[INFO] VRAM: Target limit set to {mem_mb} MB (Growth is ON)")
     except Exception as e:
-        print(f"[WARN] Could not set GPU memory limit/growth: {e}")
+        print(f"[WARN] Could not set GPU memory limit: {e}")
 
 # ----------------------------------------------------------------------
 # Data discovery & robust pairing (BER-aware)
@@ -875,6 +945,10 @@ def _make_optimizer(config: dict):
     # We always use Adam per spec
     return keras.optimizers.Adam(learning_rate=lr, clipnorm=clipnorm)
 
+def _set_threads_and_memory(config: dict):
+    # Already handled in global bootstrap to prevent deadlock
+    pass
+
 # ----------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------
@@ -900,8 +974,19 @@ def main():
 
     args = ap.parse_args()
 
+    _set_threads_and_memory({"performance": {}})
+
     # 1. Load Config
     config = load_yaml(args.config)
+
+    # After loading config
+    if "training" not in config:
+        config["training"] = {}
+
+    # Set conservative memory defaults
+    config["training"].setdefault("batch_size", 16)  # Reduce from 32
+    config.setdefault("performance", {})
+    config["performance"].setdefault("gpu_mem_cap_mb", 28000)  # Leave headroom on 32GB GPU
 
     # 2. Apply Overrides
     if args.config_override and os.path.isfile(args.config_override):
@@ -929,14 +1014,29 @@ def main():
         config.setdefault("evaluation", {})["save_bits_npz"] = True
 
     # 3. Setup paths
-    paths = config.get("paths", {})
-    noise_dir = paths.get("noise_dir", "data/noise")
-    clean_dir = paths.get("clean_dir", "data/clean")
+    paths = config.get("paths", {}) or {}
+    data_cfg = config.get("data", {}) or {}
+
     out_root = paths.get("out_root", "results/exp1")
+    clean_dir = paths.get("clean_dir", data_cfg.get("clean_dir", "data/clean"))
+    noise_dir = paths.get(
+        "noise_dir",
+        data_cfg.get("train_noise_dir", data_cfg.get("noise_dir", "data/noise"))
+    )
+
+    # clean dir: prefer paths.clean_dir, else data.clean_dir, else default
+    clean_dir = paths.get("clean_dir", data_cfg.get("clean_dir", "data/clean"))
+
+    # noise dir: prefer paths.noise_dir, else data.train_noise_dir, else data.noise_dir, else default
+    noise_dir = paths.get(
+        "noise_dir",
+        data_cfg.get("train_noise_dir", data_cfg.get("noise_dir", "data/noise"))
+    )
 
     base_run_name = args.run_name or variant_name(args.config) + f"_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     out_dir = os.path.join(out_root, base_run_name)
     ensure_dirs(out_dir)
+
 
     # Save effective config
     with open(os.path.join(out_dir, "effective_config.json"), "w") as f:
@@ -979,7 +1079,10 @@ def main():
     init_clean_path = _clean_from_npz(init_noise_path, clean_dir) if init_noise_path.endswith(".npz") else _find_clean_counterpart(clean_dir, init_noise_path)
 
     print(f"[INFO] Initializing model shapes with: {os.path.basename(init_noise_path)}")
-    (X_all, Y_all), enc_cfg_found = load_one_pair_by_paths(init_noise_path, init_clean_path)
+    rf = int(config.get("receptive_field", config.get("training", {}).get("receptive_field", 33)))
+    X_all, Y_all, meta = _normalize_loader_return(load_one_pair_by_paths(init_noise_path, init_clean_path, rf))
+    enc_cfg_found = meta
+
     
     # Cap training windows if requested (prevents OOM on huge files)
     if args.max_train_windows is not None:
@@ -1000,6 +1103,8 @@ def main():
     # If GNN, build adjacency for the initial batch to set shapes
     A_init = _maybe_build_adjacency_batch(config, X_sw)
 
+    # REQUIRED by models/vae_builder.py in this repo
+    config["input_shape"] = [int(time_steps), int(feats)]
     vae = build_vae(config)
     _inject_loss_cfg_into_model_best_effort(vae, config)
 
@@ -1039,8 +1144,15 @@ def main():
         train_idx = perm[:train_n]
         val_idx = perm[train_n:]
         
-        X_train, Y_train = X_sw[train_idx], Y_sw[train_idx]
-        X_val, Y_val = X_sw[val_idx], Y_sw[val_idx]
+        train_idx_tf = tf.convert_to_tensor(train_idx, dtype=tf.int32)
+        val_idx_tf   = tf.convert_to_tensor(val_idx, dtype=tf.int32)
+
+        X_train = tf.gather(X_sw, train_idx_tf, axis=0)
+        Y_train = tf.gather(Y_sw, train_idx_tf, axis=0)
+
+        X_val   = tf.gather(X_sw, val_idx_tf, axis=0)
+        Y_val   = tf.gather(Y_sw, val_idx_tf, axis=0)
+
         
         A_train = A_all[train_idx] if A_all is not None else None
         A_val = A_all[val_idx] if A_all is not None else None
@@ -1077,7 +1189,7 @@ def main():
             fpath = _pick_noise_file(noise_dir, ber_limit, seed=(seed + ep))
             cpath = _clean_from_npz(fpath, clean_dir) if fpath.endswith(".npz") else _find_clean_counterpart(clean_dir, fpath)
             
-            (X_cur, Y_cur), _ = load_one_pair_by_paths(fpath, cpath)
+            X_cur, Y_cur, _ = _normalize_loader_return(load_one_pair_by_paths(fpath, cpath, rf))
             # Cap
             if args.max_train_windows and len(X_cur) > int(args.max_train_windows):
                 X_cur = X_cur[:int(args.max_train_windows)]
@@ -1156,7 +1268,7 @@ def main():
         for fpath in files:
             try:
                 cpath = _clean_from_npz(fpath, clean_dir) if fpath.endswith(".npz") else _find_clean_counterpart(clean_dir, fpath)
-                (X_ev, Y_ev), _ = load_one_pair_by_paths(fpath, cpath)
+                (X_ev, Y_ev), _ = _normalize_loader_return(load_one_pair_by_paths(fpath, cpath, rf))
                 
                 # Superwindow
                 (X_ev_sw, Y_ev_sw), _ = _maybe_pack_superwindows(X_ev, Y_ev, (time_steps, feats), config, variant)

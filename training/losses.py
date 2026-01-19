@@ -1,19 +1,11 @@
-from keras import ops
 # training/losses.py
 # ---------------------------------------------------------------------
-# Drop-in (updated 2026-01-10, Fix for KerasTensor/GradientTape mismatch)
+# Drop-in (updated 2026-01-17)
 #
-# Goals:
-# - Graph-safe recon_type selection (no label-only sweeps under tf.function)
-# - Stable BCE / entropy (clip probs), stable warmup, no traced-constant caching
-# - IEEE-weighted BCE via eager module-scope tf.Variable weights (safe under tracing)
-# - Optional posterior-quality regularizers: Brier / Entropy / ValidFloat (NaN/Inf mass)
-# - Scope control: all | center | center_k (time axis only)
-# - NEW: MDN/MoE Bernoulli NLL support (logits-stable, mixture logsumexp)
-#
-# FIXES APPLIED:
-# - Added explicit tf.convert_to_tensor() on returns to satisfy tf.GradientTape
-# - Hardened _maybe_debug_print against symbolic KerasTensors
+# Fixes:
+# 1) Removed duplicate early `from keras import ops` that could trigger earlier backend init.
+# 2) Ensured `reconstruction_loss_mdn` returns a real tf.Tensor via tf.convert_to_tensor
+#    (matches the intent/comments and improves GradientTape compatibility).
 # ---------------------------------------------------------------------
 
 import tensorflow as tf
@@ -508,14 +500,11 @@ def _maybe_debug_print(bce_scalar, sv, lam_eff):
     if not bool(_LOSS_CFG.get("soft_value_debug", False)):
         return
 
-    # Fix: tf.print crashes on KerasTensor (symbolic).
-    # We must explicitly convert to TF tensor to be safe in mix-backend envs.
     try:
         bce_t = tf.convert_to_tensor(bce_scalar)
         sv_t = tf.convert_to_tensor(sv)
         lam_t = tf.convert_to_tensor(lam_eff)
     except Exception:
-        # If conversion fails (e.g. strict symbolic mode), skip printing
         return
 
     every = int(_LOSS_CFG.get("soft_value_debug_every", 200) or 200)
@@ -565,7 +554,6 @@ def reconstruction_loss(y_true, y_pred):
         _maybe_debug_print(bce_scalar, sv, lam_eff)
 
         try:
-            # Fix: read_value=False is safer inside loops/graphs
             _SV_STEP.assign_add(1, read_value=False)
         except Exception:
             pass
@@ -603,17 +591,16 @@ def reconstruction_loss(y_true, y_pred):
         return _loss_bce()
 
     branch_fns = [
-        _loss_bce,                    # 0
-        _loss_mse,                    # 1
-        _loss_soft_value,             # 2
-        _loss_ieee_weighted,          # 3
-        _loss_ieee_weighted_brier,    # 4
-        _loss_ieee_weighted_entropy,  # 5
+        _loss_bce,                       # 0
+        _loss_mse,                       # 1
+        _loss_soft_value,                # 2
+        _loss_ieee_weighted,             # 3
+        _loss_ieee_weighted_brier,       # 4
+        _loss_ieee_weighted_entropy,     # 5
         _loss_ieee_weighted_validfloat,  # 6
-        _loss_mdn_fallback,           # 7
+        _loss_mdn_fallback,              # 7
     ]
     rid_safe = tf.clip_by_value(rid, 0, len(branch_fns) - 1)
-    # Fix: Ensure final output is explicitly a TF Tensor for GradientTape compatibility
     res = tf.switch_case(branch_index=rid_safe, branch_fns=branch_fns, default=_loss_bce)
     return tf.convert_to_tensor(res, dtype="float32")
 
@@ -626,7 +613,6 @@ def reconstruction_loss_mdn(y_true, y_pred, gate_log_pi=None, expert_logits=None
     if gate_log_pi is None or expert_logits is None:
         raise ValueError("reconstruction_loss_mdn requires gate_log_pi and expert_logits (got None).")
 
-    # All operations use ops.* (not tf.*)
     y = ops.cast(y_true, "float32")
     if _rank(y) == 2:
         y = ops.expand_dims(y, axis=1)
@@ -710,9 +696,8 @@ def reconstruction_loss_mdn(y_true, y_pred, gate_log_pi=None, expert_logits=None
     lse = ops.log(ops.sum(ops.exp(log_terms - m), axis=-1)) + ops.squeeze(m, axis=-1)
     nll = -lse
 
-    # Fix: ops.mean returns a KerasTensor when mixed with Keras inputs.
-    # tape.gradient (TF) requires a tf.Tensor. We explicit convert here.
-    return ops.cast(ops.mean(nll), "float32")
+    # Ensure a concrete tf.Tensor for GradientTape in mixed-backend contexts
+    return tf.convert_to_tensor(ops.mean(nll), dtype="float32")
 
 
 # ---------------------------------------------------------------------
@@ -730,7 +715,6 @@ def kl_divergence(z_mean, z_log_var):
 def vae_loss(y_true, y_pred, z_mean, z_log_var, beta: float = 1.0):
     recon = reconstruction_loss(y_true, y_pred)
     kl = kl_divergence(z_mean, z_log_var)
-    # Fix: Ensure output is a TF Tensor
     total = recon + ops.cast(beta, "float32") * kl
     return ops.cast(total, "float32"), recon, kl
 
@@ -739,6 +723,5 @@ def vae_loss_mdn(y_true, y_pred, z_mean, z_log_var, beta: float = 1.0, gate_log_
     """MDN-aware VAE loss using keras.ops throughout"""
     recon = reconstruction_loss_mdn(y_true, y_pred, gate_log_pi=gate_log_pi, expert_logits=expert_logits)
     kl = kl_divergence(z_mean, z_log_var)
-    # Fix: Ensure output is a TF Tensor
     total = recon + ops.cast(beta, "float32") * kl
     return ops.cast(total, "float32"), recon, kl

@@ -2,37 +2,24 @@
 # ----------------------------------------------------------------------
 # VAE builder (repo-native)
 #
-# FIX (loss sweep correctness + repo layout):
-# - Use the actual repo modules:
-#     * models/vae_decoder.py -> build_decoder
-#     * models/encoder_factory.py -> build_encoder_inputs, build_encoder
-#     * models/vae_model.py -> VAE
-#     * models/sampling.py -> Sampling
-# - Apply per-run loss config via training.losses.configure_loss(config['loss'])
-#   (global module config used by training/losses.py reconstruction_loss).
-# - Do NOT require separate YAMLs per loss; exp0 injects config['loss'] per run.
+# DROP-IN (updated 2026-01-17)
 #
-# NEW (MDN decoder plumbing, backwards compatible):
-# - Pass full config into build_decoder(..., config=config) so decoder can
-#   optionally switch to mdn_moe while default remains the original MLP.
+# Key change:
+# - All TensorFlow/Keras-touching imports are now LAZY (inside functions),
+#   so importing this module will NOT initialize TF before setup_environment().
+#
+# Preserves:
+# - Existing build_vae() behavior + loss-config guardrail
+# - Optional MDN/MoE decoder plumbing via build_decoder(..., config=config)
 # ----------------------------------------------------------------------
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, TYPE_CHECKING
 
-from tensorflow import keras
-from tensorflow.keras import layers
-
-from models.vae_decoder import build_decoder
-from models.vae_model import VAE
-from models.sampling import Sampling
-
-# Unified encoder factory (handles cnn / gnn / hybrids ± attention)
-from models.encoder_factory import build_encoder_inputs, build_encoder
-
-# Loss configuration (global, set once per run)
-import training.losses as _losses_mod
+if TYPE_CHECKING:
+    # Type-only import (does not execute at runtime)
+    from models.vae_model import VAE
 
 
 def _maybe_pool_time(x, name: str):
@@ -40,6 +27,9 @@ def _maybe_pool_time(x, name: str):
     If x is (B, T, D) (rank-3), reduce over time to (B, D).
     If x is already (B, D), return as-is.
     """
+    # Lazy import (prevents TF init at module import time)
+    from tensorflow.keras import layers
+
     r = getattr(getattr(x, "shape", None), "rank", None)
     if r == 3:
         return layers.GlobalAveragePooling1D(name=name)(x)
@@ -60,6 +50,9 @@ def _apply_loss_cfg_best_effort(config: Dict[str, Any]) -> None:
         loss_cfg = {}
         config["loss"] = loss_cfg
 
+    # Lazy import (training.losses typically imports TF)
+    import training.losses as _losses_mod
+
     configure = getattr(_losses_mod, "configure_loss", None)
     if callable(configure):
         try:
@@ -68,7 +61,7 @@ def _apply_loss_cfg_best_effort(config: Dict[str, Any]) -> None:
             print(f"[WARN] training.losses.configure_loss(loss_cfg) failed in build_vae: {e}")
 
 
-def build_vae(config: Dict[str, Any]) -> VAE:
+def build_vae(config: Dict[str, Any]) -> "VAE":
     """
     Assemble encoder, decoder, and VAE model from config.
 
@@ -89,6 +82,16 @@ def build_vae(config: Dict[str, Any]) -> VAE:
     # Apply loss config early (guardrail).
     _apply_loss_cfg_best_effort(config)
 
+    # Lazy TF/Keras import (critical)
+    from tensorflow import keras
+    from tensorflow.keras import layers
+
+    # Lazy repo imports (many of these touch TF/Keras)
+    from models.vae_decoder import build_decoder
+    from models.vae_model import VAE
+    from models.sampling import Sampling
+    from models.encoder_factory import build_encoder_inputs, build_encoder
+
     model_type = str(config.get("model_type", "vae"))
     input_shape = tuple(config["input_shape"])  # required by your runner
     latent_dim = int(config.get("latent_dim", 16))
@@ -104,14 +107,14 @@ def build_vae(config: Dict[str, Any]) -> VAE:
     # VAE latent head
     # ---------------------------
     # 1. Force pooling of the encoder features immediately
-    # This collapses (B, 33, D) -> (B, D)
+    # This collapses (B, T, D) -> (B, D)
     pooled_enc = _maybe_pool_time(enc_seq, "enc_seq_pool")
 
     # 2. Project the FLAT features to the latent space
     z_mean = layers.Dense(latent_dim, name="z_mean")(pooled_enc)
     z_log_var = layers.Dense(latent_dim, name="z_log_var")(pooled_enc)
 
-    # 3. Sample - This is now guaranteed to be (Batch, latent_dim)
+    # 3. Sample - guaranteed to be (B, latent_dim)
     z = Sampling(name="z")([z_mean, z_log_var])
 
     encoder_model = keras.Model(
@@ -123,7 +126,7 @@ def build_vae(config: Dict[str, Any]) -> VAE:
     # ---------------------------
     # Decoder
     # ---------------------------
-    # NEW: pass config for optional MDN/MoE decoder; default remains MLP.
+    # Pass config for optional MDN/MoE decoder; default remains MLP.
     decoder = build_decoder(output_shape=input_shape, latent_dim=latent_dim, config=config)
 
     # ---------------------------
@@ -133,6 +136,7 @@ def build_vae(config: Dict[str, Any]) -> VAE:
 
     # Optional sanity print: what does losses.py think is active?
     try:
+        import training.losses as _losses_mod
         if hasattr(_losses_mod, "_LOSS_CFG") and isinstance(_losses_mod._LOSS_CFG, dict):
             print(f"[INFO] build_vae(): losses.py live recon_type={_losses_mod._LOSS_CFG.get('recon_type')}")
     except Exception:

@@ -4,17 +4,22 @@ experiments/exp_evaluation/evaluator.py
 ----------------------------------------------------------------------
 Model evaluation with stratified sampling.
 
-DROP-IN (updated 2026-01-21)
+DROP-IN (updated 2026-01-23)
 
-Fixes:
+Core behavior (NEW):
+- Evaluator ALWAYS computes float-domain RMSE by decoding predicted center bits
+  (or center float) and comparing to decoded clean center float.
+- This makes Exp0's research story consistent: training loss varies (MSE/BCE/weighted BCE),
+  but the evaluation metric is always RMSE.
+
+Fixes retained:
 1) CRITICAL FIX (RMSE path shape bug):
    - Previous RMSE accumulator could convert an entire (T,32) window into a
-     1056-length vector (T*32) and then compare against a 32-length vector,
-     causing: "Dimensions must be equal, but are 1056 and 32".
+     1056-length vector (T*32) and then compare against a 32-length vector.
    - We now ALWAYS center-slice to (B,32) before bits->float conversion.
 
 2) CRITICAL FIX (AoO / Superwindow double-pack during EVAL):
-   - Some pipelines (esp. AoO) already return AoO-packed windows (T = rf * ao_k).
+   - Some pipelines already return AoO-packed windows (T = rf * ao_k).
    - Evaluator previously called SuperwindowPacker again, multiplying T twice.
    - We now use model_expected_T as authoritative and pack at most once.
 
@@ -25,11 +30,8 @@ Outputs:
   - eval_per_file.csv
   - eval_per_ber.csv
 
-Schema:
-  A) BCE + bit_acc:
-     columns include: ber, mean_bce, std_bce, count_bce, mean_acc, std_acc, count_acc
-  B) RMSE:
-     columns include: ber, mean_rmse, std_rmse, n, min, max
+Schema (RMSE):
+  columns include: ber, mean_rmse, std_rmse, n, min, max
 """
 
 from __future__ import annotations
@@ -235,7 +237,7 @@ def _extract_recon(pred: Any) -> tf.Tensor:
         if isinstance(pred[0], tf.Tensor):
             return pred[0]
     if isinstance(pred, dict):
-        for k in ("recon", "reconstruction", "x_hat", "y_hat", "logits", "probs"):
+        for k in ("recon", "reconstruction", "x_hat", "y_hat", "logits", "probs", "mu"):
             v = pred.get(k, None)
             if isinstance(v, tf.Tensor):
                 return v
@@ -243,25 +245,6 @@ def _extract_recon(pred: Any) -> tf.Tensor:
             if isinstance(v, tf.Tensor):
                 return v
     raise ValueError(f"[EVAL][ERROR] Could not extract recon tensor from model output type={type(pred)}")
-
-
-def _is_probabilistic_bits_tensor(x: tf.Tensor) -> bool:
-    """
-    Heuristic: treat as probabilistic bits if last dim is 32 and values are mostly in [0,1].
-    """
-    try:
-        if x.shape.rank is None:
-            return False
-        if x.shape.rank < 2:
-            return False
-        if x.shape[-1] != 32:
-            return False
-        # value-range check (cheap)
-        mn = tf.reduce_min(x)
-        mx = tf.reduce_max(x)
-        return bool((mn >= -0.25) and (mx <= 1.25))
-    except Exception:
-        return False
 
 
 def _maybe_sigmoid_bits(x: tf.Tensor) -> tf.Tensor:
@@ -314,43 +297,40 @@ def _bits_to_center_float(bits_32: tf.Tensor) -> tf.Tensor:
     """
     bits_32 = tf.cast(bits_32, tf.float32)
     bits_32 = _maybe_sigmoid_bits(bits_32)
-    # tensor_to_float is your repo helper (rounds internally)
-    y = tensor_to_float(bits_32)
-    # Normalize to (B,)
-    y = tf.reshape(y, [-1])
+    y = tensor_to_float(bits_32)        # repo helper (rounds internally)
+    y = tf.reshape(y, [-1])             # ensure (B,)
     return y
 
 
-def _infer_eval_mode(config: dict) -> str:
+def _pred_to_center_float(y_pred_any: tf.Tensor) -> tf.Tensor:
     """
-    Decide whether to evaluate using BCE+bit_acc or RMSE (decoded float).
+    Convert model output to center-float (B,).
 
-    Rule:
-      - If recon_type indicates BCE/CE -> "bce_acc"
-      - Else (mse/mae/unknown) -> "rmse"
-
-    This matches your exp0 loss sweep expectation (mse wants RMSE reporting),
-    while still supporting newer bit-probability evaluation.
+    Supported cases:
+      - float: (B,), (B,1), (B,T,1) -> take center timestep if windowed
+      - bits/logits: (B,32), (B,T,32) -> center-slice then bits->float
     """
-    recon_type = _infer_str(
-        config,
-        paths=[
-            ("loss_cfg", "recon_type"),
-            ("losses", "recon_type"),
-            ("loss", "recon_type"),
-            ("recon_type",),
-        ],
-        default="",
-    ).strip().lower()
+    yp = y_pred_any
+    r = yp.shape.rank
 
-    if recon_type in ("bce", "binary_crossentropy", "xent", "crossentropy", "ce"):
-        return "bce_acc"
-    # default for mse/mae/huber/unknown:
-    return "rmse"
+    # Float-like
+    if r == 1:
+        return tf.cast(yp, tf.float32)
+    if r == 2 and yp.shape[-1] == 1:
+        return tf.reshape(tf.cast(yp, tf.float32), [-1])
+    if r == 3 and yp.shape[-1] == 1:
+        t = tf.shape(yp)[1]
+        c = t // 2
+        return tf.reshape(tf.cast(yp[:, c, :], tf.float32), [-1])
+
+    # Bits/logits
+    yp_bits = _center_slice_bits(yp)
+    yp_bits = tf.cast(yp_bits, tf.float32)
+    return _bits_to_center_float(yp_bits)
 
 
 class Evaluator:
-    """Handles model evaluation."""
+    """Handles model evaluation (RMSE-only)."""
 
     def __init__(
         self,
@@ -369,10 +349,6 @@ class Evaluator:
         eval_cfg = config.get("evaluation", {}) or {}
         self.n_per_ber = int(eval_cfg.get("n_per_ber", 10))
         self.eval_batch_size = int(eval_cfg.get("batch_size", 32))
-
-        # Bootstrap options (optional)
-        self.bootstrap_repeats = int(eval_cfg.get("bootstrap_repeats", 1))
-        self.bootstrap_seed_stride = int(eval_cfg.get("bootstrap_seed_stride", 1000))
 
         # BER levels for evaluation
         self.ber_levels = eval_cfg.get("ber_levels", None)
@@ -416,8 +392,8 @@ class Evaluator:
             default=1,
         )
 
-        # Decide eval mode
-        self.eval_mode = _infer_eval_mode(config)
+        # RMSE-only
+        self.eval_mode = "rmse"
 
     # --------------------------
     # File selection helpers
@@ -570,28 +546,7 @@ class Evaluator:
         return {"x_in": x}
 
     # --------------------------
-    # BCE + bit_acc metrics
-    # --------------------------
-
-    @tf.function
-    def _batch_bce_and_acc(self, y_true: tf.Tensor, y_pred: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
-        """
-        Returns (sum_bce, sum_correct, n_bits) for the batch.
-        """
-        y_true = tf.cast(y_true, tf.float32)
-        y_pred = tf.cast(y_pred, tf.float32)
-
-        bce_elem = tf.keras.backend.binary_crossentropy(y_true, y_pred)  # elementwise
-        sum_bce = tf.reduce_sum(bce_elem)
-
-        y_hat = tf.cast(y_pred > 0.5, tf.float32)
-        sum_correct = tf.reduce_sum(tf.cast(tf.equal(y_hat, y_true), tf.float32))
-
-        n_bits = tf.cast(tf.size(bce_elem), tf.float32)
-        return sum_bce, sum_correct, n_bits
-
-    # --------------------------
-    # RMSE accumulators
+    # RMSE accumulators (RMSE-only evaluator)
     # --------------------------
 
     @tf.function
@@ -599,35 +554,15 @@ class Evaluator:
         """
         Return (sum_sq, n_valid) comparing decoded center-floats.
 
-        CRITICAL:
-          y_true_bits must be center-sliced to (B,32) before conversion
-          y_pred_any may be bits/logits (B,32) or (B,T,32), or float (B,1)/(B,)
+        y_true_bits can be (B,32) or (B,T,32) -> center-sliced to (B,32)
+        y_pred_any may be bits/logits or float-like (see _pred_to_center_float).
         """
-        # Center-slice true bits to (B,32)
         y_true_bits = _center_slice_bits(y_true_bits)
         y_true_bits = tf.cast(y_true_bits, tf.float32)
-        y_true_f = _bits_to_center_float(y_true_bits)  # (B,)
+        y_true_f = _bits_to_center_float(y_true_bits)   # (B,)
 
-        # Convert predictions to floats
-        yp = y_pred_any
-        yp_rank = yp.shape.rank
+        mu = _pred_to_center_float(tf.cast(y_pred_any, tf.float32))  # (B,)
 
-        # If pred already float-like
-        if yp_rank == 1:
-            mu = tf.cast(yp, tf.float32)
-        elif yp_rank == 2 and (yp.shape[-1] == 1):
-            mu = tf.reshape(tf.cast(yp, tf.float32), [-1])
-        elif yp_rank == 3 and (yp.shape[-1] == 1):
-            t = tf.shape(yp)[1]
-            c = t // 2
-            mu = tf.reshape(tf.cast(yp[:, c, :], tf.float32), [-1])
-        else:
-            # Treat as bits/logits; center-slice to (B,32) then bits->float
-            yp_bits = _center_slice_bits(yp)
-            yp_bits = tf.cast(yp_bits, tf.float32)
-            mu = _bits_to_center_float(yp_bits)
-
-        # Valid mask
         mu_valid = tf.math.is_finite(mu) & tf.math.is_finite(y_true_f)
         mu_v = tf.boolean_mask(mu, mu_valid)
         yt_v = tf.boolean_mask(y_true_f, mu_valid)
@@ -638,61 +573,8 @@ class Evaluator:
         return sum_sq, n_valid
 
     # --------------------------
-    # File eval
+    # File eval (RMSE-only)
     # --------------------------
-
-    def _eval_one_file_bce(self, noise_path: str) -> Tuple[float, float, int]:
-        """
-        Returns: (bce_mean, acc_mean, n_bits)
-        """
-        clean_path = self._find_clean_counterpart(noise_path)
-        data = self.builder.load_pair(noise_path, clean_path)
-        if not isinstance(data, dict) or "X" not in data or "Y" not in data:
-            raise ValueError(f"[EVAL][ERROR] DatasetBuilder.load_pair must return dict with keys X,Y. got={type(data)}")
-
-        X, Y = data["X"], data["Y"]
-        X, Y = self._pack_once_guard(X, Y, src=os.path.basename(noise_path))
-
-        A = None
-        if self.adj_required:
-            A = self.adj_builder.build(X, self.model_type)
-            A = np.asarray(A, dtype=np.float32)
-
-        n = int(len(X))
-        if n <= 0:
-            return float("nan"), float("nan"), 0
-
-        sum_bce = 0.0
-        sum_correct = 0.0
-        sum_bits = 0.0
-
-        bs = max(1, int(self.eval_batch_size))
-        for i in range(0, n, bs):
-            Xb = X[i:i + bs]
-            Yb = Y[i:i + bs]
-            Ab = A[i:i + bs] if A is not None else None
-
-            inputs = self._make_inputs(Xb, Ab)
-            pred = self.vae(inputs, training=False)
-            recon = _extract_recon(pred)
-
-            # If recon is windowed, compare windowed; if center-only, center-slice Y
-            if recon.shape.rank == 2 and recon.shape[-1] == 32:
-                Yb_use = _center_slice_bits(tf.convert_to_tensor(Yb, tf.float32))
-            else:
-                Yb_use = tf.convert_to_tensor(Yb, tf.float32)
-
-            recon = _maybe_sigmoid_bits(tf.cast(recon, tf.float32))
-
-            sb, sc, nb = self._batch_bce_and_acc(tf.cast(Yb_use, tf.float32), recon)
-            sum_bce += float(sb.numpy())
-            sum_correct += float(sc.numpy())
-            sum_bits += float(nb.numpy())
-
-        if sum_bits <= 0:
-            return float("nan"), float("nan"), 0
-
-        return float(sum_bce / sum_bits), float(sum_correct / sum_bits), int(sum_bits)
 
     def _eval_one_file_rmse(self, noise_path: str) -> Tuple[float, int]:
         """
@@ -756,7 +638,7 @@ class Evaluator:
             bers = [int(b) for b in bers]
             print(f"[EVAL] Using configured BER levels: {bers}")
 
-        print(f"[EVAL] Eval mode: {self.eval_mode}")
+        print(f"[EVAL] Eval mode: rmse (forced)")
         print(f"[EVAL] Stratified sampling: {self.n_per_ber} files/BER (seed={self.base_seed})")
 
         files_per_ber = self._select_eval_files_per_ber(bers, seed=self.base_seed)
@@ -769,29 +651,16 @@ class Evaluator:
             print(f"\n--- BER {ber} ({len(files)} files) ---")
             for p in files:
                 try:
-                    if self.eval_mode == "bce_acc":
-                        bce, acc, n_bits = self._eval_one_file_bce(p)
-                        print(f"    {os.path.basename(p)}: BCE={bce:.6f}  bit_acc={acc:.4f}  (bits={n_bits})")
-                        rows.append(
-                            {
-                                "ber": ber,
-                                "file": os.path.basename(p),
-                                "bce": float(bce),
-                                "bit_acc": float(acc),
-                                "n_bits": int(n_bits),
-                            }
-                        )
-                    else:
-                        rmse, n_valid = self._eval_one_file_rmse(p)
-                        print(f"    {os.path.basename(p)}: RMSE={rmse:.6f}  (n={n_valid})")
-                        rows.append(
-                            {
-                                "ber": ber,
-                                "file": os.path.basename(p),
-                                "rmse": float(rmse),
-                                "n": int(n_valid),
-                            }
-                        )
+                    rmse, n_valid = self._eval_one_file_rmse(p)
+                    print(f"    {os.path.basename(p)}: RMSE={rmse:.6f}  (n={n_valid})")
+                    rows.append(
+                        {
+                            "ber": ber,
+                            "file": os.path.basename(p),
+                            "rmse": float(rmse),
+                            "n": int(n_valid),
+                        }
+                    )
                 except Exception as e:
                     print(f"    [ERR] Failed evaluating {os.path.basename(p)}: {e}")
                     continue
@@ -808,35 +677,19 @@ class Evaluator:
             df.to_csv(per_file_path, index=False)
             print(f"\n[EVAL] Saved per-file results: {per_file_path}")
 
-            if self.eval_mode == "bce_acc":
-                g = df.groupby("ber", as_index=False)
-                per_ber = g.agg(
-                    mean_bce=("bce", "mean"),
-                    std_bce=("bce", "std"),
-                    count_bce=("bce", "count"),
-                    mean_acc=("bit_acc", "mean"),
-                    std_acc=("bit_acc", "std"),
-                    count_acc=("bit_acc", "count"),
-                )
-                print("\n[SUMMARY] Per-BER (BCE + bit_acc):")
-                print(per_ber.to_string(index=False))
-                per_ber_path = os.path.join(self.out_dir, "eval_per_ber.csv")
-                per_ber.to_csv(per_ber_path, index=False)
-                print(f"\n[EVAL] Saved per-BER summary: {per_ber_path}")
-            else:
-                g = df.groupby("ber", as_index=False)
-                per_ber = g.agg(
-                    mean_rmse=("rmse", "mean"),
-                    std_rmse=("rmse", "std"),
-                    n=("rmse", "count"),
-                    min=("rmse", "min"),
-                    max=("rmse", "max"),
-                )
-                print("\n[SUMMARY] Per-BER (RMSE):")
-                print(per_ber.to_string(index=False))
-                per_ber_path = os.path.join(self.out_dir, "eval_per_ber.csv")
-                per_ber.to_csv(per_ber_path, index=False)
-                print(f"\n[EVAL] Saved per-BER summary: {per_ber_path}")
+            g = df.groupby("ber", as_index=False)
+            per_ber = g.agg(
+                mean_rmse=("rmse", "mean"),
+                std_rmse=("rmse", "std"),
+                n=("rmse", "count"),
+                min=("rmse", "min"),
+                max=("rmse", "max"),
+            )
+            print("\n[SUMMARY] Per-BER (RMSE):")
+            print(per_ber.to_string(index=False))
+            per_ber_path = os.path.join(self.out_dir, "eval_per_ber.csv")
+            per_ber.to_csv(per_ber_path, index=False)
+            print(f"\n[EVAL] Saved per-BER summary: {per_ber_path}")
 
         except Exception as e:
             print(f"[EVAL][ERROR] Failed saving CSV outputs: {e}")

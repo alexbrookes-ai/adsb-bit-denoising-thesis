@@ -2,20 +2,22 @@
 # ----------------------------------------------------------------------
 # VAE builder (repo-native)
 #
-# DROP-IN (updated 2026-01-17)
-#
-# Key change:
-# - All TensorFlow/Keras-touching imports are now LAZY (inside functions),
-#   so importing this module will NOT initialize TF before setup_environment().
+# DROP-IN (updated 2026-01-19)
 #
 # Preserves:
+# - Lazy TF/Keras imports (module import won't init TF)
 # - Existing build_vae() behavior + loss-config guardrail
 # - Optional MDN/MoE decoder plumbing via build_decoder(..., config=config)
+#
+# NEW (debug/guardrails for "all models evaluate identically"):
+# - Prints a short "build signature" (inputs, param count, model_type, decoder type)
+# - Warns if model_type looks like a GNN but no adjacency input is present
+#   (common cause: encoder_factory/build_encoder_inputs not adding adj input)
 # ----------------------------------------------------------------------
 
 from __future__ import annotations
 
-from typing import Any, Dict, TYPE_CHECKING
+from typing import Any, Dict, TYPE_CHECKING, List
 
 if TYPE_CHECKING:
     # Type-only import (does not execute at runtime)
@@ -61,6 +63,90 @@ def _apply_loss_cfg_best_effort(config: Dict[str, Any]) -> None:
             print(f"[WARN] training.losses.configure_loss(loss_cfg) failed in build_vae: {e}")
 
 
+def _input_names(inputs: List[Any]) -> List[str]:
+    out = []
+    try:
+        for t in (inputs or []):
+            n = getattr(t, "name", None)
+            if isinstance(n, str) and n:
+                out.append(n)
+            else:
+                out.append(str(type(t)))
+    except Exception:
+        pass
+    return out
+
+
+def _looks_like_gnn(model_type: str, config: Dict[str, Any]) -> bool:
+    """
+    Best-effort heuristic: treat as "gnn" if model_type contains 'gnn' OR
+    encoder config explicitly suggests graph usage.
+    """
+    mt = (model_type or "").lower()
+    if "gnn" in mt:
+        return True
+
+    enc = config.get("encoder", {})
+    if isinstance(enc, dict):
+        et = str(enc.get("type", "")).lower()
+        if "gnn" in et or "graph" in et:
+            return True
+        if bool(enc.get("use_adjacency", False)):
+            return True
+
+    mdl = config.get("model", {})
+    if isinstance(mdl, dict):
+        enc2 = mdl.get("encoder", {})
+        if isinstance(enc2, dict):
+            et2 = str(enc2.get("type", "")).lower()
+            if "gnn" in et2 or "graph" in et2:
+                return True
+            if bool(enc2.get("use_adjacency", False)):
+                return True
+
+    return False
+
+
+def _has_adjacency_input(enc_inputs: List[Any]) -> bool:
+    """
+    Heuristic: adjacency input typically has 'adj' in the name.
+    """
+    try:
+        for t in (enc_inputs or []):
+            n = str(getattr(t, "name", "")).lower()
+            if "adj" in n:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _decoder_type_from_config(config: Dict[str, Any]) -> str:
+    """
+    Best-effort: discover decoder type for logging.
+    """
+    d = config.get("decoder", None)
+    if isinstance(d, dict):
+        t = d.get("type", d.get("decoder_type", None))
+        if isinstance(t, str) and t.strip():
+            return t.strip()
+
+    m = config.get("model", None)
+    if isinstance(m, dict):
+        d2 = m.get("decoder", None)
+        if isinstance(d2, dict):
+            t = d2.get("type", d2.get("decoder_type", None))
+            if isinstance(t, str) and t.strip():
+                return t.strip()
+
+    # fallback
+    t = config.get("decoder_type", None)
+    if isinstance(t, str) and t.strip():
+        return t.strip()
+
+    return "mlp"
+
+
 def build_vae(config: Dict[str, Any]) -> "VAE":
     """
     Assemble encoder, decoder, and VAE model from config.
@@ -103,18 +189,22 @@ def build_vae(config: Dict[str, Any]) -> "VAE":
     enc_inputs = build_encoder_inputs(config)
     enc_seq, _ = build_encoder(config, enc_inputs)
 
+    # Guardrail: if this is supposed to be GNN-ish, ensure adjacency input exists
+    if _looks_like_gnn(model_type, config) and not _has_adjacency_input(enc_inputs):
+        print(
+            "[WARN] build_vae(): model looks like a GNN but no adjacency input was created.\n"
+            f"       model_type={model_type}\n"
+            f"       enc_inputs={_input_names(enc_inputs)}\n"
+            "       This often means encoder_factory.build_encoder_inputs() is not adding adj_in,\n"
+            "       so your 'gnn' models may be functionally identical to CNN models."
+        )
+
     # ---------------------------
     # VAE latent head
     # ---------------------------
-    # 1. Force pooling of the encoder features immediately
-    # This collapses (B, T, D) -> (B, D)
     pooled_enc = _maybe_pool_time(enc_seq, "enc_seq_pool")
-
-    # 2. Project the FLAT features to the latent space
     z_mean = layers.Dense(latent_dim, name="z_mean")(pooled_enc)
     z_log_var = layers.Dense(latent_dim, name="z_log_var")(pooled_enc)
-
-    # 3. Sample - guaranteed to be (B, latent_dim)
     z = Sampling(name="z")([z_mean, z_log_var])
 
     encoder_model = keras.Model(
@@ -126,13 +216,28 @@ def build_vae(config: Dict[str, Any]) -> "VAE":
     # ---------------------------
     # Decoder
     # ---------------------------
-    # Pass config for optional MDN/MoE decoder; default remains MLP.
     decoder = build_decoder(output_shape=input_shape, latent_dim=latent_dim, config=config)
 
     # ---------------------------
     # VAE wrapper
     # ---------------------------
     vae = VAE(encoder_model, decoder, beta=beta)
+
+    # ---------------------------
+    # Debug signature (helps detect "always building the same thing")
+    # ---------------------------
+    try:
+        dec_t = _decoder_type_from_config(config)
+        nparams = vae.count_params() if hasattr(vae, "count_params") else None
+        print(
+            f"[INFO] build_vae(): model_type={model_type} decoder={dec_t} "
+            f"input_shape={input_shape} latent_dim={latent_dim} beta={beta}"
+        )
+        print(f"[INFO] build_vae(): inputs={_input_names(encoder_model.inputs)}")
+        if nparams is not None:
+            print(f"[INFO] build_vae(): total_params={int(nparams):,}")
+    except Exception:
+        pass
 
     # Optional sanity print: what does losses.py think is active?
     try:

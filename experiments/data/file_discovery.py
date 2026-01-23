@@ -1,87 +1,158 @@
+#!/usr/bin/env python3
 """
 experiments/data/file_discovery.py
 ----------------------------------------------------------------------
+
 BER-aware file discovery and pairing logic.
 
-DROP-IN (updated 2026-01-18)
+DROP-IN (updated 2026-01-21)
 
-New behavior:
-- Standard training (non-curriculum):
-    - Builds a balanced training set across BER buckets.
-    - Each BER bucket is equally represented at the WINDOW level (not just file count).
-    - ALSO stratifies *within* each BER bucket by sampling windows per-file (prevents
-      a single "easy/hard" file from dominating a BER bucket).
-- Curriculum training:
-    - Preserves legacy behavior: picks ONE training file based on ber_limit/noise_type.
+What this drop-in guarantees
+----------------------------
+1) Runtime train/val split from ONE noisy pool (noise_dir)
+   - noise_dir may be a single folder (e.g., data/Train_Validation) containing ALL noisy trajectories
+   - We split the noisy files at runtime into train/val using a deterministic RNG:
+       default: train=80%, val=20%
+   - Split is STRATIFIED BY BER (each BER bucket is split independently)
+   - Split is DETERMINISTIC given:
+       - config["seed"]
+       - sorted file list
+       - val_fraction
+       - optional split_salt
+   - Split is computed ONCE and cached per (seed, val_fraction, split_salt, noise_type_filter)
 
-Config knobs (all optional):
-- training.balance_ber: bool (default True)  -> enable BER-balanced training in standard mode
-- training.train_bers:  list[int]            -> explicit BER buckets to use (e.g., [10,20,30,40])
-- training.train_noise_type: str|None        -> restrict to noise type during training (uniform/burst/mixed)
-- training.train_files_per_ber: int          -> how many files to sample per BER bucket (default 1)
-- training.train_windows_per_file: int|None  -> cap sampled windows PER FILE (default None = use all)
-- training.train_windows_per_ber: int|None   -> cap sampled windows PER BER bucket before final balancing
-- training.max_train_windows: int|None       -> cap total windows AFTER balancing across BER buckets
-- training.seed: int                         -> uses config['seed'] if present
+2) get_train_data() behavior
+   - If training.round_robin.enabled is True, get_train_data() ALWAYS returns a MULTI-BER bundle
+     (never single-file), even if balance_by_ber=False is passed.
+   - Supports multi-BER UNBALANCED bundles (still returns window-aligned 'ber').
+   - Carries through optional 'adj' returned by DatasetBuilder.load_pair(), with correct alignment
+     under sampling, concatenation, shuffle, and slicing.
+   - IMPORTANT FIX (vs 2026-01-20): when round_robin is disabled, balance_by_ber=False now yields
+     UNBALANCED MULTI-BER (not single-file), unless curriculum-per-epoch is enabled.
 
-Notes:
-- If a requested BER bucket has no files, it is skipped (with a warning).
-- If only one BER bucket exists, falls back to that bucket.
-- Returns dict with keys: X, Y, and ber (window-aligned labels).
+3) Exposes APIs for trainers/runners
+   - select_training_files_per_ber(bers, noise_type=..., val_fraction=..., seed=...)
+   - select_validation_files_per_ber(bers, noise_type=..., val_fraction=..., seed=...)
+   - get_all_noise_files_train(...)
+   - get_all_noise_files_val(...)
+   - plus compatibility aliases used by older trainers:
+       get_all_noise_files(), list_noise_files(), discover_noise_files(), all_noise_files()
+
+Notes
+-----
+- This file does NOT build tf.data datasets; it only selects files and loads
+  (via DatasetBuilder.load_pair()) when get_train_data() is used.
+- If a trainer needs a validation dataset, it should use
+  select_validation_files_per_ber(...) to construct it.
+
+Config keys supported (all optional)
+------------------------------------
+seed: int (default 1337)
+
+training:
+  ber_levels: list[int] | None        # (also supports train_bers)
+  train_bers: list[int] | None
+  train_noise_type: str | None
+  train_files_per_ber: int (default 1)
+  train_windows_per_file: int | None
+  train_windows_per_ber: int | None
+  max_train_windows: int | None
+  balance_ber: bool (default True)
+  round_robin:
+    enabled: bool (default False)
+
+validation:
+  fraction: float (default 0.2)       # (also supports val_fraction)
+  val_fraction: float
+  split_salt: str (default "")
+
+Backward-compat (optional):
+evaluation:
+  val_fraction: float
 """
+
+from __future__ import annotations
 
 import os
 import re
 import hashlib
 from typing import List, Optional, Tuple, Dict, Any
 
-# Patterns and constants
 BER_TOKEN_RE = re.compile(r"BER(\d{1,3})(?=[^/]*$)")
 LEGACY_NOISE_EXTS = (".gv", ".csv.gz", ".csv", ".gz")
 NPZ_EXT = (".npz",)
 
 
 class FileDiscovery:
-    """Handles noise/clean file discovery and pairing."""
+    """Handles noise/clean file discovery and pairing, plus deterministic runtime train/val split."""
 
     def __init__(self, noise_dir: str, clean_dir: str, config: dict):
-        """
-        Initialize file discovery.
-
-        Args:
-            noise_dir: Directory containing noisy files
-            clean_dir: Directory containing clean reference files
-            config: Configuration dictionary
-        """
         self.noise_dir = noise_dir
         self.clean_dir = self._canonical_clean_dir(clean_dir)
-        self.config = config
-        self.seed = int(config.get("seed", 1337))
+        self.config = config or {}
+        self.seed = int(self.config.get("seed", 1337))
 
-        # Detect file format (prefer NPZ over legacy)
+        # Split config (defaults)
+        self._val_fraction_default = self._get_val_fraction_default()
+        self._split_salt_default = self._get_split_salt_default()
+
+        # Cache for split results:
+        # key: (seed, val_fraction, split_salt, noise_type_lower_or_None, exts, mode)
+        # val: (train_by_ber, val_by_ber)
+        self._split_cache: Dict[Tuple[Any, ...], Tuple[Dict[int, List[str]], Dict[int, List[str]]]] = {}
+
+        # Optional cache for file listing (by exts)
+        self._all_noise_files_cache: Dict[Tuple[str, ...], List[str]] = {}
+
         self.exts, self.mode = self._detect_format()
         print(f"[DISCOVERY] Mode: {self.mode}, Extensions: {self.exts}")
+        print(
+            f"[DISCOVERY] Runtime split: train={(1.0 - self._val_fraction_default):.2f}, "
+            f"val={self._val_fraction_default:.2f}, salt='{self._split_salt_default}'"
+        )
+
+    # ----------------------------- split defaults -----------------------------
+
+    def _get_val_fraction_default(self) -> float:
+        # Prefer validation.fraction / validation.val_fraction, else evaluation.val_fraction, else 0.2
+        v_cfg = self.config.get("validation", {}) or {}
+        e_cfg = self.config.get("evaluation", {}) or {}
+        frac = v_cfg.get("fraction", v_cfg.get("val_fraction", e_cfg.get("val_fraction", 0.2)))
+        try:
+            frac = float(frac)
+        except Exception:
+            frac = 0.2
+        # Clamp
+        if frac < 0.0:
+            frac = 0.0
+        if frac > 0.9:
+            frac = 0.9
+        return frac
+
+    def _get_split_salt_default(self) -> str:
+        v_cfg = self.config.get("validation", {}) or {}
+        salt = v_cfg.get("split_salt", "")
+        return str(salt) if salt is not None else ""
+
+    # ----------------------------- paths / format -----------------------------
 
     def _canonical_clean_dir(self, clean_dir: str) -> str:
-        """Normalize clean directory path."""
         if not clean_dir:
             return clean_dir
         cd = os.path.abspath(clean_dir)
-        # Check for nested clean_csv subdirectory
         maybe = os.path.join(cd, "clean_csv")
         if os.path.isdir(maybe):
             return maybe
         return cd
 
     def _detect_format(self) -> Tuple[Tuple[str, ...], str]:
-        """Detect whether to use NPZ or legacy format."""
-        npz_files = self._walk_noise_files(NPZ_EXT)
+        # If any NPZ exists, prefer NPZ mode; else legacy.
+        npz_files = self._walk_noise_files_uncached(NPZ_EXT)
         if npz_files:
             return NPZ_EXT, "npz"
         return LEGACY_NOISE_EXTS, "legacy"
 
-    def _walk_noise_files(self, exts: Tuple[str, ...]) -> List[str]:
-        """Walk noise directory and find files with BER tags."""
+    def _walk_noise_files_uncached(self, exts: Tuple[str, ...]) -> List[str]:
         out: List[str] = []
         for root, _, files in os.walk(self.noise_dir):
             for f in files:
@@ -92,68 +163,91 @@ class FileDiscovery:
                 out.append(os.path.join(root, f))
         return sorted(out)
 
+    def _walk_noise_files(self, exts: Tuple[str, ...]) -> List[str]:
+        # cheap cache keyed by extension tuple
+        key = tuple(exts)
+        if key in self._all_noise_files_cache:
+            return list(self._all_noise_files_cache[key])
+        files = self._walk_noise_files_uncached(exts)
+        self._all_noise_files_cache[key] = list(files)
+        return files
+
     @staticmethod
     def _extract_ber(filename: str) -> Optional[int]:
-        """Extract BER value from filename."""
         m = BER_TOKEN_RE.search(filename)
         return int(m.group(1)) if m else None
 
+    # ---- compatibility aliases used by other modules ----
+    def extract_ber(self, filename: str) -> Optional[int]:
+        return self._extract_ber(filename)
+
+    def get_ber_from_name(self, filename: str) -> Optional[int]:
+        return self._extract_ber(filename)
+
     def get_all_noise_files(self) -> List[str]:
-        """Get all noise files with BER tags."""
         return self._walk_noise_files(self.exts)
 
-    def find_clean_counterpart(self, noise_path: str) -> str:
-        """
-        Find matching clean file for a noise file.
+    def list_noise_files(self) -> List[str]:
+        return self.get_all_noise_files()
 
-        Raises:
-            FileNotFoundError: If no matching clean file found
-        """
+    def discover_noise_files(self) -> List[str]:
+        return self.get_all_noise_files()
+
+    def all_noise_files(self) -> List[str]:
+        return self.get_all_noise_files()
+
+    # ----------------------------- clean pairing -----------------------------
+
+    def find_clean_counterpart(self, noise_path: str) -> str:
         if noise_path.endswith(".npz"):
             return self._clean_from_npz(noise_path)
-        else:
-            return self._find_clean_legacy(noise_path)
+        return self._find_clean_legacy(noise_path)
 
     def _clean_from_npz(self, noise_npz_path: str) -> str:
-        """Find clean file from NPZ metadata or by name matching."""
         import numpy as np
 
-        # Try reading source pointer from NPZ
-        src = None
+        src: Optional[str] = None
         try:
             z = np.load(noise_npz_path, allow_pickle=True)
             if "source_clean_csv" in z.files:
-                src = str(
-                    z["source_clean_csv"].tolist()
-                    if isinstance(z["source_clean_csv"], np.ndarray)
-                    else z["source_clean_csv"]
-                )
+                v = z["source_clean_csv"]
+                if isinstance(v, np.ndarray):
+                    try:
+                        src = str(v.tolist())
+                    except Exception:
+                        src = str(v)
+                else:
+                    src = str(v)
         except Exception as e:
             raise RuntimeError(f"Failed reading npz: {noise_npz_path} ({e})")
 
-        # Check if source path exists
+        # if stored path exists, use it
         if src:
+            src = src.strip().strip("'").strip('"')
             if os.path.isfile(src):
                 return src
-            # Try in clean_dir
+            # try basename within clean_dir
             basename = os.path.basename(src)
             candidate = os.path.join(self.clean_dir, basename)
             if os.path.isfile(candidate):
                 return candidate
 
-        # Fallback: name-based matching
+        # fall back to stem heuristics
         base = os.path.basename(noise_npz_path)
         stem = re.sub(r"_(uniform|burst|mixed)_BER\d{1,3}\.npz$", "", base)
+        stem = re.sub(r"\.npz$", "", stem)
 
         candidates: List[str] = []
-        for fn in os.listdir(self.clean_dir):
-            if fn.endswith((".csv.gz", ".gz", ".csv")) and (fn.startswith(stem) or stem in fn):
-                candidates.append(os.path.join(self.clean_dir, fn))
+        try:
+            for fn in os.listdir(self.clean_dir):
+                if fn.endswith((".csv.gz", ".gz", ".csv")) and (fn.startswith(stem) or stem in fn):
+                    candidates.append(os.path.join(self.clean_dir, fn))
+        except FileNotFoundError:
+            raise FileNotFoundError(f"clean_dir not found: {self.clean_dir}")
 
         if len(candidates) == 1:
             return candidates[0]
 
-        # Prefer exact prefix match
         exact = [c for c in candidates if os.path.basename(c).startswith(stem)]
         if len(exact) == 1:
             return exact[0]
@@ -163,18 +257,15 @@ class FileDiscovery:
         )
 
     def _find_clean_legacy(self, noise_path: str) -> str:
-        """Find clean file using legacy name-based matching."""
         noise_name = os.path.basename(noise_path)
         prefixes = self._derive_clean_prefixes(noise_name)
         candidates = os.listdir(self.clean_dir)
 
-        # Try exact prefix matches
         for pref in prefixes:
             matches = [f for f in candidates if f.startswith(pref) and f.endswith((".csv.gz", ".gz", ".csv"))]
             if matches:
                 return os.path.join(self.clean_dir, self._pick_best_by_ext(matches))
 
-        # Try partial matches
         for pref in prefixes:
             matches = [f for f in candidates if f.startswith(pref)]
             if matches:
@@ -184,7 +275,6 @@ class FileDiscovery:
 
     @staticmethod
     def _derive_clean_prefixes(noise_name: str) -> List[str]:
-        """Derive possible clean file prefixes from noise filename."""
         root = re.sub(r"\.(csv\.gz|csv|gz|gv|npz)$", "", noise_name)
         root_no_ber = re.sub(r"_BER\d+.*$", "", root)
         demod = re.sub(r"(?:\.csv)?_(uniform|mixed|burst)$", ".csv", root_no_ber)
@@ -199,7 +289,6 @@ class FileDiscovery:
         if conservative not in prefixes:
             prefixes.append(conservative)
 
-        # Deduplicate while preserving order
         seen, out = set(), []
         for p in prefixes:
             if p not in seen:
@@ -209,7 +298,6 @@ class FileDiscovery:
 
     @staticmethod
     def _pick_best_by_ext(matches: List[str]) -> str:
-        """Pick best file from matches based on extension priority."""
         priority = {".csv.gz": 0, ".gz": 1, ".csv": 2, ".gv": 3}
 
         def score(name: str) -> int:
@@ -220,11 +308,9 @@ class FileDiscovery:
 
         return sorted(matches, key=score)[0]
 
-    # ---------------------------------------------------------------------
-    # Selection helpers
-    # ---------------------------------------------------------------------
+    # ----------------------------- grouping -----------------------------
+
     def _group_noise_by_ber(self, noise_type: Optional[str] = None) -> Dict[int, List[str]]:
-        """Return dict: ber -> [noise_paths] optionally filtered by noise_type."""
         files = self.get_all_noise_files()
         grouped: Dict[int, List[str]] = {}
         for p in files:
@@ -237,14 +323,14 @@ class FileDiscovery:
                 if type_pattern not in base.lower():
                     continue
             grouped.setdefault(int(b), []).append(p)
-        # sort each bucket for deterministic ordering
         for b in list(grouped.keys()):
             grouped[b] = sorted(grouped[b])
         return grouped
 
+    # ----------------------------- deterministic helpers -----------------------------
+
     @staticmethod
     def _stable_pick(paths: List[str], seed: int, ber: int, tag: str) -> str:
-        """Deterministically pick one path using hash-based selection."""
         if not paths:
             raise ValueError("_stable_pick called with empty list")
         h = hashlib.sha256(f"{seed}|{ber}|{tag}".encode("utf-8")).digest()
@@ -252,15 +338,11 @@ class FileDiscovery:
         return paths[idx]
 
     def _stable_pick_k(self, paths: List[str], k: int, seed: int, ber: int, tag: str) -> List[str]:
-        """
-        Deterministically pick up to k unique paths from a list (stable shuffle via hash).
-        """
         if k <= 0:
             return []
         if len(paths) <= k:
             return list(paths)
 
-        # stable pseudo-shuffle using hash(seed|ber|tag|path)
         scored = []
         for p in paths:
             h = hashlib.sha256(f"{seed}|{ber}|{tag}|{os.path.basename(p)}".encode("utf-8")).digest()
@@ -271,10 +353,6 @@ class FileDiscovery:
 
     @staticmethod
     def _rng_from_tokens(*tokens: Any):
-        """
-        Create a deterministic numpy RNG from arbitrary tokens.
-        Keeps sampling stable across runs given the same tokens.
-        """
         import numpy as np
 
         s = "|".join(str(t) for t in tokens)
@@ -282,29 +360,205 @@ class FileDiscovery:
         seed = int.from_bytes(h[:8], "big") & 0xFFFFFFFFFFFFFFFF
         return np.random.default_rng(seed)
 
-    # ---------------------------------------------------------------------
-    # Existing API: single-file pick (kept for init + curriculum / legacy)
-    # ---------------------------------------------------------------------
+    # ----------------------------- runtime split (NEW) -----------------------------
+
+    def _split_key(
+        self,
+        *,
+        seed: int,
+        val_fraction: float,
+        split_salt: str,
+        noise_type: Optional[str],
+    ) -> Tuple[Any, ...]:
+        nt = (noise_type.lower().strip() if isinstance(noise_type, str) and noise_type.strip() else None)
+        return (int(seed), float(val_fraction), str(split_salt), nt, tuple(self.exts), self.mode)
+
+    def _ensure_split(
+        self,
+        *,
+        seed: int,
+        val_fraction: float,
+        split_salt: str,
+        noise_type: Optional[str] = None,
+    ) -> Tuple[Dict[int, List[str]], Dict[int, List[str]]]:
+        """
+        Deterministically split the noisy file pool into train/val, stratified by BER.
+
+        Returns:
+          (train_by_ber, val_by_ber)
+        """
+        # Clamp
+        try:
+            vf = float(val_fraction)
+        except Exception:
+            vf = float(self._val_fraction_default)
+        if vf < 0.0:
+            vf = 0.0
+        if vf > 0.9:
+            vf = 0.9
+
+        key = self._split_key(seed=seed, val_fraction=vf, split_salt=split_salt, noise_type=noise_type)
+        if key in self._split_cache:
+            return self._split_cache[key]
+
+        grouped = self._group_noise_by_ber(noise_type=noise_type)
+
+        train_by_ber: Dict[int, List[str]] = {}
+        val_by_ber: Dict[int, List[str]] = {}
+
+        # Use stable per-BER RNG so BER buckets are independent.
+        for ber in sorted(grouped.keys()):
+            flist = sorted(grouped[ber])
+            n = len(flist)
+            if n == 0:
+                continue
+
+            rng = self._rng_from_tokens(seed, split_salt, "split", ber)
+            perm = rng.permutation(n)
+
+            # Compute val count; keep at least one train when possible.
+            n_val = int(round(vf * n))
+
+            if n >= 2:
+                n_val = max(1, min(n - 1, n_val)) if vf > 0.0 else 0
+            else:
+                n_val = 0  # only one file -> keep in train
+
+            val_idx = perm[:n_val]
+            trn_idx = perm[n_val:]
+
+            val_by_ber[int(ber)] = [flist[int(i)] for i in val_idx]
+            train_by_ber[int(ber)] = [flist[int(i)] for i in trn_idx]
+
+        self._split_cache[key] = (train_by_ber, val_by_ber)
+
+        # Print split summary once per computed key
+        try:
+            tr_ct = {b: len(train_by_ber.get(b, [])) for b in sorted(train_by_ber.keys())}
+            va_ct = {b: len(val_by_ber.get(b, [])) for b in sorted(val_by_ber.keys())}
+            print(f"[DISCOVERY] Split computed (seed={seed}, val_fraction={vf}, salt='{split_salt}', noise_type={noise_type}):")
+            for b in sorted(set(list(tr_ct.keys()) + list(va_ct.keys()))):
+                print(f"  BER{b}: train_files={tr_ct.get(b, 0)}  val_files={va_ct.get(b, 0)}")
+        except Exception:
+            pass
+
+        return train_by_ber, val_by_ber
+
+    def _get_val_fraction(self, val_fraction: Optional[float]) -> float:
+        if val_fraction is None:
+            return float(self._val_fraction_default)
+        try:
+            return float(val_fraction)
+        except Exception:
+            return float(self._val_fraction_default)
+
+    def _get_split_salt(self, split_salt: Optional[str]) -> str:
+        if split_salt is None:
+            return str(self._split_salt_default)
+        return str(split_salt)
+
+    # ----------------------------- public selection APIs (NEW) -----------------------------
+
+    def select_training_files_per_ber(
+        self,
+        bers: List[int],
+        *,
+        noise_type: Optional[str] = None,
+        seed: Optional[int] = None,
+        val_fraction: Optional[float] = None,
+        split_salt: Optional[str] = None,
+    ) -> Dict[int, List[str]]:
+        """Returns training file paths per BER, based on deterministic runtime split."""
+        s = int(self.seed if seed is None else seed)
+        vf = self._get_val_fraction(val_fraction)
+        salt = self._get_split_salt(split_salt)
+        train_by_ber, _ = self._ensure_split(seed=s, val_fraction=vf, split_salt=salt, noise_type=noise_type)
+
+        out: Dict[int, List[str]] = {}
+        for b in bers:
+            try:
+                bb = int(b)
+            except Exception:
+                continue
+            out[bb] = list(train_by_ber.get(bb, []))
+        return out
+
+    def select_validation_files_per_ber(
+        self,
+        bers: List[int],
+        *,
+        noise_type: Optional[str] = None,
+        seed: Optional[int] = None,
+        val_fraction: Optional[float] = None,
+        split_salt: Optional[str] = None,
+    ) -> Dict[int, List[str]]:
+        """Returns validation file paths per BER, based on deterministic runtime split."""
+        s = int(self.seed if seed is None else seed)
+        vf = self._get_val_fraction(val_fraction)
+        salt = self._get_split_salt(split_salt)
+        _, val_by_ber = self._ensure_split(seed=s, val_fraction=vf, split_salt=salt, noise_type=noise_type)
+
+        out: Dict[int, List[str]] = {}
+        for b in bers:
+            try:
+                bb = int(b)
+            except Exception:
+                continue
+            out[bb] = list(val_by_ber.get(bb, []))
+        return out
+
+    def get_all_noise_files_train(
+        self,
+        *,
+        noise_type: Optional[str] = None,
+        seed: Optional[int] = None,
+        val_fraction: Optional[float] = None,
+        split_salt: Optional[str] = None,
+    ) -> List[str]:
+        """Flattened list of ALL training noise files across all BERs, based on runtime split."""
+        s = int(self.seed if seed is None else seed)
+        vf = self._get_val_fraction(val_fraction)
+        salt = self._get_split_salt(split_salt)
+        train_by_ber, _ = self._ensure_split(seed=s, val_fraction=vf, split_salt=salt, noise_type=noise_type)
+        out: List[str] = []
+        for b in sorted(train_by_ber.keys()):
+            out.extend(train_by_ber[b])
+        return out
+
+    def get_all_noise_files_val(
+        self,
+        *,
+        noise_type: Optional[str] = None,
+        seed: Optional[int] = None,
+        val_fraction: Optional[float] = None,
+        split_salt: Optional[str] = None,
+    ) -> List[str]:
+        """Flattened list of ALL validation noise files across all BERs, based on runtime split."""
+        s = int(self.seed if seed is None else seed)
+        vf = self._get_val_fraction(val_fraction)
+        salt = self._get_split_salt(split_salt)
+        _, val_by_ber = self._ensure_split(seed=s, val_fraction=vf, split_salt=salt, noise_type=noise_type)
+        out: List[str] = []
+        for b in sorted(val_by_ber.keys()):
+            out.extend(val_by_ber[b])
+        return out
+
+    # ----------------------------- legacy single-file picker -----------------------------
+
     def pick_noise_file(
         self,
         ber_limit: int,
         ber_exact: Optional[int] = None,
         noise_type: Optional[str] = None,
-        pick_tag: str = "train"
+        pick_tag: str = "train",
     ) -> str:
-        """
-        Pick a noise file based on BER criteria.
-        """
         files = self.get_all_noise_files()
-
-        # Extract BER values
         with_ber = [(p, self._extract_ber(os.path.basename(p))) for p in files]
         with_ber = [(p, b) for (p, b) in with_ber if b is not None]
 
         if not with_ber:
             raise FileNotFoundError(f"No BER-tagged noise files found in {self.noise_dir}")
 
-        # Filter by noise type if specified
         if noise_type:
             type_pattern = f"_{noise_type.lower().strip()}_"
             filtered = [(p, b) for (p, b) in with_ber if type_pattern in os.path.basename(p).lower()]
@@ -313,20 +567,17 @@ class FileDiscovery:
             else:
                 print(f"[WARN] No files with noise_type='{noise_type}', using any type")
 
-        # Select based on BER criteria
         if ber_exact is not None:
-            valid = self._select_by_exact_ber(with_ber, ber_exact)
+            valid = self._select_by_exact_ber(with_ber, int(ber_exact))
         else:
-            valid = self._select_by_ber_limit(with_ber, ber_limit)
+            valid = self._select_by_ber_limit(with_ber, int(ber_limit))
 
-        # Deterministic selection from valid candidates
-        chosen = self._stable_pick(sorted(valid), self.seed, ber_exact or ber_limit, pick_tag)
+        chosen = self._stable_pick(sorted(valid), self.seed, int(ber_exact or ber_limit), pick_tag)
         print(f"[DISCOVERY] Selected: {os.path.basename(chosen)}")
         return chosen
 
     @staticmethod
     def _select_by_exact_ber(with_ber: List[Tuple[str, int]], target: int) -> List[str]:
-        """Select files matching exact BER or closest match."""
         exact = [p for (p, b) in with_ber if b == target]
         if exact:
             return exact
@@ -341,18 +592,15 @@ class FileDiscovery:
 
     @staticmethod
     def _select_by_ber_limit(with_ber: List[Tuple[str, int]], limit: int) -> List[str]:
-        """Select files with BER ≤ limit."""
         valid = [p for (p, b) in with_ber if b <= limit]
         if valid:
             return valid
         min_b = min(b for (_, b) in with_ber)
         return [p for (p, b) in with_ber if b == min_b]
 
-    # ---------------------------------------------------------------------
-    # Data getters
-    # ---------------------------------------------------------------------
+    # ----------------------------- init data -----------------------------
+
     def get_init_data(self):
-        """Get initial data for model shape initialization."""
         from .dataset_builder import DatasetBuilder
 
         init_noise = self.pick_noise_file(ber_limit=40, pick_tag="init")
@@ -363,136 +611,161 @@ class FileDiscovery:
         builder = DatasetBuilder(self.config)
         return builder.load_pair(init_noise, init_clean)
 
+    # ----------------------------- training data bundle -----------------------------
+
+    def _infer_train_bers(self) -> Optional[List[int]]:
+        tr_cfg = (self.config.get("training", {}) or {})
+
+        # support multiple key names
+        cand = tr_cfg.get("ber_levels", None)
+        if cand is None:
+            cand = tr_cfg.get("train_bers", None)
+
+        if isinstance(cand, (list, tuple)) and cand:
+            out = []
+            for b in cand:
+                try:
+                    out.append(int(b))
+                except Exception:
+                    continue
+            if out:
+                # preserve order but dedupe
+                seen = set()
+                uniq = []
+                for b in out:
+                    if b not in seen:
+                        uniq.append(b)
+                        seen.add(b)
+                return uniq
+        return None
+
     def get_train_data(self, balance_by_ber: Optional[bool] = None):
         """
         Get training data.
 
-        Behavior:
-        - If curriculum training enabled (enabled && per_epoch): return a single picked file (legacy).
-        - Else: build a BER-balanced training set unless disabled.
+        Round-robin behavior:
+        - If training.round_robin.enabled is True, ALWAYS returns MULTI-BER bundle
+          (never single-file), regardless of balance_by_ber argument.
+        - balance_by_ber then controls whether we equalize window counts per BER.
 
-        Returns:
-            dict with keys:
-              X, Y, ber (window-aligned BER labels)
+        Non-round-robin behavior:
+        - If curriculum-per-epoch is enabled: preserve legacy single-file selection.
+        - Otherwise: multi-BER is used; balance_by_ber controls balancing.
+
+        Returns: dict with keys X, Y, ber, and optionally adj.
         """
         from .dataset_builder import DatasetBuilder
         import numpy as np
 
         builder = DatasetBuilder(self.config)
 
-        # Detect curriculum mode (preserve legacy behavior)
+        tr_cfg = (self.config.get("training", {}) or {})
+        rr_cfg = (tr_cfg.get("round_robin", {}) or {})
+        rr_enabled = bool(rr_cfg.get("enabled", False))
+
         curriculum = self.config.get("train_curriculum", {}) or {}
         use_curriculum = bool(curriculum.get("enabled", False)) and bool(curriculum.get("per_epoch", False))
 
-        tr_cfg = (self.config.get("training", {}) or {})
-
-        # default: balance in standard mode, off in curriculum
+        # Default balancing:
         if balance_by_ber is None:
             balance_by_ber = bool(tr_cfg.get("balance_ber", (not use_curriculum)))
 
-        # -------------------------
-        # Curriculum mode (UNCHANGED)
-        # -------------------------
-        if use_curriculum or (not balance_by_ber):
-            # If not balancing, keep the previous behavior (single-file pick),
-            # because your upstream code was built around that.
+        # If NOT RR enabled, preserve legacy single-file behavior ONLY for per-epoch curriculum.
+        if (not rr_enabled) and use_curriculum:
             ber_limit = int(curriculum.get("ber_limit", 100))
             noise_type = curriculum.get("noise_type", None) or tr_cfg.get("train_noise_type", None)
 
             train_noise = self.pick_noise_file(
                 ber_limit=ber_limit,
                 noise_type=noise_type,
-                pick_tag="train"
+                pick_tag="train",
             )
             train_clean = self.find_clean_counterpart(train_noise)
             out = builder.load_pair(train_noise, train_clean)
 
-            # Attach BER labels if possible
             try:
                 b = self._extract_ber(os.path.basename(train_noise)) or -1
             except Exception:
                 b = -1
+
             X = np.asarray(out.get("X"))
             out["ber"] = np.full((len(X),), int(b), dtype=np.int32)
             return out
 
         # -------------------------
-        # Standard mode: BER-balanced + within-BER file stratification
+        # Multi-BER build (RR enabled OR standard mode)
+        # Uses the runtime TRAIN split.
         # -------------------------
-        # Determine which BER buckets to use
-        train_bers = tr_cfg.get("train_bers", None)
+        train_bers = self._infer_train_bers()
         train_noise_type = tr_cfg.get("train_noise_type", None)
         files_per_ber = int(tr_cfg.get("train_files_per_ber", 1))
 
-        # cap sampled windows per file (prevents single file dominating within a BER bucket)
         windows_per_file = tr_cfg.get("train_windows_per_file", None)
         try:
             windows_per_file = int(windows_per_file) if windows_per_file is not None else None
         except Exception:
             windows_per_file = None
 
-        # optional cap per BER bucket before final balancing (memory safety + file-mix control)
         windows_per_ber = tr_cfg.get("train_windows_per_ber", None)
         try:
             windows_per_ber = int(windows_per_ber) if windows_per_ber is not None else None
         except Exception:
             windows_per_ber = None
 
-        # total window cap (applied after balancing)
         max_train_windows = tr_cfg.get("max_train_windows", None)
         try:
             max_train_windows = int(max_train_windows) if max_train_windows is not None else None
         except Exception:
             max_train_windows = None
 
-        grouped = self._group_noise_by_ber(noise_type=train_noise_type)
-
+        # Determine BERs available
+        grouped_all = self._group_noise_by_ber(noise_type=train_noise_type)
         if train_bers is None:
-            bers = sorted(grouped.keys())
+            bers = sorted(grouped_all.keys())
         else:
-            bers = []
-            for b in train_bers:
-                try:
-                    bers.append(int(b))
-                except Exception:
-                    pass
-            bers = sorted(list(dict.fromkeys(bers)))  # dedupe preserve order
-            missing = [b for b in bers if b not in grouped]
-            if missing:
-                print(f"[WARN] Requested train_bers missing in noise_dir: {missing}. They will be skipped.")
+            bers = sorted([b for b in train_bers if int(b) in grouped_all])
 
-        # keep only available
-        bers = [b for b in bers if b in grouped and len(grouped[b]) > 0]
+        # Runtime split selection (train side)
+        train_by_ber = self.select_training_files_per_ber(
+            bers,
+            noise_type=train_noise_type,
+            seed=self.seed,
+            val_fraction=self._val_fraction_default,
+            split_salt=self._split_salt_default,
+        )
+
+        # Remove empty buckets
+        bers = [b for b in bers if b in train_by_ber and len(train_by_ber[b]) > 0]
         if not bers:
             raise FileNotFoundError(
-                f"No BER buckets available for training in {self.noise_dir} (noise_type={train_noise_type})"
+                f"No BER buckets available for TRAINING after runtime split in {self.noise_dir} "
+                f"(noise_type={train_noise_type})"
             )
 
-        # Deterministically choose K files per BER
         chosen_pairs: List[Tuple[str, str, int]] = []
         for b in bers:
-            paths = grouped[b]
-            pick_tag = f"train_balanced_{b}"
+            paths = sorted(train_by_ber.get(b, []))
+            pick_tag = f"train_multi_trainSplit_{b}"
             picks = self._stable_pick_k(paths, files_per_ber, self.seed, b, pick_tag)
             for noise_path in picks:
                 clean_path = self.find_clean_counterpart(noise_path)
                 chosen_pairs.append((noise_path, clean_path, int(b)))
 
-        print("[DISCOVERY] Training (balanced) selected files per BER:")
+        print("[DISCOVERY] TRAIN split selected files per BER:")
         by_b: Dict[int, List[str]] = {}
         for noise_path, _, b in chosen_pairs:
             by_b.setdefault(b, []).append(os.path.basename(noise_path))
         for b in sorted(by_b.keys()):
             print(f"  BER{b}: {len(by_b[b])} files")
 
-        # Load per-BER pools with within-BER per-file sampling
+        # Load per-BER pools
         per_ber_X: Dict[int, Any] = {}
         per_ber_Y: Dict[int, Any] = {}
+        per_ber_adj: Dict[int, Any] = {}
+        adj_present_for_all = True  # if any bucket lacks adj, we drop adj entirely
 
         for b in sorted(by_b.keys()):
-            X_list = []
-            Y_list = []
-            # keep deterministic ordering of files within BER bucket
+            X_list, Y_list, A_list = [], [], []
             file_pairs = [(n, c, bb) for (n, c, bb) in chosen_pairs if bb == b]
             file_pairs.sort(key=lambda t: os.path.basename(t[0]))
 
@@ -501,18 +774,26 @@ class FileDiscovery:
                     d = builder.load_pair(noise_path, clean_path)
                     X = np.asarray(d.get("X"))
                     Y = np.asarray(d.get("Y"))
+                    A = d.get("adj", None)
+
                     if len(X) == 0:
                         continue
 
-                    # ---- Within-BER stratification: cap windows per file (deterministic) ----
                     if windows_per_file is not None and windows_per_file > 0 and len(X) > windows_per_file:
                         rng = self._rng_from_tokens(self.seed, "train_windows_per_file", bb, os.path.basename(noise_path))
                         idx = rng.choice(len(X), size=int(windows_per_file), replace=False)
                         X = X[idx]
                         Y = Y[idx]
+                        if A is not None:
+                            A = np.asarray(A)[idx]
 
                     X_list.append(X)
                     Y_list.append(Y)
+                    if A is not None:
+                        A_list.append(np.asarray(A))
+                    else:
+                        # if any file in bucket lacks adj, treat bucket as lacking adj
+                        pass
                 except Exception as e:
                     print(f"[WARN] Failed load_pair for {os.path.basename(noise_path)}: {e}")
                     continue
@@ -524,115 +805,123 @@ class FileDiscovery:
             Xb = np.concatenate(X_list, axis=0)
             Yb = np.concatenate(Y_list, axis=0)
 
-            # ---- Optional cap per BER bucket (deterministic) ----
+            Ab_full = None
+            if A_list:
+                Ab_full = np.concatenate(A_list, axis=0)
+                if len(Ab_full) != len(Xb):
+                    print(f"[WARN] BER{b}: adj length mismatch (adj={len(Ab_full)} X={len(Xb)}); dropping adj entirely.")
+                    Ab_full = None
+                    adj_present_for_all = False
+            else:
+                adj_present_for_all = False
+
             if windows_per_ber is not None and windows_per_ber > 0 and len(Xb) > windows_per_ber:
                 rng = self._rng_from_tokens(self.seed, "train_windows_per_ber", b)
                 idx = rng.choice(len(Xb), size=int(windows_per_ber), replace=False)
                 Xb = Xb[idx]
                 Yb = Yb[idx]
+                if Ab_full is not None:
+                    Ab_full = Ab_full[idx]
 
             per_ber_X[b] = Xb
             per_ber_Y[b] = Yb
+            if Ab_full is not None:
+                per_ber_adj[b] = Ab_full
 
         bers_final = sorted(per_ber_X.keys())
         if not bers_final:
-            raise ValueError("No training windows produced in balanced mode (all loads empty/failed).")
+            raise ValueError("No training windows produced in multi-BER mode (all loads empty/failed).")
 
-        # Final balancing across BER at WINDOW level
-        if len(bers_final) == 1:
-            b0 = bers_final[0]
-            X_all = per_ber_X[b0]
-            Y_all = per_ber_Y[b0]
-            ber_all = np.full((len(X_all),), int(b0), dtype=np.int32)
+        # Build output (balanced or unbalanced)
+        X_out, Y_out, ber_out = [], [], []
+        adj_out: List[np.ndarray] = []
 
-            # Apply max_train_windows if requested (deterministic)
-            if max_train_windows is not None and max_train_windows > 0 and len(X_all) > max_train_windows:
-                rng = self._rng_from_tokens(self.seed, "max_train_windows_single_ber", b0)
-                idx = rng.choice(len(X_all), size=int(max_train_windows), replace=False)
-                X_all = X_all[idx]
-                Y_all = Y_all[idx]
-                ber_all = ber_all[idx]
+        if balance_by_ber and len(bers_final) > 1:
+            avail = {b: int(len(per_ber_X[b])) for b in bers_final}
+            min_avail = min(avail.values())
 
-            print(f"[TRAIN] Single-BER training bucket: BER{b0} windows={len(ber_all)}")
-            return {"X": X_all, "Y": Y_all, "ber": ber_all}
-
-        # Determine per-BER take after balancing
-        avail = {b: int(len(per_ber_X[b])) for b in bers_final}
-        min_avail = min(avail.values())
-
-        if max_train_windows is None:
-            per_take = min_avail
-            per_take_by = {b: per_take for b in bers_final}
-        else:
-            # Split max_train_windows across BER buckets as evenly as possible
-            nb = len(bers_final)
-            base = int(max_train_windows) // nb if max_train_windows > 0 else 0
-            rem = int(max_train_windows) - base * nb if max_train_windows and max_train_windows > 0 else 0
-            per_take_by = {}
-            for i, b in enumerate(sorted(bers_final)):
-                take = base + (1 if i < rem else 0)
-                take = max(0, int(take))
-                # ensure at least 1 per bucket if budget allows
-                if max_train_windows and max_train_windows > 0 and take == 0:
-                    take = 1
-                per_take_by[b] = min(take, avail[b])
-
-            # if user asked for a large budget, still limited by min_avail
-            # (keeps buckets balanced when possible)
-            # We intentionally do NOT force equal counts here if budget split differs.
-            # If you want strict equality, set max_train_windows divisible by nb.
-            if all(per_take_by[b] > 0 for b in bers_final):
-                # also cap by min_avail to avoid imbalance when budget is large
+            if max_train_windows is None:
+                per_take_by = {b: min_avail for b in bers_final}
+            else:
+                nb = len(bers_final)
+                base = int(max_train_windows) // nb if max_train_windows > 0 else 0
+                rem = int(max_train_windows) - base * nb if max_train_windows and max_train_windows > 0 else 0
+                per_take_by = {}
+                for i, b in enumerate(sorted(bers_final)):
+                    take = base + (1 if i < rem else 0)
+                    take = max(1, int(take)) if max_train_windows and max_train_windows > 0 else 0
+                    per_take_by[b] = min(take, avail[b])
                 cap = min(min_avail, max(per_take_by.values()))
                 for b in bers_final:
                     per_take_by[b] = min(per_take_by[b], cap)
 
-        # Sample per BER bucket deterministically
-        X_out = []
-        Y_out = []
-        ber_out = []
+            for b in sorted(bers_final):
+                Xb, Yb = per_ber_X[b], per_ber_Y[b]
+                Ab = per_ber_adj.get(b, None) if adj_present_for_all else None
+                take = int(per_take_by.get(b, 0))
+                if take <= 0:
+                    continue
 
-        for b in sorted(bers_final):
-            Xb = per_ber_X[b]
-            Yb = per_ber_Y[b]
-            take = int(per_take_by.get(b, 0))
-            if take <= 0 or len(Xb) == 0:
-                continue
+                if take >= len(Xb):
+                    sel = None
+                else:
+                    rng = self._rng_from_tokens(self.seed, "final_balance", b)
+                    sel = rng.choice(len(Xb), size=take, replace=False)
 
-            if take >= len(Xb):
-                sel = None  # take all
-            else:
-                rng = self._rng_from_tokens(self.seed, "final_balance", b)
-                sel = rng.choice(len(Xb), size=take, replace=False)
+                Xs = Xb if sel is None else Xb[sel]
+                Ys = Yb if sel is None else Yb[sel]
+                X_out.append(Xs)
+                Y_out.append(Ys)
+                ber_out.append(np.full((len(Xs),), int(b), dtype=np.int32))
 
-            if sel is None:
-                Xs = Xb
-                Ys = Yb
-            else:
-                Xs = Xb[sel]
-                Ys = Yb[sel]
+                if Ab is not None:
+                    As = Ab if sel is None else Ab[sel]
+                    adj_out.append(As)
 
-            X_out.append(Xs)
-            Y_out.append(Ys)
-            ber_out.append(np.full((len(Xs),), int(b), dtype=np.int32))
-
-        if not X_out:
-            raise ValueError("No training windows after final BER balancing (unexpected).")
+        else:
+            # Unbalanced multi-BER:
+            for b in sorted(bers_final):
+                Xb, Yb = per_ber_X[b], per_ber_Y[b]
+                Ab = per_ber_adj.get(b, None) if adj_present_for_all else None
+                X_out.append(Xb)
+                Y_out.append(Yb)
+                ber_out.append(np.full((len(Xb),), int(b), dtype=np.int32))
+                if Ab is not None:
+                    adj_out.append(Ab)
 
         X_all = np.concatenate(X_out, axis=0)
         Y_all = np.concatenate(Y_out, axis=0)
         ber_all = np.concatenate(ber_out, axis=0)
 
-        # Shuffle final training set deterministically (mix across BER + within BER)
+        A_all = None
+        if adj_present_for_all and adj_out:
+            A_all = np.concatenate(adj_out, axis=0)
+            if len(A_all) != len(X_all):
+                print("[WARN] adj length mismatch after concat; dropping adj to avoid misalignment.")
+                A_all = None
+
+        # Deterministic shuffle
         rng = self._rng_from_tokens(self.seed, "final_shuffle")
         perm = rng.permutation(len(X_all))
         X_all = X_all[perm]
         Y_all = Y_all[perm]
         ber_all = ber_all[perm]
+        if A_all is not None:
+            A_all = A_all[perm]
 
-        # Print final distribution
+        # Apply max_train_windows (deterministic slice)
+        if max_train_windows is not None and max_train_windows > 0 and len(X_all) > max_train_windows:
+            X_all = X_all[:max_train_windows]
+            Y_all = Y_all[:max_train_windows]
+            ber_all = ber_all[:max_train_windows]
+            if A_all is not None:
+                A_all = A_all[:max_train_windows]
+
         uniq, cnt = np.unique(ber_all, return_counts=True)
         dist = {int(u): int(c) for u, c in zip(uniq.tolist(), cnt.tolist())}
-        print(f"[TRAIN] Balanced BER window distribution: {dist} (total={len(ber_all)})")
+        print(f"[TRAIN] Multi-BER window distribution: {dist} (total={len(ber_all)}) balance_by_ber={bool(balance_by_ber)}")
 
-        return {"X": X_all, "Y": Y_all, "ber": ber_all}
+        out = {"X": X_all, "Y": Y_all, "ber": ber_all}
+        if A_all is not None:
+            out["adj"] = A_all
+        return out

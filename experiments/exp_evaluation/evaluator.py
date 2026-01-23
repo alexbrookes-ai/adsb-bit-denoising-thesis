@@ -4,159 +4,349 @@ experiments/exp_evaluation/evaluator.py
 ----------------------------------------------------------------------
 Model evaluation with stratified sampling.
 
-DROP-IN (updated 2026-01-19)
+DROP-IN (updated 2026-01-21)
 
-Fixes (carried + new):
-- Handles VAE dict outputs: {"recon_x": ..., "gate": ..., ...}
-- Uses robust input calling: tries named dict -> tuple -> raw tensor
-- Robust dataset batch unpacking
-- Always writes CSVs (pandas optional; falls back to csv module)
-- More reliable save_bits cap accounting
+Fixes:
+1) CRITICAL FIX (RMSE path shape bug):
+   - Previous RMSE accumulator could convert an entire (T,32) window into a
+     1056-length vector (T*32) and then compare against a 32-length vector,
+     causing: "Dimensions must be equal, but are 1056 and 32".
+   - We now ALWAYS center-slice to (B,32) before bits->float conversion.
 
-NEW (numeric stability + correctness):
-- Sanitizes decoded floats (nan/inf -> finite) and clips to physical bounds
-  (defaults to latitude [-90, 90], configurable via evaluation.clip_min/max)
-- Accumulates metrics in float64 and avoids overflow in diff*diff
-- Logs (once per file) when non-finite/clipped values were observed
+2) CRITICAL FIX (AoO / Superwindow double-pack during EVAL):
+   - Some pipelines (esp. AoO) already return AoO-packed windows (T = rf * ao_k).
+   - Evaluator previously called SuperwindowPacker again, multiplying T twice.
+   - We now use model_expected_T as authoritative and pack at most once.
 
-CRITICAL FIX (per-BER count correctness when bootstrap_repeats == 1):
-- When bootstrap_repeats<=1, eval_per_ber.csv aggregates directly across
-  per-file RMSEs so count reflects number of files evaluated (e.g., 10).
+3) Standardizes model calling to named inputs:
+      {"x_in": X, "adj_in": A}  or {"x_in": X}
 
-NEW (hypothesis testing support):
-- Optionally writes per-sample decoded float pairs for shrinkage/tail diagnostics:
-    eval_samples.csv with columns:
-      encoder, decoder, bootstrap, ber, file, y_true, y_pred
-- Controlled by evaluation.save_samples_csv (default True).
-- Caps to prevent runaway size:
-    evaluation.samples_cap_total (default 250000 rows)
-    evaluation.samples_cap_per_file (default 25000 rows)
+Outputs:
+  - eval_per_file.csv
+  - eval_per_ber.csv
+
+Schema:
+  A) BCE + bit_acc:
+     columns include: ber, mean_bce, std_bce, count_bce, mean_acc, std_acc, count_acc
+  B) RMSE:
+     columns include: ber, mean_rmse, std_rmse, n, min, max
 """
 
 from __future__ import annotations
 
 import os
 import math
-import csv
-from typing import Optional, Dict, Any, Tuple, List
+import traceback
+from typing import Optional, Dict, List, Tuple, Any
 
 import numpy as np
 import tensorflow as tf
 
-from experiments.data.sampling import StratifiedSampler
 from experiments.data.dataset_builder import DatasetBuilder
 from experiments.data.superwindow import SuperwindowPacker
 from experiments.builders.adjacency import AdjacencyBuilder
+
+# Needed for RMSE evaluation (bits -> float)
 from data_processing.bit_utils import tensor_to_float
 
-try:
-    import pandas as pd
-except Exception:
-    pd = None
 
+# --------------------------
+# Small helpers
+# --------------------------
 
-def _ensure_dir(p: str) -> None:
+def _safe_str(x: Any) -> str:
     try:
-        os.makedirs(p, exist_ok=True)
+        return str(x)
+    except Exception:
+        return "<?>"
+
+
+def _get(d: dict, *keys, default=None):
+    cur = d
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            return default
+        cur = cur[k]
+    return cur
+
+
+def _infer_int(config: dict, paths: List[Tuple[str, ...]], default: int) -> int:
+    for p in paths:
+        try:
+            v = _get(config, *p, default=None)
+            if v is None:
+                continue
+            return int(v)
+        except Exception:
+            continue
+    return int(default)
+
+
+def _infer_str(config: dict, paths: List[Tuple[str, ...]], default: str = "") -> str:
+    for p in paths:
+        try:
+            v = _get(config, *p, default=None)
+            if v is None:
+                continue
+            return str(v)
+        except Exception:
+            continue
+    return str(default)
+
+
+def _model_input_names(vae) -> List[str]:
+    """
+    Return Keras model input base names (e.g., ["x_in", "adj_in"]).
+    """
+    names: List[str] = []
+    try:
+        inputs = getattr(vae, "inputs", None)
+        if isinstance(inputs, (list, tuple)):
+            for inp in inputs:
+                try:
+                    nm = _safe_str(getattr(inp, "name", ""))
+                    base = nm.split(":")[0]
+                    if base:
+                        names.append(base)
+                except Exception:
+                    continue
+        else:
+            enc = getattr(vae, "encoder", None)
+            enc_inputs = getattr(enc, "inputs", None) if enc is not None else None
+            if isinstance(enc_inputs, (list, tuple)):
+                for inp in enc_inputs:
+                    try:
+                        nm = _safe_str(getattr(inp, "name", ""))
+                        base = nm.split(":")[0]
+                        if base:
+                            names.append(base)
+                    except Exception:
+                        continue
     except Exception:
         pass
 
+    out: List[str] = []
+    for n in names:
+        if n not in out:
+            out.append(n)
+    return out
 
-def _safe_basename(p: str) -> str:
+
+def _model_expects_adjacency(vae) -> bool:
     try:
-        return os.path.basename(p)
+        return "adj_in" in _model_input_names(vae)
     except Exception:
-        return str(p)
+        return False
 
 
-def _extract_recon(preds):
+def _requires_adjacency_from_config(config: dict) -> bool:
     """
-    Accepts:
-      - dict with key 'recon_x'
-      - tuple/list where recon is first element
-      - tensor
-    Returns: recon tensor
+    Best-effort heuristic detection if model likely needs adjacency.
     """
-    if isinstance(preds, dict):
-        if "recon_x" in preds:
-            return preds["recon_x"]
-        # fallback if older key(s)
-        for k in ("recon", "y_pred", "pred"):
-            if k in preds:
-                return preds[k]
-        raise ValueError(f"Model returned dict without recon_x (keys={list(preds.keys())})")
-
-    if isinstance(preds, (tuple, list)):
-        if len(preds) == 0:
-            raise ValueError("Model returned empty tuple/list.")
-        return preds[0]
-
-    return preds
-
-
-def _try_predict(vae, bx, ba=None):
-    """
-    Try calling the model in a few common input styles:
-      1) named dict: {"x_in": bx, "adj_in": ba}
-      2) tuple: (bx, ba)
-      3) raw: bx
-    """
-    # 1) named dict
     try:
-        if ba is not None:
-            return vae({"x_in": bx, "adj_in": ba}, training=False)
-        return vae({"x_in": bx}, training=False)
+        mt = _safe_str(config.get("model_type", "")).lower()
+        if "gnn" in mt:
+            return True
     except Exception:
         pass
 
-    # 2) tuple
     try:
-        if ba is not None:
-            return vae((bx, ba), training=False)
-        return vae(bx, training=False)
+        enc = _get(config, "model", "encoder", "type", default=None)
+        if isinstance(enc, str) and enc.strip().lower() == "gnn":
+            return True
     except Exception:
         pass
 
-    # 3) raw last resort
-    if ba is not None:
-        raise ValueError("Model could not be called with adjacency (named/tuple failed).")
-    return vae(bx, training=False)
+    for k in ("encoder", "encoder_type", "encoder.type"):
+        try:
+            v = config.get(k, None)
+            if isinstance(v, str) and v.strip().lower() == "gnn":
+                return True
+        except Exception:
+            pass
+
+    return False
 
 
-def _as_numpy(x) -> np.ndarray:
-    if hasattr(x, "numpy"):
-        return x.numpy()
-    return np.asarray(x)
-
-
-def _sanitize_float_array(
-    arr: np.ndarray,
-    clip_min: float,
-    clip_max: float,
-) -> Tuple[np.ndarray, int, int]:
+def _get_model_expected_T(vae) -> Optional[int]:
     """
-    Ensure decoded floats are safe for metric accumulation.
-
-    - Casts to float64
-    - Replaces NaN/inf with finite values
-    - Clips to [clip_min, clip_max]
-
-    Returns: (sanitized_arr, n_nonfinite, n_clipped)
+    Best-effort: return model's expected time dimension for x_in.
     """
-    x = np.asarray(arr, dtype=np.float64)
+    try:
+        inputs = getattr(vae, "inputs", None)
+        if isinstance(inputs, (list, tuple)) and inputs:
+            for inp in inputs:
+                try:
+                    nm = _safe_str(getattr(inp, "name", ""))
+                    base = nm.split(":")[0]
+                    if base.endswith("x_in") or base == "x_in":
+                        t = inp.shape[1]
+                        return int(t) if t is not None else None
+                except Exception:
+                    continue
+            try:
+                t = inputs[0].shape[1]
+                return int(t) if t is not None else None
+            except Exception:
+                pass
+    except Exception:
+        pass
 
-    nonfinite = ~np.isfinite(x)
-    n_nonfinite = int(np.sum(nonfinite))
-    if n_nonfinite:
-        # Deterministic mapping:
-        #  - NaN -> 0
-        #  - +inf -> clip_max
-        #  - -inf -> clip_min
-        x = np.nan_to_num(x, nan=0.0, posinf=clip_max, neginf=clip_min)
+    try:
+        enc = getattr(vae, "encoder", None)
+        shp = getattr(enc, "input_shape", None) if enc is not None else None
+        if shp is None:
+            return None
+        if isinstance(shp, (list, tuple)) and shp and isinstance(shp[0], (list, tuple)):
+            return int(shp[0][1])
+        if isinstance(shp, (list, tuple)) and len(shp) >= 2:
+            return int(shp[1])
+    except Exception:
+        pass
 
-    x_clipped = np.clip(x, clip_min, clip_max)
-    n_clipped = int(np.sum(x != x_clipped))
-    return x_clipped, n_nonfinite, n_clipped
+    return None
+
+
+def _unpack_packer_result(res: Any) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    SuperwindowPacker.pack() return shapes vary across versions.
+    Normalize into (X_sw, Y_sw) and ignore meta.
+    """
+    if isinstance(res, tuple):
+        if len(res) == 2:
+            a, b = res
+            # ((X,Y), meta)
+            if isinstance(a, (tuple, list)) and len(a) == 2 and not isinstance(b, np.ndarray):
+                return np.asarray(a[0]), np.asarray(a[1])
+            # (X,Y)
+            return np.asarray(a), np.asarray(b)
+        if len(res) >= 3:
+            return np.asarray(res[0]), np.asarray(res[1])
+    raise ValueError(f"[EVAL][ERROR] Unexpected SuperwindowPacker.pack() return type: {type(res)}")
+
+
+def _extract_recon(pred: Any) -> tf.Tensor:
+    """
+    Robustly extract reconstruction/probabilities tensor from various model outputs.
+    """
+    if isinstance(pred, tf.Tensor):
+        return pred
+    if isinstance(pred, (list, tuple)) and pred:
+        if isinstance(pred[0], tf.Tensor):
+            return pred[0]
+    if isinstance(pred, dict):
+        for k in ("recon", "reconstruction", "x_hat", "y_hat", "logits", "probs"):
+            v = pred.get(k, None)
+            if isinstance(v, tf.Tensor):
+                return v
+        for v in pred.values():
+            if isinstance(v, tf.Tensor):
+                return v
+    raise ValueError(f"[EVAL][ERROR] Could not extract recon tensor from model output type={type(pred)}")
+
+
+def _is_probabilistic_bits_tensor(x: tf.Tensor) -> bool:
+    """
+    Heuristic: treat as probabilistic bits if last dim is 32 and values are mostly in [0,1].
+    """
+    try:
+        if x.shape.rank is None:
+            return False
+        if x.shape.rank < 2:
+            return False
+        if x.shape[-1] != 32:
+            return False
+        # value-range check (cheap)
+        mn = tf.reduce_min(x)
+        mx = tf.reduce_max(x)
+        return bool((mn >= -0.25) and (mx <= 1.25))
+    except Exception:
+        return False
+
+
+def _maybe_sigmoid_bits(x: tf.Tensor) -> tf.Tensor:
+    """
+    If x looks like logits (outside [0,1]), apply sigmoid. Otherwise passthrough.
+    """
+    try:
+        mn = tf.reduce_min(x)
+        mx = tf.reduce_max(x)
+        if (mn < 0.0) or (mx > 1.0):
+            return tf.sigmoid(x)
+        return x
+    except Exception:
+        return tf.sigmoid(x)
+
+
+def _center_slice_bits(arr: Any) -> Any:
+    """
+    Center-slice a bits tensor/array to (B,32).
+
+    Accepted shapes:
+      - (B,32)                 -> unchanged
+      - (B,T,32)               -> take center timestep -> (B,32)
+
+    This is the CRITICAL fix for the 1056-vs-32 crash.
+    """
+    if isinstance(arr, tf.Tensor):
+        r = arr.shape.rank
+        if r == 2:
+            return arr
+        if r == 3:
+            t = tf.shape(arr)[1]
+            c = t // 2
+            return arr[:, c, :]
+        raise ValueError(f"[EVAL][ERROR] Unsupported tensor rank for bits: rank={r} shape={arr.shape}")
+
+    a = np.asarray(arr)
+    if a.ndim == 2:
+        return a
+    if a.ndim == 3:
+        c = a.shape[1] // 2
+        return a[:, c, :]
+    raise ValueError(f"[EVAL][ERROR] Unsupported array rank for bits: ndim={a.ndim} shape={a.shape}")
+
+
+def _bits_to_center_float(bits_32: tf.Tensor) -> tf.Tensor:
+    """
+    bits_32: (B,32) float32 in [0,1] or logits.
+    Returns: (B,) float32
+    """
+    bits_32 = tf.cast(bits_32, tf.float32)
+    bits_32 = _maybe_sigmoid_bits(bits_32)
+    # tensor_to_float is your repo helper (rounds internally)
+    y = tensor_to_float(bits_32)
+    # Normalize to (B,)
+    y = tf.reshape(y, [-1])
+    return y
+
+
+def _infer_eval_mode(config: dict) -> str:
+    """
+    Decide whether to evaluate using BCE+bit_acc or RMSE (decoded float).
+
+    Rule:
+      - If recon_type indicates BCE/CE -> "bce_acc"
+      - Else (mse/mae/unknown) -> "rmse"
+
+    This matches your exp0 loss sweep expectation (mse wants RMSE reporting),
+    while still supporting newer bit-probability evaluation.
+    """
+    recon_type = _infer_str(
+        config,
+        paths=[
+            ("loss_cfg", "recon_type"),
+            ("losses", "recon_type"),
+            ("loss", "recon_type"),
+            ("recon_type",),
+        ],
+        default="",
+    ).strip().lower()
+
+    if recon_type in ("bce", "binary_crossentropy", "xent", "crossentropy", "ce"):
+        return "bce_acc"
+    # default for mse/mae/huber/unknown:
+    return "rmse"
 
 
 class Evaluator:
@@ -176,251 +366,89 @@ class Evaluator:
         self.out_dir = out_dir
         self.use_single_file = use_single_file
 
-        _ensure_dir(self.out_dir)
-
-        # Eval config
         eval_cfg = config.get("evaluation", {}) or {}
         self.n_per_ber = int(eval_cfg.get("n_per_ber", 10))
+        self.eval_batch_size = int(eval_cfg.get("batch_size", 32))
 
-        # ber_levels:
-        raw_levels = eval_cfg.get("ber_levels", None)
-        if isinstance(raw_levels, (list, tuple)) and len(raw_levels) > 0:
-            try:
-                self.ber_levels = [int(b) for b in raw_levels]
-            except Exception:
-                self.ber_levels = None
-        else:
-            self.ber_levels = None
-
-        # Bootstrap evaluation (NO retraining)
+        # Bootstrap options (optional)
         self.bootstrap_repeats = int(eval_cfg.get("bootstrap_repeats", 1))
-        self.bootstrap_seed_stride = int(eval_cfg.get("bootstrap_seed_stride", 100000))
+        self.bootstrap_seed_stride = int(eval_cfg.get("bootstrap_seed_stride", 1000))
 
-        # Numeric safety: decoded float sanitization/clipping.
-        self.clip_min = float(eval_cfg.get("clip_min", -90.0))
-        self.clip_max = float(eval_cfg.get("clip_max", 90.0))
-        if self.clip_min > self.clip_max:
-            self.clip_min, self.clip_max = self.clip_max, self.clip_min
+        # BER levels for evaluation
+        self.ber_levels = eval_cfg.get("ber_levels", None)
+        if isinstance(self.ber_levels, (list, tuple)) and self.ber_levels:
+            self.ber_levels = [int(b) for b in self.ber_levels]
+        else:
+            self.ber_levels = None  # auto-detect
 
-        tr_cfg = config.get("training", {}) or {}
-        self.batch_size = int(tr_cfg.get("batch_size", 32))
+        self.base_seed = int(config.get("seed", 42))
+        self.model_type = _safe_str(config.get("model_type", ""))
 
-        self.save_bits = bool(eval_cfg.get("save_bits_npz", False))
-        self.bits_cap = int(eval_cfg.get("bits_cap", 100000))  # approx total elements stored
-
-        # ---- NEW: per-sample float export (hypothesis testing) ----
-        self.save_samples_csv = bool(eval_cfg.get("save_samples_csv", True))
-        self.samples_cap_total = int(eval_cfg.get("samples_cap_total", 250000))
-        self.samples_cap_per_file = int(eval_cfg.get("samples_cap_per_file", 25000))
-        self._sample_rows: List[dict] = []
-        self._sample_rows_total = 0
-        self._sample_rows_skipped = 0
-
-        # Best-effort tags (useful for aggregation scripts)
-        self._tag_encoder = "unknown"
-        self._tag_decoder = "unknown"
-        try:
-            mcfg = (config.get("model", {}) or {})
-            enc = mcfg.get("encoder") or mcfg.get("encoder_type") or config.get("encoder") or config.get("encoder_type")
-            dec = mcfg.get("decoder") or mcfg.get("decoder_type") or config.get("decoder") or config.get("decoder_type")
-            if isinstance(enc, str) and enc.strip():
-                self._tag_encoder = enc.strip()
-            if isinstance(dec, str) and dec.strip():
-                self._tag_decoder = dec.strip()
-        except Exception:
-            pass
-
-        # Helpers
+        # Builders
         self.builder = DatasetBuilder(config)
         self.packer = SuperwindowPacker(config)
         self.adj_builder = AdjacencyBuilder(config)
-        self.variant = str(config.get("model_type", ""))
 
-        # Base seed for evaluation sampling
-        self.base_seed = int(self.config.get("seed", 42))
+        # Model-derived expectations
+        self.model_expected_T = _get_model_expected_T(self.vae)
+        self.model_inputs = _model_input_names(self.vae)
+        self.adj_required = bool(_model_expects_adjacency(self.vae)) or bool(_requires_adjacency_from_config(config))
 
-    # -----------------------------
-    # Public entrypoint
-    # -----------------------------
-    def evaluate(self):
-        """Run full evaluation (optionally bootstrap-repeated)."""
-        print("\n" + "=" * 70)
-        print("EVALUATION")
-        print("=" * 70)
+        # Diagnostics only
+        self.base_T = _infer_int(
+            config,
+            paths=[
+                ("data", "receptive_field"),
+                ("data", "window_len"),
+                ("receptive_field",),
+                ("training", "receptive_field"),
+            ],
+            default=33,
+        )
+        self.cfg_ao_k = _infer_int(
+            config,
+            paths=[
+                ("attention", "ao_k"),
+                ("superwindow", "k"),
+                ("data", "superwindow_k"),
+                ("model", "superwindow", "k"),
+            ],
+            default=1,
+        )
 
-        if self.use_single_file:
-            print("[EVAL] Single-file mode (bootstrap disabled)")
-            files_map = self._get_evaluation_files(seed=self.base_seed)
-            results = self._run_one_pass(files_map, bootstrap_idx=None)
-            self._save_results(results, bootstrap_rows=None)
-            self._save_samples_csv_if_any()
-            print("\n[EVAL] Evaluation complete")
-            return
+        # Decide eval mode
+        self.eval_mode = _infer_eval_mode(config)
 
-        B = max(1, int(self.bootstrap_repeats))
+    # --------------------------
+    # File selection helpers
+    # --------------------------
 
-        # ---- CRITICAL FIX: if B==1, treat as NON-bootstrap and aggregate per-file RMSEs ----
-        if B == 1:
-            print(f"[EVAL] Stratified sampling: {self.n_per_ber} files/BER (no bootstrap)")
-            files_map = self._get_evaluation_files(seed=self.base_seed)
-            results = self._run_one_pass(files_map, bootstrap_idx=0)
-            self._save_results(results, bootstrap_rows=None)
-            self._save_samples_csv_if_any()
-            print("\n[EVAL] Evaluation complete")
-            return
-
-        print(f"[EVAL] Bootstrap stratified eval: B={B} repeats, {self.n_per_ber} files/BER each")
-
-        all_results: List[dict] = []
-        all_boot_rows: List[dict] = []
-
-        for b in range(B):
-            seed_b = int(self.base_seed) + int(self.bootstrap_seed_stride) * int(b)
-            print(f"\n[EVAL] Bootstrap {b+1}/{B} (seed={seed_b})")
-            files_map = self._get_evaluation_files(seed=seed_b)
-
-            if not files_map or all(len(v) == 0 for v in files_map.values()):
-                print("[WARN] No files to evaluate for this bootstrap (skipping)")
-                continue
-
-            results_b = self._run_one_pass(files_map, bootstrap_idx=b)
-            all_results.extend(results_b)
-
-            boot_rows_b = self._aggregate_bootstrap(results_b)
-            all_boot_rows.extend(boot_rows_b)
-
-        if not all_results:
-            print("[WARN] No results to save (all bootstraps empty?)")
-            return
-
-        self._save_results(all_results, bootstrap_rows=all_boot_rows)
-        self._save_samples_csv_if_any()
-        print("\n[EVAL] Evaluation complete")
-
-    # -----------------------------
-    # Sampling / file selection
-    # -----------------------------
-    def _iter_noise_files(self) -> List[str]:
-        """
-        Robustly obtain all noise files from FileDiscovery with minimal assumptions.
-        """
+    def _extract_ber(self, path: str) -> Optional[int]:
         fd = self.file_discovery
-        for meth in ("get_all_noise_files", "all_noise_files", "list_noise_files", "discover_noise_files"):
-            if hasattr(fd, meth):
-                try:
-                    out = getattr(fd, meth)()
-                    if out:
-                        return list(out)
-                except Exception:
-                    pass
-        # Last resort: try common attribute names
-        for attr in ("noise_files", "_noise_files"):
-            if hasattr(fd, attr):
-                try:
-                    out = getattr(fd, attr)
-                    if out:
-                        return list(out)
-                except Exception:
-                    pass
-        return []
-
-    def _extract_ber_from_filename(self, fname: str) -> Optional[int]:
-        """
-        Best-effort BER extraction:
-          - Prefer FileDiscovery helper(s) if present
-          - Otherwise fall back to simple pattern search "berXX"
-        """
-        fd = self.file_discovery
-        # Prefer FileDiscovery extractor if exists
         for meth in ("extract_ber", "_extract_ber", "get_ber_from_name"):
             if hasattr(fd, meth):
                 try:
-                    b = getattr(fd, meth)(fname)
-                    if b is None:
-                        return None
-                    return int(b)
+                    b = getattr(fd, meth)(path)
+                    return None if b is None else int(b)
                 except Exception:
                     pass
-
-        # Fallback: parse "ber10" / "BER_20" / etc.
-        s = fname.lower()
+        s = os.path.basename(path).lower()
         i = s.find("ber")
         if i < 0:
             return None
-        # scan digits after "ber"
         j = i + 3
-        digits = []
+        digs = []
         while j < len(s) and s[j].isdigit():
-            digits.append(s[j])
+            digs.append(s[j])
             j += 1
-        if not digits:
+        if not digs:
             return None
         try:
-            return int("".join(digits))
+            return int("".join(digs))
         except Exception:
             return None
 
-    def _detect_ber_levels(self) -> List[int]:
-        """Auto-detect BER levels present in noise_dir from filenames."""
-        levels = set()
-        for p in self._iter_noise_files():
-            b = self._extract_ber_from_filename(os.path.basename(p))
-            if b is not None:
-                levels.add(int(b))
-        return sorted(levels)
-
-    def _get_evaluation_files(self, seed: int) -> dict:
-        if self.use_single_file:
-            print("[EVAL] Single-file mode")
-            try:
-                # Prefer FileDiscovery's picker if it exists
-                if hasattr(self.file_discovery, "pick_noise_file"):
-                    fpath = self.file_discovery.pick_noise_file(ber_limit=100, pick_tag="eval_single")
-                else:
-                    # fallback: just take first noise file
-                    files = self._iter_noise_files()
-                    if not files:
-                        raise RuntimeError("No noise files found for single-file eval.")
-                    fpath = files[0]
-                return {999: [fpath]}
-            except Exception as e:
-                print(f"[WARN] Could not pick eval file: {e}")
-                return {}
-
-        ber_levels = self.ber_levels
-        if ber_levels is None:
-            ber_levels = self._detect_ber_levels()
-            if not ber_levels:
-                print("[WARN] Could not auto-detect ber_levels; no BER-tagged files?")
-                return {}
-            print(f"[EVAL] Auto-detected BER levels: {ber_levels}")
-
-        print(f"[EVAL] Stratified sampling: {self.n_per_ber} files/BER (seed={seed})")
-        sampler = StratifiedSampler(self.file_discovery, seed=int(seed))
-        return sampler.sample_files(self.n_per_ber, ber_levels)
-
-    # -----------------------------
-    # Per-file evaluation
-    # -----------------------------
-    def _run_one_pass(self, files_map: dict, bootstrap_idx: Optional[int]) -> List[dict]:
-        """Evaluate a single stratified draw (one bootstrap pass)."""
-        results: List[dict] = []
-        for ber in sorted(files_map.keys()):
-            files = files_map.get(ber, [])
-            if not files:
-                continue
-
-            print(f"\n--- BER {ber} ({len(files)} files) ---")
-            for fpath in files:
-                r = self._evaluate_file(fpath, ber, bootstrap_idx=bootstrap_idx)
-                if r is not None:
-                    results.append(r)
-        return results
-
     def _find_clean_counterpart(self, noise_path: str) -> str:
-        """
-        Robustly resolve clean counterpart for a given noise file.
-        """
         fd = self.file_discovery
         for meth in ("find_clean_counterpart", "get_clean_counterpart", "match_clean_file", "find_clean"):
             if hasattr(fd, meth):
@@ -428,401 +456,397 @@ class Evaluator:
                     return getattr(fd, meth)(noise_path)
                 except Exception:
                     pass
-        # fallback: try identity (some loaders can infer clean path)
         return noise_path
 
-    def _evaluate_file(self, fpath: str, ber: int, bootstrap_idx: Optional[int]) -> Optional[dict]:
-        try:
-            clean_path = self._find_clean_counterpart(fpath)
-            data = self.builder.load_pair(fpath, clean_path)
-            X, Y = data["X"], data["Y"]
+    def _list_all_noise_files(self) -> List[str]:
+        fd = self.file_discovery
+        for meth in ("get_all_noise_files", "all_noise_files", "list_noise_files", "discover_noise_files"):
+            if hasattr(fd, meth):
+                try:
+                    return list(getattr(fd, meth)() or [])
+                except Exception:
+                    pass
+        return []
 
-            (X_sw, Y_sw), _ = self.packer.pack(X, Y, self.variant)
-            A = self.adj_builder.build(X_sw, self.variant)
+    def _auto_detect_ber_levels(self) -> List[int]:
+        files = self._list_all_noise_files()
+        bers = sorted({b for b in (self._extract_ber(p) for p in files) if b is not None})
+        return bers
 
-            ds = self.builder.make_tf_dataset(X_sw, Y_sw, A, self.batch_size, shuffle=False)
-            metrics = self._compute_metrics(ds, fpath, ber, bootstrap_idx=bootstrap_idx)
-
-            out = {
-                "file": _safe_basename(fpath),
-                "ber": int(ber),
-                "rmse": float(metrics["rmse"]),
-                "mae": float(metrics["mae"]),
-                "samples": int(metrics["count"]),
-                "bootstrap": int(bootstrap_idx) if bootstrap_idx is not None else 0,
-            }
-
-            print(f"    {_safe_basename(fpath)}: RMSE={out['rmse']:.4f}  (n={out['samples']})")
-            return out
-
-        except Exception as e:
-            print(f"[ERR] Failed evaluating {_safe_basename(fpath)}: {e}")
-            return None
-
-    # -----------------------------
-    # Hypothesis-test per-sample export
-    # -----------------------------
-    def _maybe_collect_samples(
-        self,
-        y_true: np.ndarray,
-        y_pred: np.ndarray,
-        fpath: str,
-        ber: int,
-        bootstrap_idx: Optional[int],
-        per_file_counter: List[int],
-    ) -> None:
+    def _select_eval_files_per_ber(self, bers: List[int], seed: int) -> Dict[int, List[str]]:
         """
-        Collect per-sample rows for hypothesis testing.
-
-        Caps:
-          - total rows: self.samples_cap_total
-          - per file:   self.samples_cap_per_file
-
-        per_file_counter is a single-element list so we can mutate it across batches.
+        Prefer FileDiscovery helper if available. Else stratify by parsing filenames.
         """
-        if not self.save_samples_csv:
-            return
-        if self.samples_cap_total <= 0 or self.samples_cap_per_file <= 0:
-            return
-        if self._sample_rows_total >= self.samples_cap_total:
-            self._sample_rows_skipped += int(np.size(y_true))
-            return
+        fd = self.file_discovery
+        for meth in ("select_eval_files_per_ber", "pick_eval_files_per_ber", "sample_eval_files_per_ber"):
+            if hasattr(fd, meth):
+                try:
+                    out = getattr(fd, meth)(bers, self.n_per_ber, seed)
+                    if isinstance(out, dict) and out:
+                        return {int(k): list(v) for k, v in out.items()}
+                except TypeError:
+                    try:
+                        out = getattr(fd, meth)(bers, self.n_per_ber)
+                        if isinstance(out, dict) and out:
+                            return {int(k): list(v) for k, v in out.items()}
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
 
-        yt = np.asarray(y_true, dtype=np.float64).reshape(-1)
-        yp = np.asarray(y_pred, dtype=np.float64).reshape(-1)
-        n = min(int(yt.size), int(yp.size))
-        if n <= 0:
-            return
+        files = self._list_all_noise_files()
+        by_ber: Dict[int, List[str]] = {}
+        for p in files:
+            b = self._extract_ber(p)
+            if b is None or int(b) not in bers:
+                continue
+            by_ber.setdefault(int(b), []).append(p)
 
-        remaining_total = int(self.samples_cap_total - self._sample_rows_total)
-        remaining_file = int(self.samples_cap_per_file - per_file_counter[0])
-        take = int(min(n, remaining_total, remaining_file))
-        if take <= 0:
-            self._sample_rows_skipped += int(n)
-            return
+        rs = np.random.RandomState(int(seed))
+        out: Dict[int, List[str]] = {}
+        for b in bers:
+            cand = sorted(by_ber.get(int(b), []))
+            if not cand:
+                out[int(b)] = []
+                continue
+            if self.use_single_file:
+                out[int(b)] = [cand[0]]
+                continue
+            k = min(int(self.n_per_ber), len(cand))
+            idx = rs.choice(len(cand), size=k, replace=False)
+            out[int(b)] = [cand[i] for i in idx]
+        return out
 
-        base = _safe_basename(fpath)
-        bidx = int(bootstrap_idx) if bootstrap_idx is not None else 0
+    # --------------------------
+    # Packing + inputs
+    # --------------------------
 
-        for i in range(take):
-            self._sample_rows.append(
-                {
-                    "encoder": self._tag_encoder,
-                    "decoder": self._tag_decoder,
-                    "bootstrap": bidx,
-                    "ber": int(ber),
-                    "file": base,
-                    "y_true": float(yt[i]),
-                    "y_pred": float(yp[i]),
-                }
-            )
+    def _pack_once_guard(self, X: np.ndarray, Y: np.ndarray, src: str) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Prevent AoO superwindow being applied twice during evaluation.
 
-        self._sample_rows_total += take
-        per_file_counter[0] += take
+        - If model_expected_T known and X already matches it -> skip packing.
+        - Else pack exactly once and validate output matches model_expected_T (if known).
+        """
+        X = np.asarray(X)
+        Y = np.asarray(Y)
+        if X.ndim < 2:
+            raise ValueError(f"[EVAL][ERROR] X has invalid rank: X.shape={X.shape} src={src}")
 
-        if take < n:
-            self._sample_rows_skipped += int(n - take)
+        cur_T = int(X.shape[1])
 
-    # -----------------------------
-    # Metric computation
-    # -----------------------------
-    def _compute_metrics(self, ds, fpath: str, ber: int, bootstrap_idx: Optional[int]) -> Dict[str, Any]:
-        mse_sum = np.float64(0.0)
-        mae_sum = np.float64(0.0)
-        count = 0
+        if self.model_expected_T is not None:
+            want_T = int(self.model_expected_T)
+            if cur_T == want_T:
+                return np.asarray(X, dtype=np.float32), np.asarray(Y, dtype=np.float32)
 
-        stored_preds = []
-        stored_trues = []
-        stored_elems = 0  # approx elements stored
+            res = self.packer.pack(X, Y, model_type=self.model_type)
+            X_sw, Y_sw = _unpack_packer_result(res)
 
-        warned = False
-        per_file_sample_count = [0]  # mutable counter for cap enforcement
-
-        for batch in ds:
-            bx, by, ba = self._unpack_batch(batch)
-
-            preds = _try_predict(self.vae, bx, ba=ba)
-            recon_bits = _extract_recon(preds)
-
-            # Convert bits -> floats (repo utility)
-            pred_f = tensor_to_float(recon_bits)
-            true_f = tensor_to_float(by)
-
-            pred_np = _as_numpy(pred_f)
-            true_np = _as_numpy(true_f)
-
-            pred_np, n_nf_p, n_clip_p = _sanitize_float_array(pred_np, self.clip_min, self.clip_max)
-            true_np, n_nf_t, n_clip_t = _sanitize_float_array(true_np, self.clip_min, self.clip_max)
-
-            if (n_nf_p or n_nf_t or n_clip_p or n_clip_t) and not warned:
-                warned = True
-                base = _safe_basename(fpath)
-                print(
-                    f"      [WARN] Sanitized decoded floats in {base}: "
-                    f"pred(nonfinite={n_nf_p}, clipped={n_clip_p}), "
-                    f"true(nonfinite={n_nf_t}, clipped={n_clip_t}). "
-                    f"Using clip=[{self.clip_min},{self.clip_max}]."
+            out_T = int(X_sw.shape[1]) if X_sw.ndim >= 2 else -1
+            if out_T != want_T:
+                raise ValueError(
+                    "[EVAL][ERROR] Superwindow pack guard failed to match model expected T.\n"
+                    f"  src={src}\n"
+                    f"  model_expected_T={want_T}\n"
+                    f"  before_pack_T={cur_T} after_pack_T={out_T}\n"
+                    f"  X_before_shape={tuple(X.shape)} X_after_shape={tuple(X_sw.shape)}\n"
+                    f"  base_T={self.base_T} cfg_ao_k={self.cfg_ao_k}\n"
+                    "  NOTE: This is the classic double-pack symptom (e.g., 132 -> 528)."
                 )
 
-            # Per-sample export (capped)
-            self._maybe_collect_samples(
-                y_true=true_np,
-                y_pred=pred_np,
-                fpath=fpath,
-                ber=int(ber),
-                bootstrap_idx=bootstrap_idx,
-                per_file_counter=per_file_sample_count,
+            return np.asarray(X_sw, dtype=np.float32), np.asarray(Y_sw, dtype=np.float32)
+
+        # No model_expected_T: do one pack only (best effort).
+        res = self.packer.pack(X, Y, model_type=self.model_type)
+        X_sw, Y_sw = _unpack_packer_result(res)
+        return np.asarray(X_sw, dtype=np.float32), np.asarray(Y_sw, dtype=np.float32)
+
+    def _make_inputs(self, Xb: np.ndarray, Ab: Optional[np.ndarray]) -> Dict[str, tf.Tensor]:
+        x = tf.convert_to_tensor(Xb, dtype=tf.float32)
+        if Ab is not None:
+            a = tf.convert_to_tensor(Ab, dtype=tf.float32)
+            return {"x_in": x, "adj_in": a}
+        return {"x_in": x}
+
+    # --------------------------
+    # BCE + bit_acc metrics
+    # --------------------------
+
+    @tf.function
+    def _batch_bce_and_acc(self, y_true: tf.Tensor, y_pred: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor, tf.Tensor]:
+        """
+        Returns (sum_bce, sum_correct, n_bits) for the batch.
+        """
+        y_true = tf.cast(y_true, tf.float32)
+        y_pred = tf.cast(y_pred, tf.float32)
+
+        bce_elem = tf.keras.backend.binary_crossentropy(y_true, y_pred)  # elementwise
+        sum_bce = tf.reduce_sum(bce_elem)
+
+        y_hat = tf.cast(y_pred > 0.5, tf.float32)
+        sum_correct = tf.reduce_sum(tf.cast(tf.equal(y_hat, y_true), tf.float32))
+
+        n_bits = tf.cast(tf.size(bce_elem), tf.float32)
+        return sum_bce, sum_correct, n_bits
+
+    # --------------------------
+    # RMSE accumulators
+    # --------------------------
+
+    @tf.function
+    def _batch_rmse_accumulators(self, y_true_bits: tf.Tensor, y_pred_any: tf.Tensor) -> Tuple[tf.Tensor, tf.Tensor]:
+        """
+        Return (sum_sq, n_valid) comparing decoded center-floats.
+
+        CRITICAL:
+          y_true_bits must be center-sliced to (B,32) before conversion
+          y_pred_any may be bits/logits (B,32) or (B,T,32), or float (B,1)/(B,)
+        """
+        # Center-slice true bits to (B,32)
+        y_true_bits = _center_slice_bits(y_true_bits)
+        y_true_bits = tf.cast(y_true_bits, tf.float32)
+        y_true_f = _bits_to_center_float(y_true_bits)  # (B,)
+
+        # Convert predictions to floats
+        yp = y_pred_any
+        yp_rank = yp.shape.rank
+
+        # If pred already float-like
+        if yp_rank == 1:
+            mu = tf.cast(yp, tf.float32)
+        elif yp_rank == 2 and (yp.shape[-1] == 1):
+            mu = tf.reshape(tf.cast(yp, tf.float32), [-1])
+        elif yp_rank == 3 and (yp.shape[-1] == 1):
+            t = tf.shape(yp)[1]
+            c = t // 2
+            mu = tf.reshape(tf.cast(yp[:, c, :], tf.float32), [-1])
+        else:
+            # Treat as bits/logits; center-slice to (B,32) then bits->float
+            yp_bits = _center_slice_bits(yp)
+            yp_bits = tf.cast(yp_bits, tf.float32)
+            mu = _bits_to_center_float(yp_bits)
+
+        # Valid mask
+        mu_valid = tf.math.is_finite(mu) & tf.math.is_finite(y_true_f)
+        mu_v = tf.boolean_mask(mu, mu_valid)
+        yt_v = tf.boolean_mask(y_true_f, mu_valid)
+
+        diff = mu_v - yt_v
+        sum_sq = tf.reduce_sum(tf.square(diff))
+        n_valid = tf.cast(tf.size(diff), tf.float32)
+        return sum_sq, n_valid
+
+    # --------------------------
+    # File eval
+    # --------------------------
+
+    def _eval_one_file_bce(self, noise_path: str) -> Tuple[float, float, int]:
+        """
+        Returns: (bce_mean, acc_mean, n_bits)
+        """
+        clean_path = self._find_clean_counterpart(noise_path)
+        data = self.builder.load_pair(noise_path, clean_path)
+        if not isinstance(data, dict) or "X" not in data or "Y" not in data:
+            raise ValueError(f"[EVAL][ERROR] DatasetBuilder.load_pair must return dict with keys X,Y. got={type(data)}")
+
+        X, Y = data["X"], data["Y"]
+        X, Y = self._pack_once_guard(X, Y, src=os.path.basename(noise_path))
+
+        A = None
+        if self.adj_required:
+            A = self.adj_builder.build(X, self.model_type)
+            A = np.asarray(A, dtype=np.float32)
+
+        n = int(len(X))
+        if n <= 0:
+            return float("nan"), float("nan"), 0
+
+        sum_bce = 0.0
+        sum_correct = 0.0
+        sum_bits = 0.0
+
+        bs = max(1, int(self.eval_batch_size))
+        for i in range(0, n, bs):
+            Xb = X[i:i + bs]
+            Yb = Y[i:i + bs]
+            Ab = A[i:i + bs] if A is not None else None
+
+            inputs = self._make_inputs(Xb, Ab)
+            pred = self.vae(inputs, training=False)
+            recon = _extract_recon(pred)
+
+            # If recon is windowed, compare windowed; if center-only, center-slice Y
+            if recon.shape.rank == 2 and recon.shape[-1] == 32:
+                Yb_use = _center_slice_bits(tf.convert_to_tensor(Yb, tf.float32))
+            else:
+                Yb_use = tf.convert_to_tensor(Yb, tf.float32)
+
+            recon = _maybe_sigmoid_bits(tf.cast(recon, tf.float32))
+
+            sb, sc, nb = self._batch_bce_and_acc(tf.cast(Yb_use, tf.float32), recon)
+            sum_bce += float(sb.numpy())
+            sum_correct += float(sc.numpy())
+            sum_bits += float(nb.numpy())
+
+        if sum_bits <= 0:
+            return float("nan"), float("nan"), 0
+
+        return float(sum_bce / sum_bits), float(sum_correct / sum_bits), int(sum_bits)
+
+    def _eval_one_file_rmse(self, noise_path: str) -> Tuple[float, int]:
+        """
+        Returns: (rmse, n_valid)
+        """
+        clean_path = self._find_clean_counterpart(noise_path)
+        data = self.builder.load_pair(noise_path, clean_path)
+        if not isinstance(data, dict) or "X" not in data or "Y" not in data:
+            raise ValueError(f"[EVAL][ERROR] DatasetBuilder.load_pair must return dict with keys X,Y. got={type(data)}")
+
+        X, Y = data["X"], data["Y"]
+        X, Y = self._pack_once_guard(X, Y, src=os.path.basename(noise_path))
+
+        A = None
+        if self.adj_required:
+            A = self.adj_builder.build(X, self.model_type)
+            A = np.asarray(A, dtype=np.float32)
+
+        n = int(len(X))
+        if n <= 0:
+            return float("nan"), 0
+
+        sum_sq = 0.0
+        n_valid = 0.0
+
+        bs = max(1, int(self.eval_batch_size))
+        for i in range(0, n, bs):
+            Xb = X[i:i + bs]
+            Yb = Y[i:i + bs]
+            Ab = A[i:i + bs] if A is not None else None
+
+            inputs = self._make_inputs(Xb, Ab)
+            pred = self.vae(inputs, training=False)
+            recon = _extract_recon(pred)
+
+            ss, nv = self._batch_rmse_accumulators(
+                tf.convert_to_tensor(Yb, tf.float32),
+                tf.cast(recon, tf.float32),
             )
+            sum_sq += float(ss.numpy())
+            n_valid += float(nv.numpy())
 
-            diff = (pred_np - true_np).astype(np.float64, copy=False)
-            mse_sum += np.sum(diff * diff, dtype=np.float64)
-            mae_sum += np.sum(np.abs(diff), dtype=np.float64)
-            count += int(diff.size)
+        if n_valid <= 0:
+            return float("nan"), 0
 
-            # Store bits (optional)
-            if self.save_bits and stored_elems < self.bits_cap:
+        rmse = math.sqrt(sum_sq / n_valid)
+        return float(rmse), int(n_valid)
+
+    # --------------------------
+    # Public API
+    # --------------------------
+
+    def evaluate(self) -> None:
+        os.makedirs(self.out_dir, exist_ok=True)
+
+        bers = self.ber_levels
+        if bers is None:
+            bers = self._auto_detect_ber_levels()
+            print(f"[EVAL] Auto-detected BER levels: {bers}")
+        else:
+            bers = [int(b) for b in bers]
+            print(f"[EVAL] Using configured BER levels: {bers}")
+
+        print(f"[EVAL] Eval mode: {self.eval_mode}")
+        print(f"[EVAL] Stratified sampling: {self.n_per_ber} files/BER (seed={self.base_seed})")
+
+        files_per_ber = self._select_eval_files_per_ber(bers, seed=self.base_seed)
+
+        rows: List[Dict[str, Any]] = []
+
+        for ber in bers:
+            ber = int(ber)
+            files = files_per_ber.get(ber, []) or []
+            print(f"\n--- BER {ber} ({len(files)} files) ---")
+            for p in files:
                 try:
-                    rb = recon_bits.numpy().astype(np.float16, copy=False)
-                    tb = by.numpy().astype(np.float16, copy=False)
-                    stored_preds.append(rb)
-                    stored_trues.append(tb)
-                    stored_elems += int(rb.size) + int(tb.size)
+                    if self.eval_mode == "bce_acc":
+                        bce, acc, n_bits = self._eval_one_file_bce(p)
+                        print(f"    {os.path.basename(p)}: BCE={bce:.6f}  bit_acc={acc:.4f}  (bits={n_bits})")
+                        rows.append(
+                            {
+                                "ber": ber,
+                                "file": os.path.basename(p),
+                                "bce": float(bce),
+                                "bit_acc": float(acc),
+                                "n_bits": int(n_bits),
+                            }
+                        )
+                    else:
+                        rmse, n_valid = self._eval_one_file_rmse(p)
+                        print(f"    {os.path.basename(p)}: RMSE={rmse:.6f}  (n={n_valid})")
+                        rows.append(
+                            {
+                                "ber": ber,
+                                "file": os.path.basename(p),
+                                "rmse": float(rmse),
+                                "n": int(n_valid),
+                            }
+                        )
                 except Exception as e:
-                    print(f"      [WARN] save_bits failed on batch for {_safe_basename(fpath)}: {e}")
+                    print(f"    [ERR] Failed evaluating {os.path.basename(p)}: {e}")
+                    continue
 
-        if self.save_bits and stored_preds:
-            self._save_bits(fpath, stored_preds, stored_trues, bootstrap_idx=bootstrap_idx)
-
-        if count <= 0:
-            return {"rmse": 0.0, "mae": 0.0, "count": 0}
-
-        rmse = float(math.sqrt(float(mse_sum / np.float64(count))))
-        mae = float(mae_sum / np.float64(count))
-
-        if not np.isfinite(rmse) or not np.isfinite(mae):
-            base = _safe_basename(fpath)
-            print(f"      [ERR] Non-finite metric after sanitization in {base}: rmse={rmse}, mae={mae}, count={count}.")
-            rmse = float("inf") if not np.isfinite(rmse) else rmse
-            mae = float("inf") if not np.isfinite(mae) else mae
-
-        return {"rmse": rmse, "mae": mae, "count": count}
-
-    def _unpack_batch(self, batch) -> Tuple[tf.Tensor, tf.Tensor, Optional[tf.Tensor]]:
-        """
-        Supports common dataset yields:
-          - (x, y)
-          - ((x, a), y)
-          - ({...}, y)
-        Returns: (bx, by, ba_or_None)
-        """
-        if isinstance(batch, (tuple, list)) and len(batch) >= 2:
-            x = batch[0]
-            y = batch[1]
-
-            if isinstance(x, dict):
-                bx = x.get("x_in", x.get("x", None))
-                ba = x.get("adj_in", x.get("adj", None))
-                if bx is None:
-                    raise ValueError("Batch dict input missing x_in/x.")
-                return bx, y, ba
-
-            if isinstance(x, (tuple, list)) and len(x) >= 2:
-                return x[0], y, x[1]
-
-            return x, y, None
-
-        raise ValueError(f"Unexpected batch structure: type={type(batch)}")
-
-    # -----------------------------
-    # Artifact saves
-    # -----------------------------
-    def _save_bits(self, fpath: str, preds: list, trues: list, bootstrap_idx: Optional[int]) -> None:
-        cat_p = np.concatenate(preds, axis=0)
-        cat_t = np.concatenate(trues, axis=0)
-
-        base = _safe_basename(fpath).replace(".npz", "").replace(".csv", "")
-        btag = f"_b{int(bootstrap_idx)}" if bootstrap_idx is not None else ""
-        npz_name = f"{base}{btag}_eval_bits.npz"
-        npz_path = os.path.join(self.out_dir, npz_name)
-
-        np.savez_compressed(npz_path, y_pred=cat_p, y_true=cat_t)
-        print(f"      Saved bits: {npz_name}")
-
-    def _save_samples_csv_if_any(self) -> None:
-        """
-        Writes eval_samples.csv if enabled and any rows were collected.
-        Uses pandas if available, otherwise csv module.
-        """
-        if not self.save_samples_csv:
-            return
-        if not self._sample_rows:
-            return
-
-        out_path = os.path.join(self.out_dir, "eval_samples.csv")
-        _ensure_dir(self.out_dir)
-
-        cols = ["encoder", "decoder", "bootstrap", "ber", "file", "y_true", "y_pred"]
-
-        try:
-            if pd is not None:
-                df = pd.DataFrame(self._sample_rows)
-                for c in cols:
-                    if c not in df.columns:
-                        df[c] = ""
-                df = df[cols]
-                df.to_csv(out_path, index=False)
-            else:
-                with open(out_path, "w", newline="") as f:
-                    w = csv.DictWriter(f, fieldnames=cols)
-                    w.writeheader()
-                    for r in self._sample_rows:
-                        w.writerow({k: r.get(k, "") for k in cols})
-
-            msg = f"[OK] Wrote eval_samples.csv: {out_path} (rows={len(self._sample_rows)})"
-            if self._sample_rows_skipped:
-                msg += f"  [skipped={self._sample_rows_skipped} due to caps]"
-            print(msg)
-        except Exception as e:
-            print(f"[WARN] Failed to write eval_samples.csv: {e}")
-
-    # -----------------------------
-    # Aggregation + CSV writing
-    # -----------------------------
-    def _aggregate_bootstrap(self, results: List[dict]) -> List[dict]:
-        """
-        Build per-bootstrap-per-BER summary rows from per-file results.
-        Output rows: bootstrap, ber, mean, std, count
-        """
-        if not results:
-            return []
-
-        by = {}
-        for r in results:
-            b = int(r.get("bootstrap", 0))
-            ber = int(r.get("ber", -1))
-            rmse = float(r.get("rmse", 0.0))
-            by.setdefault((b, ber), []).append(rmse)
-
-        rows = []
-        for (b, ber), vals in sorted(by.items(), key=lambda t: (t[0][0], t[0][1])):
-            arr = np.asarray(vals, dtype=np.float64)
-            arr = arr[np.isfinite(arr)]
-            if arr.size == 0:
-                mean = float("inf")
-                std = float("nan")
-                n = 0
-            else:
-                mean = float(np.mean(arr))
-                std = float(np.std(arr, ddof=0))
-                n = int(arr.size)
-
-            rows.append({"bootstrap": b, "ber": ber, "mean": mean, "std": std, "count": n})
-        return rows
-
-    def _save_results(self, results: list, bootstrap_rows: Optional[List[dict]]) -> None:
-        if not results:
+        if not rows:
             print("[WARN] No results to save")
             return
 
-        _ensure_dir(self.out_dir)
-
-        per_file_path = os.path.join(self.out_dir, "eval_per_file.csv")
-        per_ber_boot_path = os.path.join(self.out_dir, "eval_per_ber_bootstrap.csv")
-        per_ber_path = os.path.join(self.out_dir, "eval_per_ber.csv")
-
-        # --- pandas path ---
-        if pd is not None:
-            df = pd.DataFrame(results)
+        # Save per-file + per-BER
+        try:
+            import pandas as pd
+            df = pd.DataFrame(rows)
+            per_file_path = os.path.join(self.out_dir, "eval_per_file.csv")
             df.to_csv(per_file_path, index=False)
             print(f"\n[EVAL] Saved per-file results: {per_file_path}")
 
-            if bootstrap_rows is not None and len(bootstrap_rows) > 0:
-                dfb = pd.DataFrame(bootstrap_rows)
-                dfb.to_csv(per_ber_boot_path, index=False)
-                print(f"[EVAL] Saved per-bootstrap per-BER: {per_ber_boot_path}")
-
-                dfb2 = dfb[np.isfinite(dfb["mean"].to_numpy(dtype=np.float64))]
-                agg = dfb2.groupby("ber")["mean"].agg(["mean", "std", "count"]).reset_index()
-                agg.to_csv(per_ber_path, index=False)
-
-                print("\n[SUMMARY] Per-BER RMSE across bootstraps (mean of means ± std):")
-                print(agg.to_string(index=False))
+            if self.eval_mode == "bce_acc":
+                g = df.groupby("ber", as_index=False)
+                per_ber = g.agg(
+                    mean_bce=("bce", "mean"),
+                    std_bce=("bce", "std"),
+                    count_bce=("bce", "count"),
+                    mean_acc=("bit_acc", "mean"),
+                    std_acc=("bit_acc", "std"),
+                    count_acc=("bit_acc", "count"),
+                )
+                print("\n[SUMMARY] Per-BER (BCE + bit_acc):")
+                print(per_ber.to_string(index=False))
+                per_ber_path = os.path.join(self.out_dir, "eval_per_ber.csv")
+                per_ber.to_csv(per_ber_path, index=False)
                 print(f"\n[EVAL] Saved per-BER summary: {per_ber_path}")
-                return
+            else:
+                g = df.groupby("ber", as_index=False)
+                per_ber = g.agg(
+                    mean_rmse=("rmse", "mean"),
+                    std_rmse=("rmse", "std"),
+                    n=("rmse", "count"),
+                    min=("rmse", "min"),
+                    max=("rmse", "max"),
+                )
+                print("\n[SUMMARY] Per-BER (RMSE):")
+                print(per_ber.to_string(index=False))
+                per_ber_path = os.path.join(self.out_dir, "eval_per_ber.csv")
+                per_ber.to_csv(per_ber_path, index=False)
+                print(f"\n[EVAL] Saved per-BER summary: {per_ber_path}")
 
-            # No bootstrap: aggregate across files
-            grp = df.groupby("ber")["rmse"].agg(["mean", "std", "count"]).reset_index()
-            grp.to_csv(per_ber_path, index=False)
+        except Exception as e:
+            print(f"[EVAL][ERROR] Failed saving CSV outputs: {e}")
+            traceback.print_exc()
 
-            print("\n[SUMMARY] Per-BER RMSE:")
-            print(grp.to_string(index=False))
-            print(f"\n[EVAL] Saved per-BER summary: {per_ber_path}")
-            return
+        print("\n[EVAL] Evaluation complete")
 
-        # --- csv fallback ---
-        keys = ["bootstrap", "file", "ber", "rmse", "mae", "samples"]
-        with open(per_file_path, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=keys)
-            w.writeheader()
-            for r in results:
-                w.writerow({k: r.get(k, "") for k in keys})
-        print(f"\n[EVAL] Saved per-file results: {per_file_path}")
+    # Back-compat aliases
+    def run(self) -> None:
+        self.evaluate()
 
-        if bootstrap_rows is not None and len(bootstrap_rows) > 0:
-            with open(per_ber_boot_path, "w", newline="") as f:
-                w = csv.DictWriter(f, fieldnames=["bootstrap", "ber", "mean", "std", "count"])
-                w.writeheader()
-                for row in bootstrap_rows:
-                    w.writerow(row)
-            print(f"[EVAL] Saved per-bootstrap per-BER: {per_ber_boot_path}")
-
-            by_ber = {}
-            for row in bootstrap_rows:
-                ber = int(row["ber"])
-                mean = float(row["mean"])
-                if np.isfinite(mean):
-                    by_ber.setdefault(ber, []).append(mean)
-
-            rows = []
-            for ber in sorted(by_ber.keys()):
-                vals = np.asarray(by_ber[ber], dtype=np.float64)
-                mean = float(np.mean(vals)) if vals.size else float("inf")
-                std = float(np.std(vals, ddof=0)) if vals.size else float("nan")
-                rows.append({"ber": ber, "mean": mean, "std": std, "count": int(vals.size)})
-
-            with open(per_ber_path, "w", newline="") as f:
-                w = csv.DictWriter(f, fieldnames=["ber", "mean", "std", "count"])
-                w.writeheader()
-                for row in rows:
-                    w.writerow(row)
-
-            print("\n[SUMMARY] Per-BER RMSE across bootstraps (mean of means ± std):")
-            for row in rows:
-                print(f" ber={row['ber']:>4}  mean={row['mean']:.6f}  std={row['std']:.6f}  n_boot={row['count']}")
-            print(f"\n[EVAL] Saved per-BER summary: {per_ber_path}")
-            return
-
-        # no bootstrap: aggregate across files
-        by_ber = {}
-        for r in results:
-            b = int(r.get("ber", 0))
-            by_ber.setdefault(b, []).append(float(r.get("rmse", 0.0)))
-
-        rows = []
-        for b in sorted(by_ber.keys()):
-            vals = np.asarray(by_ber[b], dtype=np.float64)
-            vals = vals[np.isfinite(vals)]
-            mean = float(np.mean(vals)) if vals.size else float("inf")
-            std = float(np.std(vals, ddof=0)) if vals.size else float("nan")
-            rows.append({"ber": b, "mean": mean, "std": std, "count": int(vals.size)})
-
-        with open(per_ber_path, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=["ber", "mean", "std", "count"])
-            w.writeheader()
-            for row in rows:
-                w.writerow(row)
-
-        print("\n[SUMMARY] Per-BER RMSE:")
-        for row in rows:
-            print(f" ber={row['ber']:>4}  mean={row['mean']:.6f}  std={row['std']:.6f}  n_files={row['count']}")
-        print(f"\n[EVAL] Saved per-BER summary: {per_ber_path}")
+    def eval(self) -> None:
+        self.evaluate()

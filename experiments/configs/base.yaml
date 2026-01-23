@@ -80,18 +80,18 @@ lr_plateau:
 checkpoints:
   enabled: true
 
-# Training curriculum (runner supports:
-#  - fixed warmup (enabled=true, per_epoch=false) using `bers`
-#  - per-epoch reload curriculum (enabled=true, per_epoch=true) cycling through `bers`
 train_curriculum:
   enabled: false
-  per_epoch: false
-  bers: [10, 20, 30]                  # runner expects `bers` (NOT stages)
-  window_cap: 256                     # cap used by fixed warmup only (safe to keep)
 
-# Optional adjacency defaults (safe to omit; runner auto-configures)
-# adjacency:
-#   bit_order: msb_first
-#   add_identity_for_unchanged: true
-#   bucket_persistence: 1.0
-# adjacency_dtype: float32
+training:
+  mode: round_robin
+  balance_ber: true
+  batch_size: 32
+  max_train_windows: 256
+  train_bers: [10, 20, 30, 40]
+  round_robin:
+    enabled: true
+    yield_named_inputs: true
+    input_name_x: "x_in"
+    input_name_adj: "adj_in"
+

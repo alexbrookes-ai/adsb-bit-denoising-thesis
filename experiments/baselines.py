@@ -7,6 +7,7 @@ Baselines for Exp1 (u32 bit-window denoising).
 
 Methods:
   - identity: center float from noisy bits
+  - bitmean: mean of k adjacent BIT frames around center -> threshold >0.5 -> decode to float
   - median: median filter over noisy float window
   - kf: constant-velocity Kalman filter forward pass
   - rts: RTS smoother (forward+backward)
@@ -19,6 +20,15 @@ CRITICAL FIX (2026-01-11):
 CRITICAL:
 - This repo's load_one_pair_by_paths requires `receptive_field` positional arg.
   We infer it from CLI (default 33) and pass it to every load call.
+
+NEW (2026-01-21):
+- Added `bitmean` baseline:
+    averages k adjacent time steps in BIT space per-bit, thresholds >0.5 to bits,
+    then decodes to float.
+- RF training selection is now NON-DETERMINISTIC:
+    - training file picks are random (not tied to --seed)
+    - windows within a picked file are randomly sampled (not top-of-file slices)
+  (Evaluation file selection remains deterministic given --seed for fairness.)
 
 Outputs:
   results/exp1/baselines/<run_name>/
@@ -38,6 +48,7 @@ import math
 import time
 import argparse
 import hashlib
+import random
 from dataclasses import dataclass
 from datetime import datetime
 from typing import List, Optional, Tuple, Dict, Any
@@ -185,6 +196,7 @@ def _sanitize_floats(a: np.ndarray) -> np.ndarray:
     a = np.asarray(a, dtype=np.float64)
     return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0, copy=False)
 
+
 def bits_windows_to_float_series(X_bits: np.ndarray) -> np.ndarray:
     """
     (N,T,32) -> (N,T) floats using repo tensor_to_float.
@@ -198,7 +210,6 @@ def bits_windows_to_float_series(X_bits: np.ndarray) -> np.ndarray:
     f = np.asarray(tensor_to_float(tf.convert_to_tensor(flat))).reshape(N, T)
     f = _sanitize_floats(f)
     return f
-
 
 
 def decode_centers_from_bits(X_bits: np.ndarray, centers: List[int]) -> np.ndarray:
@@ -215,7 +226,6 @@ def decode_centers_from_bits(X_bits: np.ndarray, centers: List[int]) -> np.ndarr
     f = np.asarray(tensor_to_float(tf.convert_to_tensor(gathered))).reshape(N, len(centers))
     f = _sanitize_floats(f)
     return f
-
 
 
 def rmse(pred: np.ndarray, true: np.ndarray) -> float:
@@ -249,6 +259,52 @@ def predict_median_filter_from_bits(X_bits: np.ndarray, centers: List[int], kern
         hi = min(T, c + r + 1)
         out[:, j] = np.median(Xf[:, lo:hi], axis=1)
     return out
+
+
+# ---------------------------------------------------------------------
+# Bit-mean (k-adjacent) baseline
+# ---------------------------------------------------------------------
+def predict_bitmean_k_from_bits(X_bits: np.ndarray, centers: List[int], k: int = 5) -> np.ndarray:
+    """
+    For each requested center c:
+      - take k adjacent time steps around c (clipped at edges)
+      - mean per-bit across that time span (N,32) in [0,1]
+      - threshold to bits: 1 if mean>0.5 else 0
+      - decode thresholded bits back to float (tensor_to_float)
+
+    Returns (N, len(centers)) floats.
+    """
+    _require_repo()
+    X_bits = np.asarray(X_bits)
+    if X_bits.ndim != 3 or X_bits.shape[-1] != 32:
+        raise ValueError(f"Expected (N,T,32), got {X_bits.shape}")
+
+    N, T, _ = X_bits.shape
+    centers = [int(c) for c in centers]
+    for c in centers:
+        if c < 0 or c >= T:
+            raise ValueError(f"center {c} out of range [0,{T-1}]")
+
+    kk = int(k)
+    if kk <= 0:
+        raise ValueError("bitmean_k must be >= 1")
+    if kk % 2 == 0:
+        kk += 1
+    r = kk // 2
+
+    Xf = X_bits.astype(np.float32, copy=False)
+    out_bits = np.empty((N, len(centers), 32), dtype=np.float32)
+
+    for j, c in enumerate(centers):
+        lo = max(0, c - r)
+        hi = min(T, c + r + 1)
+        m = np.mean(Xf[:, lo:hi, :], axis=1)  # (N,32)
+        out_bits[:, j, :] = (m > 0.5).astype(np.float32)
+
+    flat = out_bits.reshape(-1, 32)
+    y = np.asarray(tensor_to_float(tf.convert_to_tensor(flat))).reshape(N, len(centers))
+    y = _sanitize_floats(y)
+    return y
 
 
 # ---------------------------------------------------------------------
@@ -421,7 +477,6 @@ def predict_rts_from_bits(X_bits: np.ndarray, centers: List[int], params: Kalman
     return x[:, centers]
 
 
-
 # ---------------------------------------------------------------------
 # Random Forest
 # ---------------------------------------------------------------------
@@ -530,6 +585,21 @@ def _pick_noise_exact(noise_dir: str, ber: int, seed: int, tag: str, noise_type:
     return _stable_pick(sorted(cand), seed=seed, ber=int(ber), tag=tag + (f"_{noise_type}" if noise_type else ""))
 
 
+def _pick_noise_random(noise_dir: str, ber: int, noise_type: Optional[str]) -> str:
+    """
+    Non-deterministically choose a noise file for the given BER (and noise_type if provided).
+    Not tied to --seed.
+    """
+    exts, _ = _prefer_npz(noise_dir)
+    files = _walk_noise(noise_dir, exts)
+    cand = [p for p in files if _extract_ber(os.path.basename(p)) == int(ber)]
+    if not cand:
+        raise FileNotFoundError(f"No files for BER{ber} under {noise_dir}")
+    if noise_type:
+        cand = _filter_noise_type(cand, noise_type)
+    return random.choice(cand)
+
+
 def _clean_from_npz(npz_path: str, clean_dir: str) -> Optional[str]:
     try:
         z = np.load(npz_path, allow_pickle=True)
@@ -584,10 +654,13 @@ def _predict(method: str,
              median_kernel: int,
              kf_params: Kalman1DParams,
              rf_model: Any,
-             rf_params: RFParams) -> np.ndarray:
+             rf_params: RFParams,
+             bitmean_k: int) -> np.ndarray:
     m = str(method).lower().strip()
     if m == "identity":
         return predict_identity_from_bits(X_bits, centers)
+    if m == "bitmean":
+        return predict_bitmean_k_from_bits(X_bits, centers, k=int(bitmean_k))
     if m == "median":
         return predict_median_filter_from_bits(X_bits, centers, kernel=median_kernel)
     if m == "kf":
@@ -613,7 +686,7 @@ def main():
     ap.add_argument("--out_root", default=os.path.join("results", "exp1", "baselines"))
     ap.add_argument("--run_name", default=None)
 
-    ap.add_argument("--methods", nargs="+", default=["identity", "median", "kf", "rts", "rf"])
+    ap.add_argument("--methods", nargs="+", default=["identity", "bitmean", "median", "kf", "rts", "rf"])
 
     ap.add_argument("--train_bers", type=int, nargs="+", default=[10, 20, 30, 40])
     ap.add_argument("--train_noise_types", nargs="+", default=["uniform", "burst", "mixed"])
@@ -633,6 +706,8 @@ def main():
                     help="Passed to load_one_pair_by_paths(..., receptive_field). Default 33.")
 
     ap.add_argument("--median_kernel", type=int, default=9)
+    ap.add_argument("--bitmean_k", type=int, default=5,
+                    help="For method=bitmean: k adjacent observations to average in bit-space before thresholding.")
     ap.add_argument("--dt", type=float, default=0.5)
     ap.add_argument("--sigma_a", type=float, default=1.0)
     ap.add_argument("--sigma_z", type=float, default=5.0)
@@ -671,12 +746,16 @@ def main():
     print(f"seed: {args.seed}")
     print(f"centers_mode: {args.centers_mode} (ao_k={args.ao_k}, ao_stride={args.ao_stride})")
     print(f"receptive_field: {rf}")
+    print(f"bitmean_k: {int(args.bitmean_k)}")
     print("=" * 80)
     print()
 
     base_seed = int(args.seed)
     np.random.seed(base_seed)
     tf.random.set_seed(base_seed)
+
+    # Keep python's RNG not fixed so RF training file choice is non-deterministic.
+    # (Evaluation sampling remains deterministic via numpy RandomState in _eval_map.)
 
     kf_params = Kalman1DParams(dt=float(args.dt), sigma_a=float(args.sigma_a), sigma_z=float(args.sigma_z))
 
@@ -722,11 +801,12 @@ def main():
             print(f"[WARN] RF disabled (sklearn missing): {e}")
             return None, rf_params
 
-        chosen = []
+        chosen: List[Tuple[int, str, str]] = []
         for ber in args.train_bers:
             for nt in args.train_noise_types:
-                p = _pick_noise_exact(args.noise_dir, ber=int(ber), seed=rep_seed, tag="train", noise_type=nt)
-                chosen.append((int(ber), nt, p))
+                # NON-DETERMINISTIC file pick:
+                p = _pick_noise_random(args.noise_dir, ber=int(ber), noise_type=nt)
+                chosen.append((int(ber), str(nt), p))
 
         X_list, Y_list = [], []
         total = 0
@@ -744,12 +824,22 @@ def main():
                 remaining = int(args.max_train_windows) - total
                 if remaining <= 0:
                     break
+
                 take = min(len(Xb), remaining)
                 if take <= 0:
                     continue
 
-                X_list.append(Xb[:take])
-                Y_list.append(Yb[:take])
+                # NON-DETERMINISTIC window sampling:
+                if take < len(Xb):
+                    idx = np.random.default_rng().choice(len(Xb), size=take, replace=False)
+                    X_take = Xb[idx]
+                    Y_take = Yb[idx]
+                else:
+                    X_take = Xb
+                    Y_take = Yb
+
+                X_list.append(X_take)
+                Y_list.append(Y_take)
                 total += take
                 print(f"[INFO] RF train add: {os.path.basename(p)} (BER{ber} {nt}) windows={take} total={total}")
 
@@ -767,7 +857,7 @@ def main():
         centers = compute_centers(T, args.centers_mode, args.ao_k, args.ao_stride)
 
         rp = RFParams(**vars(rf_params))
-        rp.random_state = int(rep_seed)
+        rp.random_state = int(rep_seed)  # still control tree RNG per repeat
         rp.center_index = int(centers[0])
 
         print(f"[INFO] Fitting RF: windows={len(Xtr)} T={T} target_center={rp.center_index} feature_mode={rp.feature_mode}")
@@ -778,11 +868,12 @@ def main():
         exts, _ = _prefer_npz(args.noise_dir)
         all_files = _walk_noise(args.noise_dir, exts)
         by_ber: Dict[int, List[str]] = {}
+        eval_bers_set = {int(x) for x in args.eval_bers}
         for p in all_files:
             b = _extract_ber(os.path.basename(p))
             if b is None:
                 continue
-            if int(b) in [int(x) for x in args.eval_bers]:
+            if int(b) in eval_bers_set:
                 by_ber.setdefault(int(b), []).append(p)
         for b in by_ber:
             by_ber[b].sort()
@@ -835,7 +926,16 @@ def main():
                         if m == "rf" and rf_model is None:
                             continue
 
-                        y_pred = _predict(m, Xb, centers, int(args.median_kernel), kf_params, rf_model, rf_params_rep)
+                        y_pred = _predict(
+                            m,
+                            Xb,
+                            centers,
+                            int(args.median_kernel),
+                            kf_params,
+                            rf_model,
+                            rf_params_rep,
+                            int(args.bitmean_k),
+                        )
 
                         if m == "rf":
                             y_true = decode_centers_from_bits(Yb, [int(rf_params_rep.center_index)])

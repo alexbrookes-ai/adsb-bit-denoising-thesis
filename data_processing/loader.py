@@ -21,7 +21,7 @@ from data_processing.preprocess import (
 
 def _read_csv_gz(path: str) -> pd.DataFrame:
     with gzip.open(path, "rt") as f:
-        df = pd.read_csv(f)
+        df = pd.read_csv(f,  low_memory=False)
     return df
 
 def _read_clean_csv_gz(clean_path: str) -> pd.DataFrame:

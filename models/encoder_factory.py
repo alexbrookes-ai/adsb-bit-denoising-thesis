@@ -1,38 +1,138 @@
 # models/encoder_factory.py
+"""
+Unified encoder input + trunk builder.
+
+DROP-IN (updated 2026-01-19)
+
+Why this update (your current bug symptom):
+- You observed gnn / gnn_attn producing *identical* eval CSVs to cnn.
+  The most common cause is silent config mismatch / fallback where the
+  encoder path taken is not the one you think.
+
+What this drop-in does:
+1) **LAZY TF imports** (matches your repo’s new rule: importing modules should not
+   initialize TF before setup_environment()).
+2) **Robust variant resolution**:
+   - uses config['model_type'] primarily
+   - also considers config['encoder']['type'] if present
+3) **Fail-fast guardrails**:
+   - if model_type implies GNN but encoder.type implies CNN (or vice versa),
+     raise unless encoder.allow_type_mismatch=True
+   - if a GNN/hybrid variant is selected but adj_in is missing, raise
+4) **One-line debug prints** (can be disabled):
+   - prints the *actual branch* taken: cnn / gnn / cnn_gnn
+
+Preserves:
+- Your CNN 2D grid->seq backbone exactly (same math)
+- Your GNN hooks: build_gnn_sequence_encoder + apply_local_attn
+- Optional transformer helpers: add_local_attention / add_cross_modal_attention
+"""
+
 from __future__ import annotations
-from typing import List, Tuple, Dict, Any
 
-import tensorflow as tf
-from tensorflow import keras
-from tensorflow.keras import layers, regularizers
+from typing import List, Tuple, Dict, Any, Optional, TYPE_CHECKING
 
-# Optional helpers
-try:
-    from models.transformer_layers import add_cross_modal_attention, add_local_attention
-except Exception:
-    add_cross_modal_attention = None
-    add_local_attention = None
+if TYPE_CHECKING:
+    import tensorflow as tf
 
-from models.gnn import build_gnn_sequence_encoder, apply_local_attn
+
+# --------------------------------
+# Variant / config helpers
+# --------------------------------
+def _norm(s: Any) -> str:
+    try:
+        return str(s).strip().lower()
+    except Exception:
+        return ""
+
+
+def _get_model_type(config: Dict[str, Any]) -> str:
+    # Prefer explicit model_type; fall back to model.model_type if present.
+    mt = _norm(config.get("model_type", ""))
+    if mt:
+        return mt
+    m = config.get("model", {}) or {}
+    return _norm(m.get("model_type", "")) or "vae"
+
+
+def _get_encoder_type(config: Dict[str, Any]) -> str:
+    enc = config.get("encoder", {}) or {}
+    if isinstance(enc, dict):
+        t = _norm(enc.get("type", ""))
+        if t:
+            return t
+    # fallbacks (older configs)
+    for k in ("encoder_type", "encoder_name"):
+        t = _norm(config.get(k, ""))
+        if t:
+            return t
+    return ""
+
+
+def _resolve_variant(config: Dict[str, Any]) -> str:
+    """
+    Decide which encoder trunk to build.
+
+    Primary driver: model_type.
+    Secondary: encoder.type (used for consistency checks / mild fallback).
+    """
+    mt = _get_model_type(config)
+    et = _get_encoder_type(config)
+
+    # Canonicalize common aliases (optional)
+    alias = {
+        "cnn+gnn": "cnn_gnn",
+        "cnn-gnn": "cnn_gnn",
+        "hybrid": "cnn_gnn",
+        "gnn+attn": "gnn_attn",
+        "cnn+attn": "cnn_attn",
+        "cnn_gnn+attn": "cnn_gnn_attn",
+    }
+    mt = alias.get(mt, mt)
+
+    # Consistency guard: prevent silent mismatch
+    enc_cfg = config.get("encoder", {}) or {}
+    allow_mismatch = bool(enc_cfg.get("allow_type_mismatch", False))
+
+    mt_is_gnnish = ("gnn" in mt)
+    et_is_gnnish = ("gnn" in et)
+
+    # If user explicitly declared encoder.type and it disagrees with model_type, fail-fast.
+    if et and (mt_is_gnnish != et_is_gnnish) and (mt not in ("vae", "")):
+        if not allow_mismatch:
+            raise ValueError(
+                f"Config mismatch: model_type='{mt}' but encoder.type='{et}'. "
+                f"Set encoder.allow_type_mismatch=true to bypass (not recommended)."
+            )
+
+    # If model_type is missing/unknown but encoder.type is set, use encoder.type.
+    if mt in ("", "vae") and et:
+        return et
+
+    return mt
+
+
+def _debug_enabled(config: Dict[str, Any]) -> bool:
+    dbg = config.get("debug", {}) or {}
+    # default True: this is a high-value log for your current bug.
+    return bool(dbg.get("print_encoder_factory", True))
 
 
 # -------------------------
 # 2D CNN backbone (grid -> seq)
 # -------------------------
-def _cnn_backbone_2d_seq(x_in: tf.Tensor, config: dict, name: str = "cnn2d") -> tf.Tensor:
+def _cnn_backbone_2d_seq(x_in, config: dict, name: str = "cnn2d"):
     """
     True 2D CNN over (time, bit) grid.
 
     Input:  (B, T, 32)
     Grid:   (B, T, 32, 1)
     Output: (B, T, D)  sequence features (time preserved)
-
-    Branches:
-      - (k,1): time-only per-bit
-      - (1,k): bit-only at fixed time
-      - (k,k): local time×bit neighborhood
-      - dilated (k,1): longer temporal context cheaply
     """
+    # Lazy TF/Keras import
+    import tensorflow as tf
+    from tensorflow.keras import layers, regularizers
+
     d_model = int(config.get("cnn_d_model", 128))
     dropout = float(config.get("cnn_dropout", 0.1))
 
@@ -52,11 +152,8 @@ def _cnn_backbone_2d_seq(x_in: tf.Tensor, config: dict, name: str = "cnn2d") -> 
     f_fuse = int(config.get("cnn_fuse_filters", 64))
 
     # Static reshape is safe in your pipeline (T and F are known)
-    T = int(x_in.shape[1])
-    F = int(x_in.shape[2])
-    if F != 32:
-        # still works for other F, but your project assumes 32-bit
-        pass
+    T = int(x_in.shape[1]) if x_in.shape[1] is not None else int(config.get("receptive_field", 33))
+    F = int(x_in.shape[2]) if x_in.shape[2] is not None else int(config.get("input_shape", [T, 32])[1])
 
     x = layers.Reshape((T, F, 1), name=f"{name}_to_hw1")(x_in)  # (B,T,32,1)
 
@@ -102,7 +199,6 @@ def _cnn_backbone_2d_seq(x_in: tf.Tensor, config: dict, name: str = "cnn2d") -> 
     h = layers.LayerNormalization(epsilon=1e-5, name=f"{name}_post_ln")(h)
 
     # Compress bit-axis -> (B,T,C)
-    # Using mean keeps the interface stable. Later we can do learned pooling over bits.
     h_seq = layers.Lambda(lambda t: tf.reduce_mean(t, axis=2), name=f"{name}_mean_bits")(h)
 
     # Project to d_model for attention compatibility
@@ -115,20 +211,24 @@ def _cnn_backbone_2d_seq(x_in: tf.Tensor, config: dict, name: str = "cnn2d") -> 
 # --------------------------------
 # Inputs builder (named Inputs)
 # --------------------------------
-def build_encoder_inputs(config: dict) -> List[tf.keras.Input]:
+def build_encoder_inputs(config: dict) -> List[Any]:
     """
-    Create Keras Inputs for the chosen model_type.
+    Create Keras Inputs for the chosen variant.
 
     Returns:
       [x_in] for CNN-only
       [x_in, adj_in] for GNN / hybrid
     """
+    # Lazy TF/Keras import
+    from tensorflow import keras
+
     enc_cfg = (config.get("encoder", {}) or {})
 
-    if enc_cfg.get("input_shape") is not None:
+    # Determine (T, F)
+    if isinstance(enc_cfg, dict) and enc_cfg.get("input_shape") is not None:
         T, F = int(enc_cfg["input_shape"][0]), int(enc_cfg["input_shape"][1])
-    elif enc_cfg.get("input_length") is not None:
-        T, F = int(enc_cfg["input_length"]), 32
+    elif isinstance(enc_cfg, dict) and enc_cfg.get("input_length") is not None:
+        T, F = int(enc_cfg["input_length"]), int(enc_cfg.get("input_channels", 32) or 32)
     elif config.get("input_shape") is not None:
         T, F = int(config["input_shape"][0]), int(config["input_shape"][1])
     else:
@@ -136,19 +236,24 @@ def build_encoder_inputs(config: dict) -> List[tf.keras.Input]:
 
     x_in = keras.Input(shape=(T, F), name="x_in")
 
-    model_type = str(config["model_type"])
-    if model_type in ("cnn", "cnn_attn"):
+    variant = _resolve_variant(config)
+    if variant in ("cnn", "cnn_attn"):
         return [x_in]
 
     # GNN / hybrid needs adjacency
-    enc_cfg = (config.get("encoder", {}) or {})
-    gshape = enc_cfg.get("gnn_input_shape")
+    gshape = None
+    if isinstance(enc_cfg, dict):
+        gshape = enc_cfg.get("gnn_input_shape", None)
+
     if gshape is None:
         wording = (config.get("gnn_wording", {}) or {})
-        mode = str(wording.get("mode", "four_8bit_words")).lower().strip()
+        mode = _norm(wording.get("mode", "four_8bit_words"))
         V_default = 5 if mode == "sign_exp_frac_padded" else 4
-        V = int(enc_cfg.get("V", V_default))
-        gshape = (T - 1, V, V)
+        V = int((enc_cfg.get("V", V_default) if isinstance(enc_cfg, dict) else V_default))
+
+        # Most of your pipeline uses (T-1) for adjacency timesteps.
+        # If you ever switch adjacency to length T, update AdjacencyBuilder + this.
+        gshape = (max(1, T - 1), V, V)
 
     adj_in = keras.Input(shape=tuple(gshape), name="adj_in")
     return [x_in, adj_in]
@@ -157,14 +262,17 @@ def build_encoder_inputs(config: dict) -> List[tf.keras.Input]:
 # --------------------------------
 # Encoder builder (unified)
 # --------------------------------
-def build_encoder(config: dict, inputs: List[tf.Tensor]) -> Tuple[tf.Tensor, Dict[str, Any]]:
+def build_encoder(config: dict, inputs: List[Any]) -> Tuple[Any, Dict[str, Any]]:
     """
     Build the encoder trunk and return (features, meta).
 
-    features: (B, T, D) or (B, D)
+    features: (B, T, D) sequence features (time preserved)
     meta:     dict with lightweight details
     """
-    model_type = str(config["model_type"])
+    # Lazy TF/Keras import
+    from tensorflow.keras import layers
+
+    variant = _resolve_variant(config)
     x_in = inputs[0]
 
     T_from_input = int(x_in.shape[1]) if x_in.shape[1] is not None else int(config.get("receptive_field", 33))
@@ -172,16 +280,33 @@ def build_encoder(config: dict, inputs: List[tf.Tensor]) -> Tuple[tf.Tensor, Dic
         config["receptive_field"] = T_from_input
     T = int(config["receptive_field"])
 
-    meta: Dict[str, Any] = {"type": model_type, "timesteps": T}
+    meta: Dict[str, Any] = {
+        "variant": variant,
+        "timesteps": T,
+        "encoder_type": _get_encoder_type(config) or None,
+    }
+
+    if _debug_enabled(config):
+        in_sig = "x" if len(inputs) == 1 else "x+adj"
+        print(f"[ENCODER_FACTORY] build_encoder: variant={variant} inputs={in_sig} T={T}")
 
     # ------------- CNN-only -------------
-    if model_type in ("cnn", "cnn_attn"):
+    if variant in ("cnn", "cnn_attn"):
+        if len(inputs) != 1:
+            raise ValueError(f"variant='{variant}' expects [x_in] only, got {len(inputs)} inputs.")
+
         h_cnn = _cnn_backbone_2d_seq(x_in, config, name="cnn2d")
         meta["cnn_d_model"] = int(h_cnn.shape[-1]) if h_cnn.shape[-1] is not None else None
 
-        if model_type == "cnn_attn":
-            if add_local_attention is not None:
-                attn_out = add_local_attention(
+        if variant == "cnn_attn":
+            # Optional helper: transformer local attention
+            try:
+                from models.transformer_layers import add_local_attention as _add_local_attention
+            except Exception:
+                _add_local_attention = None
+
+            if _add_local_attention is not None:
+                attn_out = _add_local_attention(
                     h_cnn,
                     num_heads=int(config.get("attn_num_heads", 4)),
                     d_model=int(config.get("attn_d_model", int(h_cnn.shape[-1] or 128))),
@@ -196,6 +321,7 @@ def build_encoder(config: dict, inputs: List[tf.Tensor]) -> Tuple[tf.Tensor, Dic
                     attn_out = cand[0]
                 h_cnn = attn_out
             else:
+                # Fallback: simple residual FF block (kept from your original)
                 d = int(h_cnn.shape[-1] or 128)
                 f = layers.Dense(2 * d, activation="relu", name="cnn_attn_ff1")(h_cnn)
                 f = layers.Dropout(float(config.get("attn_dropout", 0.1)), name="cnn_attn_drop")(f)
@@ -207,32 +333,46 @@ def build_encoder(config: dict, inputs: List[tf.Tensor]) -> Tuple[tf.Tensor, Dic
         return h_cnn, meta  # (B, T, D)
 
     # ------------- GNN-only -------------
-    if model_type in ("gnn", "gnn_attn"):
-        assert len(inputs) == 2, "GNN variants require [x_in, adj_in]"
+    if variant in ("gnn", "gnn_attn"):
+        if len(inputs) != 2:
+            raise ValueError(f"variant='{variant}' requires [x_in, adj_in], got {len(inputs)} inputs.")
         adj_in = inputs[1]
 
-        h_seq = build_gnn_sequence_encoder(config, x_in, adj_in, return_sequence=True)
+        # Lazy import to avoid TF side effects at module import time
+        from models.gnn import build_gnn_sequence_encoder as _build_gnn_sequence_encoder
+        from models.gnn import apply_local_attn as _apply_local_attn
 
-        if model_type == "gnn_attn":
-            h_seq = apply_local_attn(h_seq, config)
+        h_seq = _build_gnn_sequence_encoder(config, x_in, adj_in, return_sequence=True)
+
+        if variant == "gnn_attn":
+            h_seq = _apply_local_attn(h_seq, config)
             meta["used_attn"] = True
 
         meta["gnn_seq"] = True
         return h_seq, meta
 
     # ------------- CNN + GNN (fusion) -------------
-    if model_type in ("cnn_gnn", "cnn_gnn_attn"):
-        assert len(inputs) == 2, "Hybrid variants require [x_in, adj_in]"
+    if variant in ("cnn_gnn", "cnn_gnn_attn"):
+        if len(inputs) != 2:
+            raise ValueError(f"variant='{variant}' requires [x_in, adj_in], got {len(inputs)} inputs.")
         adj_in = inputs[1]
 
-        h_cnn = _cnn_backbone_2d_seq(x_in, config, name="cnn2d")
-        h_gnn = build_gnn_sequence_encoder(config, x_in, adj_in, return_sequence=True)
+        from models.gnn import build_gnn_sequence_encoder as _build_gnn_sequence_encoder
 
+        h_cnn = _cnn_backbone_2d_seq(x_in, config, name="cnn2d")
+        h_gnn = _build_gnn_sequence_encoder(config, x_in, adj_in, return_sequence=True)
+
+        # Your original: GNN often uses T-1; trim CNN to match
         h_cnn_trim = layers.Lambda(lambda t: t[:, :-1, :], name="cnn_trim_to_Tm1")(h_cnn)
 
-        if model_type == "cnn_gnn_attn":
-            if add_cross_modal_attention is not None:
-                h_fused = add_cross_modal_attention(
+        if variant == "cnn_gnn_attn":
+            try:
+                from models.transformer_layers import add_cross_modal_attention as _add_cross_modal_attention
+            except Exception:
+                _add_cross_modal_attention = None
+
+            if _add_cross_modal_attention is not None:
+                h_fused = _add_cross_modal_attention(
                     h_cnn_trim, h_gnn,
                     num_heads=int(config.get("attn_num_heads", 4)),
                     d_model=int(config.get("attn_d_model", 256)),
@@ -250,6 +390,7 @@ def build_encoder(config: dict, inputs: List[tf.Tensor]) -> Tuple[tf.Tensor, Dic
                 f = layers.Dense(d, activation="relu", name="fuse_ff1")(h_fused)
                 f = layers.Dropout(0.1, name="fuse_drop")(f)
                 h_fused = layers.Dense(d, name="fuse_ff2")(f)
+
             meta["used_cross_attn"] = True
         else:
             h_fused = layers.Concatenate(name="fuse_concat")([h_cnn_trim, h_gnn])
@@ -259,4 +400,4 @@ def build_encoder(config: dict, inputs: List[tf.Tensor]) -> Tuple[tf.Tensor, Dic
         meta["fused"] = True
         return h_fused, meta
 
-    raise ValueError(f"Unknown model_type: {model_type}")
+    raise ValueError(f"Unknown/unsupported variant='{variant}' (from model_type/encoder.type).")

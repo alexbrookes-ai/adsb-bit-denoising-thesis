@@ -1046,6 +1046,7 @@ def main() -> None:
                 w = csv.DictWriter(
                     f,
                     fieldnames=[
+                        "timestamp",
                         "run_name",
                         "config",
                         "seed",
@@ -1053,6 +1054,9 @@ def main() -> None:
                         "gpu_id",
                         "return_code",
                         "elapsed_s",
+                        "out_dir",
+                        "runner_log",
+                        "status",
                         "requested_recon_type",
                         "active_recon_type",
                         "requested_eval_mode",

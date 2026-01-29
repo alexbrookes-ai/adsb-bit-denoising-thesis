@@ -1,613 +1,1181 @@
 #!/usr/bin/env python3
 """
 experiments/exp1_run_gnn_encoders.py
+----------------------------------------------------------------------
+Exp1: GNN encoder variant sweep (exp_runner.py orchestrator wrapper)
 
-Experiment 1 runner for the SIX new GNN encoder variants.
+CRITICAL BEHAVIOR (UPDATED 2026-01-26):
+- ALWAYS uses experiments/exp_runner.py (subprocess per run).
+- Round-robin training is DEFAULT ON (disable with --no_round_robin).
+- Forces ABSOLUTE data dirs and runner cwd=REPO_ROOT.
+- Forces output under <out_root>/<run_name>.
+- Forces fixed-epoch story:
+    * NO curriculum
+    * NO early stopping
+    * NO LR plateau
+- Forces bitexp loss everywhere:
+    loss.recon_type = "bce_ieee_bitexp"
+    loss.ieee_bit_weights_32 = <32-length vector>
+- Forces evaluation metric to RMSE everywhere (stratified per BER).
+- Avoids terminal overflow:
+    streams runner stdout/stderr to <out_dir>/runner_stdout.log
+    prints an optional TTY dashboard periodically.
 
-UPDATED DROP-IN (2026-01-08):
-- Now follows the SAME logic as exp1_run_aoa_aoo.py:
-  * Train each config ONCE on MIXED BER data via --config_override (no ber_exact loops)
-  * Evaluate per-BER (10/20/30/40 by default) using eval_per_ber.csv produced by exp1_run.py
-  * Consistent run_name behavior + optional safe cleanup of only relevant folders
-  * Optional AoO superwindow runs for the *_sw configs (k/stride), like the AoA/AoO harness
+Notes:
+- This wrapper does NOT depend on parsing runner stdout for metrics. It reads:
+    <out_dir>/eval_per_ber.csv
+    <out_dir>/effective_config.json
 
-AoA YAMLs:
-  - exp1_gnn_w8_base.yaml
-  - exp1_gnn_w8_attn.yaml
-  - exp1_gnn_sef_base.yaml
-  - exp1_gnn_sef_attn.yaml
+----------------------------------------------------------------------
+Example (single GPU, smoke):
+  rm -rf results/exp1_smoke_gnn && \
+  TF_XLA_FLAGS="--tf_xla_auto_jit=0" TF_ENABLE_XLA=0 \
+  python3 experiments/exp1_run_gnn_encoders.py \
+    --out_root results/exp1_smoke_gnn \
+    --noise_dir data/Train_Validation \
+    --clean_dir data/datasets/lla_u32_v1 \
+    --epochs 1 --batch_size 32 --max_train_windows 64 \
+    --eval_n_per_ber 2 --repeats 1 --gpus 0 --skip_aoo
 
-AoO YAMLs:
-  - exp1_gnn_w8_sw.yaml
-  - exp1_gnn_sef_sw.yaml
-
-Usage:
-  python experiments/exp1_run_gnn_encoders.py [--repeats N] [--epochs E] [--eval_n_per_ber N]
+----------------------------------------------------------------------
 """
 
+from __future__ import annotations
+
 import os
-import re
 import sys
-import csv
 import json
-import glob
-import shlex
-import math
 import time
+import math
+import csv
 import argparse
 import subprocess
-import tempfile
+from dataclasses import dataclass
 from datetime import datetime
-from collections import defaultdict
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+# ----------------------------------------------------------------------
+# Repo root MUST be set before importing repo modules
+# ----------------------------------------------------------------------
+EXP_DIR = os.path.abspath(os.path.dirname(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(EXP_DIR, ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+try:
+    import numpy as np
+except Exception as e:
+    raise RuntimeError("numpy is required for exp1_run_gnn_encoders.py") from e
 
 try:
     import pandas as pd
 except Exception:
     pd = None
 
-# Paths
-EXP_DIR = os.path.abspath(os.path.dirname(__file__))
-REPO_ROOT = os.path.abspath(os.path.join(EXP_DIR, ".."))
-CFG_DIR = os.path.join(EXP_DIR, "configs")
+# Reuse stable YAML helpers from exp1_run.py (do not run exp1_run.py itself)
+from experiments.exp1_run import load_yaml, deep_update, ensure_dirs
 
-# New GNN configs
-NEW_AOA_CONFIGS = [
+# ----------------------------------------------------------------------
+# Defaults / Config lists (GNN encoder variants)
+# ----------------------------------------------------------------------
+CFG_DIR_DEFAULT = os.path.join(EXP_DIR, "configs")
+
+# These are the GNN encoder variant configs you showed in your logs:
+AOA_GNN_ENCODER_CONFIGS = [
     "exp1_gnn_w8_base.yaml",
     "exp1_gnn_w8_attn.yaml",
     "exp1_gnn_sef_base.yaml",
     "exp1_gnn_sef_attn.yaml",
 ]
 
-NEW_AOO_CONFIGS = [
-    "exp1_gnn_w8_sw.yaml",
-    "exp1_gnn_sef_sw.yaml",
-]
+# Optional AoO stage configs (if you have *_aoo versions, list them here).
+# If you do not have separate AoO yaml files, this stage can remain empty.
+AOO_GNN_ENCODER_CONFIGS = []  # e.g., ["exp1_gnn_w8_attn.yaml", ...] if you want *_aoo runs
+
+# Dataset layout defaults (used only as fallback if CLI dirs not provided)
+FORCED_CLEAN_DIR_REL = os.path.join("data", "datasets", "lla_u32_v1")   # dataset root
+FORCED_NOISE_DIR_REL = os.path.join("data", "Train_Validation")
+
+# ----------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
 
 
-def load_yaml_safe(path: str) -> Dict[str, Any]:
-    import yaml
-    with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+def _clear_screen() -> None:
+    try:
+        if sys.stdout.isatty():
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.flush()
+    except Exception:
+        pass
 
 
-def run_cmd(cmd_list: List[str], env=None, cwd=None):
-    """Run subprocess, streaming output; return (rc, stdout_lines_tail)."""
-    print(f"\n[RUN] {' '.join(shlex.quote(c) for c in cmd_list)}")
-    proc = subprocess.Popen(
-        cmd_list,
-        cwd=cwd or REPO_ROOT,
-        env=env or os.environ.copy(),
-        stdout=subprocess.PIPE,
+def _tail_file(path: str, n_lines: int = 60, max_bytes: int = 256_000) -> List[str]:
+    if not os.path.isfile(path):
+        return []
+    n_lines = max(1, int(n_lines))
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            read_size = min(size, int(max_bytes))
+            f.seek(-read_size, os.SEEK_END)
+            data = f.read().decode("utf-8", errors="replace")
+        lines = data.splitlines(True)
+        return lines[-n_lines:]
+    except Exception:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            return lines[-n_lines:]
+        except Exception:
+            return []
+
+
+def _last_nonempty_line(path: str) -> str:
+    lines = _tail_file(path, n_lines=40)
+    for ln in reversed(lines):
+        s = ln.strip()
+        if s:
+            return s
+    return ""
+
+
+def _to_float(x: Any, default: float = float("nan")) -> float:
+    try:
+        if x is None:
+            return default
+        if isinstance(x, str) and x.strip() == "":
+            return default
+        v = float(x)
+        if not math.isfinite(v):
+            return default
+        return v
+    except Exception:
+        return default
+
+
+def _to_int(x: Any, default: int = 0) -> int:
+    try:
+        if x is None:
+            return default
+        if isinstance(x, str) and x.strip() == "":
+            return default
+        return int(float(x))
+    except Exception:
+        return default
+
+
+def _canonical_clean_dir(clean_dir: str) -> str:
+    """
+    Allow clean_dir to be dataset root or clean_csv.
+    If dataset root is provided and clean_csv exists, use it for pairing.
+    """
+    if not clean_dir:
+        return clean_dir
+    cd = os.path.abspath(clean_dir)
+    try:
+        if os.path.isdir(cd) and os.path.basename(os.path.normpath(cd)) == "lla_u32_v1":
+            maybe = os.path.join(cd, "clean_csv")
+            if os.path.isdir(maybe):
+                return maybe
+    except Exception:
+        pass
+    return cd
+
+
+def _dataset_root_from_clean_dir(clean_dir: str) -> str:
+    if not clean_dir:
+        return clean_dir
+    cd = os.path.abspath(clean_dir)
+    if os.path.basename(os.path.normpath(cd)) == "clean_csv":
+        return os.path.abspath(os.path.join(cd, ".."))
+    return cd
+
+
+def _forced_dirs_abs_or_fallback() -> Tuple[str, str]:
+    forced_clean = os.path.abspath(os.path.join(REPO_ROOT, FORCED_CLEAN_DIR_REL))
+    forced_noise = os.path.abspath(os.path.join(REPO_ROOT, FORCED_NOISE_DIR_REL))
+    if os.path.isdir(forced_clean) and os.path.isdir(forced_noise):
+        return forced_clean, forced_noise
+    # fallback: best-effort from base.yaml
+    return forced_clean, forced_noise
+
+
+def _make_ieee32_bitexp_weights(base: float, normalize: str = "mean1") -> List[float]:
+    """
+    IEEE-754 float32 bit layout:
+      idx 0: sign
+      idx 1..8: exponent (MSB..LSB)
+      idx 9..31: mantissa (MSB..LSB)
+    Weights increase exponentially with "significance".
+    """
+    b = float(base)
+    if not np.isfinite(b) or b <= 1.0:
+        raise ValueError(f"--bit_exp_base must be > 1.0; got {base}")
+
+    w = np.ones((32,), dtype=np.float32)
+
+    # Mantissa (23 bits): idx 9..31 (MSB at 9, LSB at 31)
+    for pwr, idx in enumerate(range(31, 8, -1)):  # 31..9
+        w[idx] = b ** float(pwr)
+
+    # Exponent (8 bits): idx 1..8 (MSB at 1, LSB at 8)
+    for pwr, idx in enumerate(range(8, 0, -1)):  # 8..1
+        w[idx] = b ** float(23 + pwr)
+
+    # Sign bit
+    w[0] = b ** float(31)
+
+    if str(normalize).lower() == "mean1":
+        w = w / (float(w.mean()) + 1e-8)
+
+    return w.astype(np.float32).tolist()
+
+
+def _apply_center_only_task_semantics(ov: Dict[str, Any]) -> None:
+    ov.setdefault("data", {})
+    ov["data"].update(
+        {
+            "target_mode": "center",
+            "label_mode": "center",
+            "y_mode": "center",
+            "target_scope": "center",
+            "label_scope": "center",
+            "y_scope": "center",
+            "predict_center": True,
+            "predict_window": False,
+            "window_out": False,
+            "return_window_targets": False,
+            "center_only": True,
+        }
+    )
+
+    ov.setdefault("training", {})
+    ov["training"].update(
+        {
+            "predict_center": True,
+            "predict_window": False,
+            "window_out": False,
+            "center_only": True,
+        }
+    )
+
+    ov.setdefault("evaluation", {})
+    ov["evaluation"].update(
+        {
+            "target_mode": "center",
+            "predict_center": True,
+            "predict_window": False,
+            "center_only": True,
+            "return_window_targets": False,
+        }
+    )
+
+    # legacy/top-level mirrors
+    ov["target_mode"] = "center"
+    ov["predict_center"] = True
+    ov["predict_window"] = False
+    ov["window_out"] = False
+    ov["center_only"] = True
+
+
+def _apply_rmse_eval_flags(ov: Dict[str, Any], eval_n_per_ber: int) -> None:
+    ov.setdefault("evaluation", {})
+    if isinstance(ov["evaluation"], dict):
+        ov["evaluation"]["n_per_ber"] = int(eval_n_per_ber)
+        ov["evaluation"]["use_stratified"] = True
+        ov["evaluation"]["eval_mode"] = "rmse"
+        ov["evaluation"]["metric_mode"] = "rmse"
+        ov["evaluation"]["force_rmse"] = True
+
+    # legacy/top-level mirrors
+    ov["eval_use_stratified"] = True
+    ov["eval_mode"] = "rmse"
+    ov["metric_mode"] = "rmse"
+    ov["force_rmse"] = True
+
+
+def _parse_eval_per_ber_rmse(eval_per_ber_csv: str) -> Tuple[List[Dict[str, Any]], float]:
+    if not os.path.isfile(eval_per_ber_csv):
+        return [], float("nan")
+
+    rows: List[Dict[str, Any]] = []
+
+    try:
+        if pd is not None:
+            df = pd.read_csv(eval_per_ber_csv)
+            if df is None or df.empty:
+                return [], float("nan")
+
+            cols = set(df.columns)
+
+            def _colpick(cands: List[str]) -> Optional[str]:
+                for c in cands:
+                    if c in cols:
+                        return c
+                return None
+
+            ber_col = _colpick(["ber", "BER"])
+            mean_col = _colpick(["mean_rmse", "rmse_model_mean", "rmse_mu_mean", "rmse_mean", "rmse"])
+            std_col = _colpick(["std_rmse", "rmse_model_std", "rmse_mu_std", "rmse_std", "std"])
+            n_col = _colpick(["n", "count", "count_rmse", "n_eval"])
+            min_col = _colpick(["min", "rmse_min"])
+            max_col = _colpick(["max", "rmse_max"])
+
+            if ber_col is None or mean_col is None:
+                return [], float("nan")
+
+            for _, r in df.iterrows():
+                rows.append(
+                    {
+                        "ber": _to_int(r.get(ber_col, None)),
+                        "n_eval": _to_int(r.get(n_col, 0), default=0) if n_col else 0,
+                        "mean_rmse": _to_float(r.get(mean_col, None)),
+                        "std_rmse": _to_float(r.get(std_col, None)) if std_col else float("nan"),
+                        "min_rmse": _to_float(r.get(min_col, None)) if min_col else float("nan"),
+                        "max_rmse": _to_float(r.get(max_col, None)) if max_col else float("nan"),
+                    }
+                )
+        else:
+            with open(eval_per_ber_csv, "r", encoding="utf-8") as f:
+                rdr = csv.DictReader(f)
+                raw = list(rdr)
+            if not raw:
+                return [], float("nan")
+            cols = set(raw[0].keys())
+
+            def _colpick(cands: List[str]) -> Optional[str]:
+                for c in cands:
+                    if c in cols:
+                        return c
+                return None
+
+            ber_col = _colpick(["ber", "BER"])
+            mean_col = _colpick(["mean_rmse", "rmse_model_mean", "rmse_mu_mean", "rmse_mean", "rmse"])
+            std_col = _colpick(["std_rmse", "rmse_model_std", "rmse_mu_std", "rmse_std", "std"])
+            n_col = _colpick(["n", "count", "count_rmse", "n_eval"])
+            min_col = _colpick(["min", "rmse_min"])
+            max_col = _colpick(["max", "rmse_max"])
+
+            if ber_col is None or mean_col is None:
+                return [], float("nan")
+
+            for r in raw:
+                rows.append(
+                    {
+                        "ber": _to_int(r.get(ber_col, None)),
+                        "n_eval": _to_int(r.get(n_col, 0), default=0) if n_col else 0,
+                        "mean_rmse": _to_float(r.get(mean_col, None)),
+                        "std_rmse": _to_float(r.get(std_col, None)) if std_col else float("nan"),
+                        "min_rmse": _to_float(r.get(min_col, None)) if min_col else float("nan"),
+                        "max_rmse": _to_float(r.get(max_col, None)) if max_col else float("nan"),
+                    }
+                )
+
+        v = [float(r["mean_rmse"]) for r in rows if math.isfinite(float(r.get("mean_rmse", float("nan"))))]
+        overall = float(np.mean(v)) if v else float("nan")
+        return rows, overall
+
+    except Exception as e:
+        print(f"[WARN] Failed parsing {eval_per_ber_csv}: {e}")
+        return [], float("nan")
+
+def _parse_eval_per_file_rmse_stats(
+    eval_per_file_csv: str,
+    *,
+    trim_pct: float = 0.10,
+    q: float = 0.75,
+) -> Dict[int, Dict[str, float]]:
+    """
+    Returns per-BER robust stats computed from eval_per_file.csv (per-file RMSEs).
+
+    Output:
+      { ber_int: {
+          "trimmed_mean_rmse": float,
+          "q75_rmse": float,
+          "n_files": int
+        }, ... }
+
+    Notes:
+    - trim_pct is symmetric (drop trim_pct from each tail).
+    - If n is too small to trim, trimmed_mean_rmse falls back to mean.
+    """
+    if not os.path.isfile(eval_per_file_csv):
+        return {}
+
+    trim_pct = float(trim_pct)
+    q = float(q)
+
+    if not (0.0 <= trim_pct < 0.5):
+        raise ValueError(f"trim_pct must be in [0,0.5); got {trim_pct}")
+    if not (0.0 < q < 1.0):
+        raise ValueError(f"q must be in (0,1); got {q}")
+
+    # Read rows
+    rows: List[Dict[str, Any]] = []
+    if pd is not None:
+        df = pd.read_csv(eval_per_file_csv)
+        if df is None or df.empty:
+            return {}
+        rows = df.to_dict(orient="records")
+    else:
+        with open(eval_per_file_csv, "r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        if not rows:
+            return {}
+
+    # Column picks (be forgiving)
+    cols = set(rows[0].keys())
+
+    def _colpick(cands: List[str]) -> Optional[str]:
+        for c in cands:
+            if c in cols:
+                return c
+        return None
+
+    ber_col = _colpick(["ber", "BER"])
+    rmse_col = _colpick(["rmse", "RMSE", "rmse_center", "rmse_mu", "rmse_model"])
+
+    if ber_col is None or rmse_col is None:
+        return {}
+
+    # Group per BER
+    by_ber: Dict[int, List[float]] = {}
+    for r in rows:
+        b = _to_int(r.get(ber_col, None), default=-1)
+        v = _to_float(r.get(rmse_col, None))
+        if b < 0 or not math.isfinite(v):
+            continue
+        by_ber.setdefault(int(b), []).append(float(v))
+
+    out: Dict[int, Dict[str, float]] = {}
+    for b, vals in by_ber.items():
+        arr = np.asarray(vals, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        n = int(arr.size)
+        if n == 0:
+            continue
+
+        arr_sorted = np.sort(arr)
+
+        # q75
+        qv = float(np.quantile(arr_sorted, q))
+
+        # trimmed mean
+        k = int(math.floor(trim_pct * n))
+        if n - 2 * k <= 0:
+            tm = float(np.mean(arr_sorted))  # fallback
+        else:
+            tm = float(np.mean(arr_sorted[k : n - k]))
+
+        out[int(b)] = {
+            "trimmed_mean_rmse": float(tm),
+            "q75_rmse": float(qv),
+            "n_files": float(n),
+        }
+
+    return out
+
+def _read_effective_config_field(out_dir: str, path: List[str]) -> Any:
+    p = os.path.join(out_dir, "effective_config.json")
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        cur: Any = cfg
+        for k in path:
+            if not isinstance(cur, dict) or k not in cur:
+                return None
+            cur = cur[k]
+        return cur
+    except Exception:
+        return None
+
+
+def _build_override_dict(
+    *,
+    run_name: str,
+    out_root_abs: str,
+    out_dir_abs: str,
+    clean_dir_abs_dataset_root: str,
+    noise_dir_abs: str,
+    seed: int,
+    epochs: int,
+    batch_size: int,
+    max_train_windows: Optional[int],
+    bers: List[int],
+    eval_n_per_ber: int,
+    rr_enabled: bool,
+    bit_exp_base: float,
+    ao_k: Optional[int] = None,
+    ao_stride: Optional[int] = None,
+) -> Dict[str, Any]:
+    ov: Dict[str, Any] = {}
+
+    ov["run_name"] = str(run_name)
+    ov["seed"] = int(seed)
+
+    # ---------------- Loss: FORCE bitexp everywhere ----------------
+    bitexp_w = _make_ieee32_bitexp_weights(base=float(bit_exp_base), normalize="mean1")
+    ov["loss"] = {
+        "recon_type": "bce_ieee_bitexp",
+        "ieee_weighted_scope": "all",
+        "ieee_bit_weights_32": bitexp_w,
+        "bit_exp_base": float(bit_exp_base),
+        "bit_exp_normalize": "mean1",
+    }
+
+    # ---------------- Paths: FORCE absolute dirs + output locations ----------------
+    ov["paths"] = {
+        "out_root": str(out_root_abs),
+        "output_dir": str(out_dir_abs),
+        "clean_dir": str(clean_dir_abs_dataset_root),  # dataset root (lla_u32_v1)
+        "noise_dir": str(noise_dir_abs),
+    }
+
+    # top-level mirrors (different modules read different keys)
+    ov["output_dir"] = str(out_dir_abs)
+    ov["clean_dir"] = str(clean_dir_abs_dataset_root)
+    ov["noise_dir"] = str(noise_dir_abs)
+    ov["train_noise_dir"] = str(noise_dir_abs)
+
+    ov["data"] = {
+        "clean_dir": str(clean_dir_abs_dataset_root),
+        "noise_dir": str(noise_dir_abs),
+        "train_noise_dir": str(noise_dir_abs),
+    }
+
+    # ---------------- Disable curriculum / ES / LR plateau ----------------
+    ov["train_curriculum"] = {"enabled": False, "per_epoch": False}
+    ov["curriculum"] = {"enabled": False, "per_epoch": False}
+    ov["early_stop"] = {"enabled": False}
+    ov["lr_plateau"] = {"enabled": False}
+
+    # ---------------- Training controls ----------------
+    tr: Dict[str, Any] = {
+        "epochs": int(epochs),
+        "batch_size": int(batch_size),
+        "train_bers": [int(b) for b in bers],
+        "mode": "round_robin" if rr_enabled else "standard",
+        "round_robin": {
+            "enabled": bool(rr_enabled),
+            # helpful for named-input models (GNN: x_in, adj_in)
+            "yield_named_inputs": True,
+            "input_name_x": "x_in",
+            "input_name_adj": "adj_in",
+        },
+    }
+    if max_train_windows is not None:
+        tr["max_train_windows"] = int(max_train_windows)
+
+    # RR trainer should control balancing/streaming; keep explicit:
+    tr["balance_ber"] = False if rr_enabled else True
+
+    ov["training"] = tr
+
+    # legacy/top-level mirrors
+    ov["epochs"] = int(epochs)
+    ov["batch_size"] = int(batch_size)
+    if max_train_windows is not None:
+        ov["max_train_windows"] = int(max_train_windows)
+
+    # ---------------- Evaluation: FORCE RMSE + stratified ----------------
+    _apply_rmse_eval_flags(ov, eval_n_per_ber=int(eval_n_per_ber))
+
+    # ---------------- Center-only semantics ----------------
+    _apply_center_only_task_semantics(ov)
+
+    # ---------------- AoO knobs (optional) ----------------
+    if ao_k is not None:
+        ov["ao_k"] = int(ao_k)
+        ov.setdefault("superwindow", {})
+        if isinstance(ov["superwindow"], dict):
+            ov["superwindow"]["ao_k"] = int(ao_k)
+
+    if ao_stride is not None:
+        ov["ao_stride"] = int(ao_stride)
+        ov.setdefault("superwindow", {})
+        if isinstance(ov["superwindow"], dict):
+            ov["superwindow"]["ao_stride"] = int(ao_stride)
+
+    return ov
+
+
+@dataclass
+class Job:
+    run_name: str
+    config_name: str
+    config_path: str
+    out_dir: str
+    override_path: str
+    seed: int
+    is_aoo: bool
+    ao_k: Optional[int]
+    ao_stride: Optional[int]
+
+
+@dataclass
+class ActiveJob:
+    job: Job
+    gpu_id: str
+    proc: subprocess.Popen
+    start_ts: float
+    log_path: str
+
+
+def _spawn_job(
+    *,
+    runner_py: str,
+    python_exe: str,
+    job: Job,
+    gpu_id: str,
+    epochs: int,
+    batch_size: int,
+    max_train_windows: Optional[int],
+    eval_n_per_ber: int,
+    rr_enabled: bool,
+) -> ActiveJob:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+
+    ensure_dirs(job.out_dir)
+    log_path = os.path.join(job.out_dir, "runner_stdout.log")
+    lf = open(log_path, "w", encoding="utf-8", errors="replace")
+
+    cmd = [
+        python_exe,
+        "-u",
+        runner_py,
+        "--config",
+        job.config_path,
+        "--config_override",
+        job.override_path,
+        "--run_name",
+        job.run_name,
+        "--epochs",
+        str(int(epochs)),
+        "--no_early_stop",  # force fixed-epoch story (runner default is ES on)
+        "--eval_n_per_ber",
+        str(int(eval_n_per_ber)),
+    ]
+
+    cmd += ["--batch_size", str(int(batch_size))]
+    if max_train_windows is not None:
+        cmd += ["--max_train_windows", str(int(max_train_windows))]
+
+    # RR: default ON (we also set it in config override, but enforce via flag)
+    if rr_enabled:
+        cmd += ["--round_robin"]
+
+    # Optional AoO flags (safe even if ignored in some versions; exp_runner supports these)
+    if job.is_aoo:
+        if job.ao_k is not None:
+            cmd += ["--ao_k", str(int(job.ao_k))]
+        if job.ao_stride is not None:
+            cmd += ["--ao_stride", str(int(job.ao_stride))]
+
+    p = subprocess.Popen(
+        cmd,
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=lf,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
         universal_newlines=True,
     )
-    tail_lines: List[str] = []
-    try:
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            tail_lines.append(line.rstrip("\n"))
-            if len(tail_lines) > 200:
-                tail_lines.pop(0)
-    finally:
-        proc.wait()
-    return proc.returncode, tail_lines
+
+    return ActiveJob(job=job, gpu_id=str(gpu_id), proc=p, start_ts=time.time(), log_path=log_path)
 
 
-def extract_param_count(lines: List[str]) -> Optional[str]:
-    """Extract total parameter count from output."""
-    for line in reversed(lines):
-        if "Total params:" in line or "total params:" in line.lower():
-            m = re.search(r"(?:Total|total)\s+params?:?\s*([\d,]+)", line, re.IGNORECASE)
-            if m:
-                return m.group(1)
-    return None
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Exp1 GNN encoder sweep (FORCED exp_runner.py, RR default).")
 
+    ap.add_argument("--configs_dir", default=CFG_DIR_DEFAULT, help="Configs directory (default: experiments/configs)")
+    ap.add_argument("--runner", default=os.path.join("experiments", "exp_runner.py"), help="Path to exp_runner.py")
 
-def exp1_run_supports(flag: str, run_one_path: str) -> bool:
-    try:
-        with open(run_one_path, "r", encoding="utf-8") as f:
-            txt = f.read()
-        return flag in txt
-    except Exception:
-        return False
+    # Back-compat flag (deprecated)
+    ap.add_argument("--run_one_path", default=None, help="DEPRECATED/IGNORED (exp_runner.py is forced).")
 
+    ap.add_argument("--out_root", default=os.path.join("results", "exp1"), help="Output root for runs")
+    ap.add_argument("--run_prefix", default="", help="Optional prefix for run_name folders")
 
-def _label_from_cfg_name(cfg_name: str) -> str:
-    bn = os.path.basename(cfg_name)
-    bn = re.sub(r"\.ya?ml$", "", bn)
-    bn = re.sub(r"^exp1_", "", bn)
-    return bn
-
-
-def _maybe_clean_results(out_root: str, run_names: List[str]):
-    """Delete only the specific variant folders under out_root."""
-    for rn in sorted(set(run_names)):
-        p = os.path.join(out_root, rn)
-        if os.path.isdir(p):
-            print(f"[CLEAN] rm -rf {p}")
-            subprocess.run(["rm", "-rf", p], check=False)
-
-
-def create_mixed_ber_config_override(
-    bers: List[int],
-    noise_types: List[str],
-    window_cap: int = 256,
-) -> Dict[str, Any]:
-    """
-    Override config to enable mixed-BER training + per-epoch curriculum cycling,
-    and request stratified per-BER evaluation outputs.
-    """
-    return {
-        "train_curriculum": {
-            "enabled": True,
-            "per_epoch": True,
-            "bers": list(map(int, bers)),
-            "noise_types": list(noise_types),
-            "window_cap": int(window_cap),
-            "balance_noise_types": True,
-        },
-        "ber_limit": int(max(bers)) if bers else 40,
-        # Don't set ber_exact (mixed training)
-        "eval_use_stratified": True,
-    }
-
-
-def parse_eval_per_ber_csv(csv_path: str) -> List[Dict[str, Any]]:
-    """Parse eval_per_ber.csv and return list of dicts."""
-    results: List[Dict[str, Any]] = []
-    try:
-        if pd is not None:
-            df = pd.read_csv(csv_path)
-            for _, row in df.iterrows():
-                results.append(
-                    {
-                        "ber": int(row["ber"]),
-                        "n": int(row["n"]),
-                        "mean": float(row["mean"]),
-                        "std": float(row["std"]),
-                        "min": float(row["min"]),
-                        "max": float(row["max"]),
-                    }
-                )
-        else:
-            with open(csv_path, "r", newline="") as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    results.append(
-                        {
-                            "ber": int(row["ber"]),
-                            "n": int(row["n"]),
-                            "mean": float(row["mean"]),
-                            "std": float(row["std"]),
-                            "min": float(row["min"]),
-                            "max": float(row["max"]),
-                        }
-                    )
-    except Exception as e:
-        print(f"[WARN] Failed to parse {csv_path}: {e}")
-    return results
-
-
-def main():
-    ap = argparse.ArgumentParser(
-        description="Run Exp1 AoA + AoO over new GNN encoder variants using mixed-BER training and per-BER eval."
-    )
-    ap.add_argument("--configs_dir", default=CFG_DIR)
-    ap.add_argument("--run_one_path", default=os.path.join(EXP_DIR, "exp1_run.py"))
+    # Data dirs (ABSOLUTE enforced; if omitted we try forced defaults)
+    ap.add_argument("--noise_dir", default=None, help="Noise dir (e.g., data/Train_Validation)")
+    ap.add_argument("--clean_dir", default=None, help="Clean dataset root OR clean_csv (e.g., data/datasets/lla_u32_v1)")
 
     # Training params
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--batch_size", type=int, default=32)
     ap.add_argument("--max_train_windows", type=int, default=256)
 
-    # Mixed-BER curriculum (train)
-    ap.add_argument("--train_bers", type=int, nargs="*", default=[10, 20, 30, 40])
-    ap.add_argument("--train_noise_types", type=str, nargs="*", default=["uniform", "burst", "mixed"])
-    ap.add_argument("--window_cap", type=int, default=256, help="Curriculum window_cap override (default: 256)")
+    # Eval
+    ap.add_argument("--eval_n_per_ber", type=int, default=100)
+    ap.add_argument("--train_bers", type=str, default="10,20,30,40")
 
-    # Evaluation params
-    ap.add_argument("--eval_n_per_ber", type=int, default=10)
+    # RR default ON
+    ap.add_argument("--no_round_robin", action="store_true", help="Disable round-robin training (default: ON).")
 
-    # Repeats
+    # Repeats / seed base
     ap.add_argument("--repeats", type=int, default=1)
-    ap.add_argument("--seed", type=int, default=1337)
+    ap.add_argument("--seed_base", type=int, default=1337)
 
-    # AoO superwindow settings
-    ap.add_argument("--ao_k", type=int, nargs="*", default=[4])
-    ap.add_argument("--ao_stride", type=int, default=None)
+    # Bitexp base
+    ap.add_argument("--bit_exp_base", type=float, default=1.10)
 
-    # Skip stages
-    ap.add_argument("--skip_aoa", action="store_true")
-    ap.add_argument("--skip_aoo", action="store_true")
+    # AoO stage toggles
+    ap.add_argument("--skip_aoo", action="store_true", help="Skip AoO stage (default recommended for GNN encoder sweep).")
 
-    # Data dirs
-    ap.add_argument("--clean_dir", type=str, default=None)
-    ap.add_argument("--noise_dir", type=str, default=None)
+    ap.add_argument("--trim_pct", type=float, default=0.10, help="Symmetric trim fraction for trimmed RMSE (per BER).")
+    ap.add_argument("--q75", type=float, default=0.75, help="Quantile for q75 RMSE (per BER).")
 
-    # GPU/perf
-    ap.add_argument("--gpu_memory_limit_mb", type=int, default=None)
-    ap.add_argument("--use_mixed_precision", action="store_true", default=False)
-
-    # Maintenance
-    ap.add_argument(
-        "--clean_results",
-        action="store_true",
-        help="Delete prior run folders for this sweep under results/exp1 before running.",
-    )
-    ap.add_argument("--no_pause", action="store_true", help="Do not prompt before starting.")
+    # Multi-GPU scheduling
+    ap.add_argument("--gpus", type=str, default="0", help="Comma-separated GPU ids (as seen by nvidia-smi).")
+    ap.add_argument("--refresh_s", type=int, default=120, help="TTY dashboard refresh seconds.")
+    ap.add_argument("--tail_lines", type=int, default=40, help="Tail lines shown per running job.")
+    ap.add_argument("--dry_run", action="store_true", help="Write overrides + print plan, but do not execute.")
+    ap.add_argument("--clean_results", action="store_true", help="rm -rf <out_root>/<run_name> before running jobs.")
 
     args = ap.parse_args()
 
-    # Validate base + runner
-    base_yaml = os.path.join(args.configs_dir, "base.yaml")
-    if not os.path.exists(base_yaml):
-        sys.exit(f"[ERROR] base.yaml not found at {base_yaml}")
-    if not os.path.exists(args.run_one_path):
-        sys.exit(f"[ERROR] exp1_run.py not found at {args.run_one_path}")
+    # Deprecation handling
+    if args.run_one_path:
+        print(f"[WARN] --run_one_path is deprecated and ignored. Using exp_runner.py instead of: {args.run_one_path}")
 
-    # exp1_run.py features we rely on
-    for flag in ["--run_name", "--config_override"]:
-        if not exp1_run_supports(flag, args.run_one_path):
-            sys.exit(f"[ERROR] exp1_run.py does not support {flag}. Apply the exp1_run.py drop-in first.")
-    ao_flags_ok = exp1_run_supports("--ao_k", args.run_one_path) and exp1_run_supports("--ao_stride", args.run_one_path)
+    configs_dir = os.path.abspath(args.configs_dir)
+    runner_py = os.path.abspath(os.path.join(REPO_ROOT, args.runner) if not os.path.isabs(args.runner) else args.runner)
+    out_root_abs = os.path.abspath(args.out_root)
 
-    base_cfg = load_yaml_safe(base_yaml)
-    out_root = base_cfg.get("paths", {}).get("out_root", os.path.join("results", "exp1"))
+    if not os.path.isdir(configs_dir):
+        raise FileNotFoundError(f"--configs_dir not found: {configs_dir}")
+    if not os.path.isfile(runner_py):
+        raise FileNotFoundError(f"--runner not found: {runner_py}")
+
+    base_yaml = os.path.join(configs_dir, "base.yaml")
+    if not os.path.isfile(base_yaml):
+        raise FileNotFoundError(f"base.yaml not found in configs_dir: {base_yaml}")
+
+    ensure_dirs(out_root_abs)
+
+    # Training BERs
+    bers = [int(x.strip()) for x in str(args.train_bers).split(",") if x.strip()]
+    if not bers:
+        raise ValueError(f"Invalid --train_bers: {args.train_bers}")
+
+    rr_enabled = not bool(args.no_round_robin)
+
+    # Data dirs: force ABSOLUTE, prefer CLI; else forced fallback
+    fallback_clean, fallback_noise = _forced_dirs_abs_or_fallback()
+
+    noise_dir_abs = os.path.abspath(args.noise_dir) if args.noise_dir else os.path.abspath(fallback_noise)
+    clean_dir_abs = os.path.abspath(args.clean_dir) if args.clean_dir else os.path.abspath(fallback_clean)
+
+    # If user passed clean_csv, also keep dataset root for config (some code expects dataset root)
+    clean_dir_for_pairing = _canonical_clean_dir(clean_dir_abs)
+    clean_dir_dataset_root_abs = _dataset_root_from_clean_dir(clean_dir_abs)
+
+    if not os.path.isdir(noise_dir_abs) or not os.path.isdir(clean_dir_for_pairing):
+        print("[WARN] You did not pass --noise_dir and/or --clean_dir, or they don't exist.")
+        print(f"       noise_dir_abs={noise_dir_abs} exists={os.path.isdir(noise_dir_abs)}")
+        print(f"       clean_dir_abs={clean_dir_abs} exists={os.path.isdir(clean_dir_abs)}")
+        print(f"       clean_dir_for_pairing={clean_dir_for_pairing} exists={os.path.isdir(clean_dir_for_pairing)}")
+
+    # AoO stride default from base receptive_field (if used)
+    base_cfg = load_yaml(base_yaml) or {}
     base_rf = int(base_cfg.get("receptive_field", 33))
-    ao_stride = int(args.ao_stride) if args.ao_stride is not None else base_rf
+    default_ao_stride = int(base_rf)
 
-    # Resolve config paths
-    aoa_cfgs = [os.path.join(args.configs_dir, c) for c in NEW_AOA_CONFIGS if os.path.isfile(os.path.join(args.configs_dir, c))]
-    aoo_cfgs = [os.path.join(args.configs_dir, c) for c in NEW_AOO_CONFIGS if os.path.isfile(os.path.join(args.configs_dir, c))]
+    # GPU list
+    gpu_ids = [g.strip() for g in str(args.gpus).split(",") if g.strip() != ""]
+    if not gpu_ids:
+        gpu_ids = ["0"]
 
-    if not aoa_cfgs and not aoo_cfgs:
-        sys.exit("[ERROR] No GNN encoder configs found in configs_dir.")
+    # ------------------------------------------------------------------
+    # Plan jobs (AoA: GNN encoder variants; AoO optional)
+    # ------------------------------------------------------------------
+    jobs: List[Job] = []
 
-    # Build common passthrough args to exp1_run.py
-    passthrough = [
-        "--epochs", str(int(args.epochs)),
-        "--batch_size", str(int(args.batch_size)),
-        "--max_train_windows", str(int(args.max_train_windows)),
-        "--eval_n_per_ber", str(int(args.eval_n_per_ber)),
-    ]
-    if args.gpu_memory_limit_mb is not None:
-        passthrough += ["--gpu_memory_limit_mb", str(int(args.gpu_memory_limit_mb))]
-    if args.use_mixed_precision:
-        passthrough += ["--use_mixed_precision"]
-    if args.clean_dir is not None:
-        passthrough += ["--clean_dir", args.clean_dir]
-    if args.noise_dir is not None:
-        passthrough += ["--noise_dir", args.noise_dir]
+    def _add_jobs_for_config(config_name: str, is_aoo: bool) -> None:
+        cfg_path = os.path.join(configs_dir, config_name)
+        if not os.path.isfile(cfg_path):
+            raise FileNotFoundError(f"Missing config: {cfg_path}")
 
-    # Mixed-BER override (temp json)
-    mixed_override = create_mixed_ber_config_override(
-        bers=list(map(int, args.train_bers)),
-        noise_types=list(args.train_noise_types),
-        window_cap=int(args.window_cap),
-    )
+        base_name = config_name.replace("exp1_", "").replace(".yaml", "")
+        for rep in range(max(1, int(args.repeats))):
+            seed = int(args.seed_base) + int(rep)
+            run_name = base_name if int(args.repeats) == 1 else f"{base_name}_rep{rep}"
+            if is_aoo:
+                run_name = f"{run_name}_aoo"
+            if str(args.run_prefix).strip():
+                run_name = f"{str(args.run_prefix).strip()}_{run_name}"
 
-    # Count total models
-    total_models = 0
-    if not args.skip_aoa:
-        total_models += len(aoa_cfgs) * int(args.repeats)
-    if not args.skip_aoo:
-        total_models += len(aoo_cfgs) * int(args.repeats) * (len(args.ao_k) if args.ao_k else 1)
+            out_dir = os.path.abspath(os.path.join(out_root_abs, run_name))
 
-    # Print configuration summary
-    print("=" * 80)
-    print("GNN ENCODER SWEEP (MIXED-BER TRAINING + PER-BER EVAL)")
-    print("=" * 80)
-    print(f"AoA configs: {len(aoa_cfgs)}")
-    print(f"AoO configs: {len(aoo_cfgs)}")
-    print()
-    print(f"Train bers: {list(map(int, args.train_bers))}")
-    print(f"Train noise types: {list(args.train_noise_types)}")
-    print(f"Curriculum window_cap: {int(args.window_cap)}")
+            if bool(args.clean_results) and os.path.isdir(out_dir):
+                print(f"[CLEAN] rm -rf {out_dir}")
+                try:
+                    # avoid shutil import: use subprocess for parity with your environment
+                    subprocess.run(["rm", "-rf", out_dir], check=False)
+                except Exception:
+                    pass
+
+            ensure_dirs(out_dir)
+
+            ov = _build_override_dict(
+                run_name=run_name,
+                out_root_abs=out_root_abs,
+                out_dir_abs=out_dir,
+                clean_dir_abs_dataset_root=clean_dir_dataset_root_abs,
+                noise_dir_abs=noise_dir_abs,
+                seed=seed,
+                epochs=int(args.epochs),
+                batch_size=int(args.batch_size),
+                max_train_windows=int(args.max_train_windows) if args.max_train_windows is not None else None,
+                bers=bers,
+                eval_n_per_ber=int(args.eval_n_per_ber),
+                rr_enabled=bool(rr_enabled),
+                bit_exp_base=float(args.bit_exp_base),
+                ao_k=4 if is_aoo else None,
+                ao_stride=default_ao_stride if is_aoo else None,
+            )
+
+            override_path = os.path.join(out_dir, "config_override.json")
+            with open(override_path, "w", encoding="utf-8") as f:
+                json.dump(ov, f, indent=2, sort_keys=True)
+
+            jobs.append(
+                Job(
+                    run_name=run_name,
+                    config_name=config_name,
+                    config_path=cfg_path,
+                    out_dir=out_dir,
+                    override_path=override_path,
+                    seed=seed,
+                    is_aoo=bool(is_aoo),
+                    ao_k=4 if is_aoo else None,
+                    ao_stride=default_ao_stride if is_aoo else None,
+                )
+            )
+
+    # AoA stage (main)
+    for cn in AOA_GNN_ENCODER_CONFIGS:
+        _add_jobs_for_config(cn, is_aoo=False)
+
+    # AoO stage (optional)
+    if (not bool(args.skip_aoo)) and AOO_GNN_ENCODER_CONFIGS:
+        for cn in AOO_GNN_ENCODER_CONFIGS:
+            _add_jobs_for_config(cn, is_aoo=True)
+
+    total_jobs = len(jobs)
+    if total_jobs == 0:
+        print("[INFO] No jobs to run (config lists empty or all skipped). Exiting.")
+        return
+
+    # ------------------------------------------------------------------
+    # Print plan summary
+    # ------------------------------------------------------------------
+    print("=" * 90)
+    print("GNN ENCODER SWEEP (FORCED exp_runner.py + RR default + PER-BER EVAL)")
+    print("=" * 90)
+    print(f"Runner: {runner_py}")
+    print(f"AoA configs: {len(AOA_GNN_ENCODER_CONFIGS)}")
+    print(f"AoO configs: {len(AOO_GNN_ENCODER_CONFIGS)} (skip_aoo={int(bool(args.skip_aoo))})")
     print()
     print(f"Epochs: {int(args.epochs)} | Batch: {int(args.batch_size)} | Max windows: {int(args.max_train_windows)}")
     print(f"Eval n/BER: {int(args.eval_n_per_ber)}")
-    print(f"Repeats: {int(args.repeats)} | Base seed: {int(args.seed)}")
+    print(f"Repeats: {int(args.repeats)} | Base seed: {int(args.seed_base)}")
     print()
-    if not args.skip_aoo:
-        print(f"AoO k list: {list(map(int, args.ao_k))} | stride: {int(ao_stride)} (base_rf={base_rf})")
-        if not ao_flags_ok:
-            print("[WARN] exp1_run.py does not appear to support --ao_k/--ao_stride; AoO runs may fail.")
+    print(f"out_root: {out_root_abs}")
+    print(f"FORCED noise_dir: {noise_dir_abs}")
+    print(f"FORCED clean_dir (dataset root): {clean_dir_dataset_root_abs}")
+    print(f"FORCED clean_dir (pairing):      {clean_dir_for_pairing}")
     print()
-    print(f"Total models to train: {total_models}")
-    print("=" * 80)
+    print(f"RR default: {'ON' if rr_enabled else 'OFF'}")
+    print(f"Loss: bce_ieee_bitexp (bit_exp_base={float(args.bit_exp_base)})")
+    print(f"Eval: RMSE stratified per BER (train_bers={bers})")
     print()
-
-    if not args.no_pause:
-        try:
-            input("Press Enter to start training or Ctrl+C to abort... ")
-        except KeyboardInterrupt:
-            print("\n[ABORTED]")
-            return
-
-    # Optionally clean only relevant folders
-    if args.clean_results:
-        run_names: List[str] = []
-        if not args.skip_aoa:
-            for cfg_path in aoa_cfgs:
-                run_names.append(_label_from_cfg_name(cfg_path))
-                if args.repeats > 1:
-                    for rep in range(int(args.repeats)):
-                        run_names.append(f"{_label_from_cfg_name(cfg_path)}_rep{rep}")
-        if not args.skip_aoo:
-            for cfg_path in aoo_cfgs:
-                base_run = _label_from_cfg_name(cfg_path)
-                for k in (args.ao_k or [4]):
-                    for rep in range(int(args.repeats)):
-                        rep_suffix = "" if int(args.repeats) == 1 else f"_rep{rep}"
-                        # We set run_name fully here to avoid collisions:
-                        # <base>_swx{k}_s{stride}[ _repN ]
-                        run_names.append(f"{base_run}_swx{int(k)}_s{int(ao_stride)}{rep_suffix}")
-        _maybe_clean_results(out_root=out_root, run_names=run_names)
-
-    # Track results
-    start_time = time.time()
-    completed = 0
-    all_results: List[Dict[str, Any]] = []
-    param_counts: Dict[str, str] = {}
-
-    def train_one(cfg_path: str, run_name: str, seed_val: int, extra_args: Optional[List[str]] = None) -> bool:
-        nonlocal completed
-
-        # Write temp override json
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tf:
-            json.dump(mixed_override, tf, indent=2)
-            override_path = tf.name
-
-        try:
-            cmd = [
-                sys.executable, args.run_one_path,
-                "--config", cfg_path,
-                "--config_override", override_path,
-                "--seed", str(int(seed_val)),
-                "--run_name", run_name,
-            ] + passthrough
-
-            if extra_args:
-                cmd += list(extra_args)
-
-            print()
-            print("=" * 80)
-            print(f"[{completed + 1}/{total_models}] Training: {run_name}")
-            print("=" * 80)
-            print(f"Config: {os.path.basename(cfg_path)}")
-            print(f"Seed: {seed_val}")
-            if extra_args:
-                print(f"Extra: {' '.join(extra_args)}")
-            print()
-
-            rc, tail_lines = run_cmd(cmd)
-            if rc != 0:
-                print(f"[ERROR] Training failed for {run_name} (rc={rc})")
-                return False
-
-            # Param count (best-effort)
-            pc = extract_param_count(tail_lines)
-            if pc:
-                param_counts[run_name] = pc
-
-            # Parse eval_per_ber.csv
-            model_dir = os.path.join(out_root, run_name)
-            eval_per_ber = os.path.join(model_dir, "eval_per_ber.csv")
-            if not os.path.exists(eval_per_ber):
-                print(f"[WARN] eval_per_ber.csv not found at {eval_per_ber}")
-                return False
-
-            ber_results = parse_eval_per_ber_csv(eval_per_ber)
-
-            is_aoo = bool(extra_args and ("--ao_k" in extra_args))
-            ao_k_val = None
-            ao_stride_val = None
-            if is_aoo:
-                # Extract the values from extra_args
-                try:
-                    ao_k_val = int(extra_args[extra_args.index("--ao_k") + 1])
-                except Exception:
-                    ao_k_val = None
-                try:
-                    ao_stride_val = int(extra_args[extra_args.index("--ao_stride") + 1])
-                except Exception:
-                    ao_stride_val = None
-
-            for br in ber_results:
-                all_results.append({
-                    "variant": run_name,
-                    "config": os.path.basename(cfg_path),
-                    "seed": int(seed_val),
-                    "ber": int(br["ber"]),
-                    "n_eval": int(br["n"]),
-                    "rmse_mean": float(br["mean"]),
-                    "rmse_std": float(br["std"]),
-                    "rmse_min": float(br["min"]),
-                    "rmse_max": float(br["max"]),
-                    "is_aoo": bool(is_aoo),
-                    "ao_k": ao_k_val,
-                    "ao_stride": ao_stride_val,
-                })
-
-            # Print per-run summary
-            print()
-            print(f"[RESULTS] {run_name}")
-            print("-" * 80)
-            print(f"{'BER':<6} {'N':<4} {'Mean RMSE':<12} {'Std RMSE':<12} {'Min':<12} {'Max':<12}")
-            print("-" * 80)
-            for br in ber_results:
-                print(f"{br['ber']:<6} {br['n']:<4} {br['mean']:<12.6f} {br['std']:<12.6f} {br['min']:<12.6f} {br['max']:<12.6f}")
-
-            completed += 1
-
-            # ETA
-            elapsed = time.time() - start_time
-            avg_time = elapsed / max(1, completed)
-            remaining = max(0, total_models - completed)
-            eta = remaining * avg_time
-            print()
-            print(f"[PROGRESS] Completed {completed}/{total_models} models")
-            print(f"[PROGRESS] Elapsed: {elapsed/60:.1f} min, ETA: {eta/60:.1f} min")
-
-            return True
-
-        finally:
-            try:
-                os.unlink(override_path)
-            except Exception:
-                pass
-
-    # -------------------------------------------------------------------------
-    # Stage 1: AoA (new GNN encoders) - mixed-BER training ONCE per config
-    # -------------------------------------------------------------------------
-    if not args.skip_aoa:
-        print("\n=== Stage 1: AoA (new GNN encoders, mixed-BER train) ===\n")
-        for cfg_path in aoa_cfgs:
-            base = _label_from_cfg_name(cfg_path)
-            for rep in range(int(args.repeats)):
-                seed_val = int(args.seed) + rep
-                run_name = base if int(args.repeats) == 1 else f"{base}_rep{rep}"
-                train_one(cfg_path, run_name, seed_val, extra_args=None)
-    else:
-        print("\n[INFO] Skipping AoA stage as requested.\n")
-
-    # -------------------------------------------------------------------------
-    # Stage 2: AoO (superwindow) - mixed-BER training ONCE per config per k
-    # -------------------------------------------------------------------------
-    if not args.skip_aoo:
-        print("\n=== Stage 2: AoO (superwindow, mixed-BER train) ===\n")
-        if not ao_flags_ok:
-            print("[ERROR] exp1_run.py does not appear to support --ao_k/--ao_stride; cannot run AoO stage.")
-            sys.exit(2)
-
-        k_list = list(args.ao_k) if args.ao_k else [4]
-        for cfg_path in aoo_cfgs:
-            base = _label_from_cfg_name(cfg_path)  # e.g. gnn_w8_sw
-            for k in k_list:
-                for rep in range(int(args.repeats)):
-                    seed_val = int(args.seed) + rep
-                    rep_suffix = "" if int(args.repeats) == 1 else f"_rep{rep}"
-                    # Make run_name include k/stride to avoid collisions and mirror harness semantics
-                    run_name = f"{base}_swx{int(k)}_s{int(ao_stride)}{rep_suffix}"
-                    extra_args = ["--ao_k", str(int(k)), "--ao_stride", str(int(ao_stride))]
-                    train_one(cfg_path, run_name, seed_val, extra_args=extra_args)
-    else:
-        print("\n[INFO] Skipping AoO stage as requested.\n")
-
-    # -------------------------------------------------------------------------
-    # Summary + save aggregated results
-    # -------------------------------------------------------------------------
-    total_time = time.time() - start_time
-    print()
-    print("=" * 80)
-    print("SWEEP COMPLETE")
-    print("=" * 80)
-    print(f"Completed: {completed}/{total_models} models")
-    if completed > 0:
-        print(f"Total time: {total_time/60:.1f} minutes ({total_time/3600:.2f} hours)")
-        print(f"Average per model: {total_time/completed/60:.1f} minutes")
+    print(f"GPUs: {gpu_ids} (parallel slots={len(gpu_ids)})")
+    print(f"Total runs planned: {total_jobs}")
+    print("=" * 90)
     print()
 
-    if param_counts:
-        print("=" * 80)
-        print("MODEL PARAMETER COUNTS (best-effort)")
-        print("=" * 80)
-        for rn, pc in sorted(param_counts.items()):
-            print(f"{rn:<45} {pc:>15} params")
-        print()
-
-    if not all_results:
-        print("[WARN] No eval_per_ber results collected. Check exp1_run.py output for eval_per_ber.csv generation.")
+    if bool(args.dry_run):
+        print("[DRY RUN] Overrides written. Jobs planned:")
+        for j in jobs:
+            print(f"  - {j.run_name:>22}  config={j.config_name:<22} seed={j.seed:<6} is_aoo={int(j.is_aoo)}")
         return
 
-    os.makedirs(out_root, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    # ------------------------------------------------------------------
+    # Scheduler loop (multi-GPU)
+    # ------------------------------------------------------------------
+    pending: List[Job] = list(jobs)
+    active: Dict[str, ActiveJob] = {}  # gpu_id -> ActiveJob
+    completed: int = 0
 
-    # Detailed results CSV
-    results_csv = os.path.join(out_root, f"gnnenc_mixed_ber_results_{ts}.csv")
-    fieldnames = [
-        "variant", "config", "seed", "ber", "n_eval",
-        "rmse_mean", "rmse_std", "rmse_min", "rmse_max",
-        "is_aoo", "ao_k", "ao_stride",
-    ]
-    with open(results_csv, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        w.writeheader()
-        for r in sorted(all_results, key=lambda x: (x["variant"], x["ber"])):
-            w.writerow({k: r.get(k, "") for k in fieldnames})
-    print(f"[SAVED] {results_csv}")
+    t0 = time.time()
+    last_refresh = 0.0
+    refresh_s = max(5, int(args.refresh_s))
+    tail_lines = max(5, int(args.tail_lines))
 
-    # Aggregated across repeats (mean over repeats of rmse_mean), per (base_variant, ber)
-    if int(args.repeats) > 1:
-        groups = defaultdict(list)
-        for r in all_results:
-            # Group by stripping _repN if present
-            base_variant = re.sub(r"_rep\d+$", "", r["variant"])
-            key = (base_variant, int(r["ber"]), bool(r["is_aoo"]), r.get("ao_k"), r.get("ao_stride"))
-            groups[key].append(float(r["rmse_mean"]))
+    # Results accumulation
+    run_manifest: List[Dict[str, Any]] = []
+    per_ber_rows_all: List[Dict[str, Any]] = []
 
-        agg_rows = []
-        for (variant, ber, is_aoo, k, stride), vals in groups.items():
-            mean = sum(vals) / len(vals)
-            var = sum((v - mean) ** 2 for v in vals) / (len(vals) - 1) if len(vals) > 1 else 0.0
-            agg_rows.append({
-                "variant": variant,
-                "ber": ber,
-                "is_aoo": is_aoo,
-                "ao_k": k,
-                "ao_stride": stride,
-                "n_repeats": len(vals),
-                "mean_rmse": mean,
-                "std_rmse": math.sqrt(var),
-                "min_rmse": min(vals),
-                "max_rmse": max(vals),
-            })
+    def _refresh_dashboard() -> None:
+        if not sys.stdout.isatty():
+            return
+        _clear_screen()
+        elapsed = time.time() - t0
+        print("=" * 90)
+        print("GNN SWEEP DASHBOARD")
+        print("=" * 90)
+        print(f"[TIME] elapsed_min={elapsed/60.0:.1f}   completed={completed}/{total_jobs}   pending={len(pending)}")
+        print("-" * 90)
 
-        agg_csv = os.path.join(out_root, f"gnnenc_mixed_ber_aggregated_{ts}.csv")
-        agg_fields = [
-            "variant", "ber", "is_aoo", "ao_k", "ao_stride", "n_repeats",
-            "mean_rmse", "std_rmse", "min_rmse", "max_rmse",
-        ]
-        with open(agg_csv, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=agg_fields)
-            w.writeheader()
-            for r in sorted(agg_rows, key=lambda x: (x["variant"], x["ber"])):
-                w.writerow({k: r.get(k, "") for k in agg_fields})
-        print(f"[SAVED] {agg_csv}")
-    else:
-        agg_csv = None
+        if not active:
+            print("[ACTIVE] <none>")
+        else:
+            for gid in gpu_ids:
+                a = active.get(gid, None)
+                if a is None:
+                    print(f"[GPU {gid}] <idle>")
+                    continue
+                aj = a.job
+                rc = a.proc.poll()
+                st = time.time() - a.start_ts
+                last = _last_nonempty_line(a.log_path)
+                print(f"[GPU {gid}] pid={a.proc.pid}  run={aj.run_name}  elapsed_min={st/60.0:.1f}  rc={rc if rc is not None else 'RUN'}")
+                print(f"         last: {last[:200] if last else '<no output yet>'}")
 
-    # Pretty summary to console (variant -> per BER)
+        print("-" * 90)
+        for gid in gpu_ids:
+            a = active.get(gid, None)
+            if a is None:
+                continue
+            print(f"[TAIL GPU {gid}] {a.job.run_name}  ({a.log_path})")
+            lines = _tail_file(a.log_path, n_lines=tail_lines)
+            if not lines:
+                print("<no log output yet>")
+            else:
+                for ln in lines:
+                    sys.stdout.write(ln)
+            print("-" * 90)
+        sys.stdout.flush()
+
+    def _finalize_job(a: ActiveJob) -> None:
+        nonlocal completed
+
+        job = a.job
+        rc = int(a.proc.returncode) if a.proc.returncode is not None else -999
+        elapsed_s = time.time() - a.start_ts
+
+        eval_per_ber = os.path.join(job.out_dir, "eval_per_ber.csv")
+        ber_rows, overall_rmse = _parse_eval_per_ber_rmse(eval_per_ber)
+
+        eval_per_file = os.path.join(job.out_dir, "eval_per_file.csv")
+        robust = _parse_eval_per_file_rmse_stats(
+            eval_per_file,
+            trim_pct=float(args.trim_pct),
+            q=float(args.q75),
+        )
+
+        active_recon = _read_effective_config_field(job.out_dir, ["loss", "recon_type"])
+        active_eval_mode = _read_effective_config_field(job.out_dir, ["evaluation", "eval_mode"])
+        active_rr = _read_effective_config_field(job.out_dir, ["training", "round_robin", "enabled"])
+
+        mrow: Dict[str, Any] = {
+            "timestamp": _now_iso(),
+            "run_name": job.run_name,
+            "config": job.config_name,
+            "seed": int(job.seed),
+            "is_aoo": bool(job.is_aoo),
+            "gpu_id": str(a.gpu_id),
+            "return_code": int(rc),
+            "elapsed_s": float(elapsed_s),
+            "out_dir": job.out_dir,
+            "runner_log": a.log_path,
+            "requested_recon_type": "bce_ieee_bitexp",
+            "active_recon_type": str(active_recon or ""),
+            "requested_eval_mode": "rmse",
+            "active_eval_mode": str(active_eval_mode or ""),
+            "requested_round_robin": bool(rr_enabled),
+            "active_round_robin": bool(active_rr) if active_rr is not None else "",
+            "overall_rmse_mean_across_bers": float(overall_rmse) if math.isfinite(overall_rmse) else float("nan"),
+        }
+        mrow["status"] = "ok" if (rc == 0 and ber_rows) else ("run_failed" if rc != 0 else "missing_eval")
+        run_manifest.append(mrow)
+
+        # Save per-ber rows
+        rb = robust.get(int(r.get("ber", 0)), {})
+        per_ber_rows_all.append(
+            {
+                "run_name": job.run_name,
+                "config": job.config_name,
+                "seed": int(job.seed),
+                "is_aoo": bool(job.is_aoo),
+                "gpu_id": str(a.gpu_id),
+                "ber": int(r.get("ber", 0)),
+                "n_eval": int(r.get("n_eval", 0)),
+                "mean_rmse": float(r.get("mean_rmse", float("nan"))),
+                "std_rmse": float(r.get("std_rmse", float("nan"))),
+                "min_rmse": float(r.get("min_rmse", float("nan"))),
+                "max_rmse": float(r.get("max_rmse", float("nan"))),
+
+                # NEW (robust stats computed from eval_per_file.csv)
+                "trimmed_mean_rmse": float(rb.get("trimmed_mean_rmse", float("nan"))),
+                "q75_rmse": float(rb.get("q75_rmse", float("nan"))),
+                "n_files_for_robust": int(rb.get("n_files", 0)),
+            }
+        )
+
+        completed += 1
+
+    # Main scheduling loop
+    while pending or active:
+        # Fill free GPU slots
+        for gid in gpu_ids:
+            if gid in active:
+                continue
+            if not pending:
+                break
+            job = pending.pop(0)
+            aj = _spawn_job(
+                runner_py=runner_py,
+                python_exe=sys.executable,
+                job=job,
+                gpu_id=gid,
+                epochs=int(args.epochs),
+                batch_size=int(args.batch_size),
+                max_train_windows=int(args.max_train_windows) if args.max_train_windows is not None else None,
+                eval_n_per_ber=int(args.eval_n_per_ber),
+                rr_enabled=bool(rr_enabled),
+            )
+            active[gid] = aj
+
+        # Refresh dashboard periodically
+        now = time.time()
+        if sys.stdout.isatty() and (now - last_refresh) >= float(refresh_s):
+            last_refresh = now
+            _refresh_dashboard()
+
+        # Poll for completions
+        finished_gids: List[str] = []
+        for gid, aj in list(active.items()):
+            if aj.proc.poll() is not None:
+                finished_gids.append(gid)
+
+        for gid in finished_gids:
+            aj = active.pop(gid)
+            try:
+                _finalize_job(aj)
+            except Exception as e:
+                run_manifest.append(
+                    {
+                        "timestamp": _now_iso(),
+                        "run_name": aj.job.run_name,
+                        "config": aj.job.config_name,
+                        "seed": int(aj.job.seed),
+                        "is_aoo": bool(aj.job.is_aoo),
+                        "gpu_id": str(aj.gpu_id),
+                        "return_code": int(aj.proc.returncode) if aj.proc.returncode is not None else -999,
+                        "elapsed_s": float(time.time() - aj.start_ts),
+                        "out_dir": aj.job.out_dir,
+                        "runner_log": aj.log_path,
+                        "status": f"finalize_failed: {e}",
+                    }
+                )
+
+        time.sleep(1.0)
+
+    # Final dashboard
+    if sys.stdout.isatty():
+        _refresh_dashboard()
+
+    # ------------------------------------------------------------------
+    # Write global summaries
+    # ------------------------------------------------------------------
+    manifest_csv = os.path.join(out_root_abs, "gnnenc_run_manifest.csv")
+    per_ber_csv = os.path.join(out_root_abs, "gnnenc_summary_per_ber_runs.csv")
+    overall_csv = os.path.join(out_root_abs, "gnnenc_summary_overall.csv")
+
+    # Manifest
+    try:
+        if run_manifest:
+            keys = sorted({k for r in run_manifest for k in r.keys()})
+            with open(manifest_csv, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=keys)
+                w.writeheader()
+                for r in run_manifest:
+                    w.writerow(r)
+    except Exception as e:
+        print(f"[WARN] Failed writing {manifest_csv}: {e}")
+
+    # Per-ber runs
+    try:
+        if per_ber_rows_all:
+            keys = [
+                "run_name", "config", "seed", "is_aoo", "gpu_id",
+                "ber", "n_eval", "mean_rmse", "std_rmse", "min_rmse", "max_rmse",
+                "trimmed_mean_rmse", "q75_rmse", "n_files_for_robust",
+            ]
+            with open(per_ber_csv, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=keys)
+                w.writeheader()
+                for r in sorted(per_ber_rows_all, key=lambda x: (x["config"], x["run_name"], x["ber"])):
+                    w.writerow(r)
+    except Exception as e:
+        print(f"[WARN] Failed writing {per_ber_csv}: {e}")
+
+    # Overall aggregation (optional, pandas)
+    try:
+        if pd is not None and run_manifest:
+            mf = pd.DataFrame(run_manifest)
+            if "overall_rmse_mean_across_bers" in mf.columns:
+                mf["overall_rmse_mean_across_bers"] = pd.to_numeric(mf["overall_rmse_mean_across_bers"], errors="coerce")
+                og = mf.groupby(["config", "is_aoo"], dropna=False)["overall_rmse_mean_across_bers"].agg(
+                    n="count", mean="mean", std="std", min="min", max="max"
+                ).reset_index()
+                og.to_csv(overall_csv, index=False)
+    except Exception as e:
+        print(f"[WARN] Failed writing {overall_csv}: {e}")
+
+    total_time = time.time() - t0
     print()
-    print("=" * 80)
-    print("PERFORMANCE SUMMARY (per run)")
-    print("=" * 80)
-
-    by_variant = defaultdict(list)
-    for r in all_results:
-        by_variant[r["variant"]].append(r)
-
-    for variant in sorted(by_variant.keys()):
-        rows = sorted(by_variant[variant], key=lambda x: x["ber"])
-        print(f"\n{variant}:")
-        print("-" * 80)
-        print(f"{'BER':<6} {'N':<4} {'Mean RMSE':<12} {'Std RMSE':<12}")
-        print("-" * 80)
-        for r in rows:
-            print(f"{int(r['ber']):<6} {int(r['n_eval']):<4} {float(r['rmse_mean']):<12.6f} {float(r['rmse_std']):<12.6f}")
-
+    print("=" * 90)
+    print("[DONE] GNN encoder sweep complete!")
+    print("=" * 90)
+    print(f"Results saved to: {out_root_abs}")
+    print(f"Manifest: {manifest_csv}")
+    print(f"Per-run per-BER: {per_ber_csv}")
+    if os.path.isfile(overall_csv):
+        print(f"Aggregated overall: {overall_csv}")
+    print(f"Total time: {total_time/60.0:.1f} min ({total_time/3600.0:.2f} hr)")
     print()
-    print("=" * 80)
-    print("Results saved to:")
-    print(f"  - {results_csv}")
-    if agg_csv:
-        print(f"  - {agg_csv}")
-    print(f"  - Individual model results: {out_root}/*/eval_per_ber.csv")
-    print("=" * 80)
+
+    # Verification summary (lightweight)
+    ok_loss = 0
+    ok_eval = 0
+    ok_rr = 0
+    for r in run_manifest:
+        if str(r.get("active_recon_type", "")).lower() == "bce_ieee_bitexp":
+            ok_loss += 1
+        if str(r.get("active_eval_mode", "")).lower() == "rmse":
+            ok_eval += 1
+        if bool(r.get("active_round_robin", False)) is True:
+            ok_rr += 1
+
+    print("=" * 90)
+    print("=== Verification (via effective_config.json) ===")
+    print("=" * 90)
+    print(f"✓ loss.recon_type == bce_ieee_bitexp : {ok_loss}/{len(run_manifest)} runs")
+    print(f"✓ eval_mode indicates rmse           : {ok_eval}/{len(run_manifest)} runs")
+    print(f"✓ round_robin enabled                : {ok_rr}/{len(run_manifest)} runs")
+    print("=" * 90)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 """
 experiments/exp0.py
 ----------------------------------------------------------------------
-Experiment 0: Loss sweep runner (UPDATED to use exp_runner.py)
+Experiment 0: Loss sweep runner (UPDATED for early stopping + runner changes)
 
 PURPOSE (simplified 2026-01-23):
 - Sweep ONLY these recon losses for a clean thesis story:
@@ -14,8 +14,9 @@ PURPOSE (simplified 2026-01-23):
 Key design:
 - Uses experiments/exp_runner.py as a subprocess per run (process isolation).
 - Forces identical evaluation across runs via a fixed eval manifest CSV.
-- Disables curriculum, early stopping, and LR plateau.
-- Forces uniform evaluation metric: RMSE across *all* losses.
+- Forces uniform evaluation metric: RMSE across *all* losses (evaluator is RMSE-forced).
+- Supports EARLY STOPPING (NEW) with an epoch cap (--epochs is max epochs).
+- Optionally supports ReduceLROnPlateau (NEW).
 
 CRITICAL FIXES (retained):
 - Forces PathManager output under <out_root>
@@ -24,17 +25,15 @@ CRITICAL FIXES (retained):
 - Forces window-in -> center-out target semantics (so evaluator never sees Y as [N,RF,32])
 - Robustly reads eval_per_ber.csv mean_rmse (and legacy fallbacks)
 
-NEW (2026-01-23, terminal overflow fix):
-- Avoids VSCode/terminal scroll explosion by streaming exp_runner output to a per-run log file:
-      <out_dir>/runner_stdout.log
-  and periodically refreshing a compact "tail view" in the terminal.
-- Training is NOT interrupted. Full output is always preserved in the log file.
-- If stdout is not a TTY (e.g., piped), no clear/refresh occurs.
+NEW (2026-01-28):
+- Early stopping support (no longer forces --no_early_stop or early_stop.enabled=False)
+- Adds discovery.mode="npz" to overrides (aligns with runner/discovery changes)
+- Reads robust evaluator columns if present (mean_rmse_trim5, mean_rmse_q75) and
+  computes overall means across BERs for logging.
 
-NOTE on bitexp recon_type naming:
-- This file uses recon_type="bce_ieee_bitexp".
-- If your training/losses.py expects "bce_ieee_bitexp_weighted", either add an alias
-  or change the string below. Verification summary will flag mismatches.
+Terminal overflow fix (retained):
+- Streams exp_runner output to <out_dir>/runner_stdout.log
+- Periodically refreshes a compact tail view in terminal (TTY only)
 
 Output structure:
   <out_root>/
@@ -49,7 +48,7 @@ Output structure:
     loss_sweep_summary.csv
     loss_sweep_stats.csv
 
-DROP-IN (updated 2026-01-23)
+DROP-IN (updated 2026-01-28)
 ----------------------------------------------------------------------
 """
 
@@ -325,56 +324,58 @@ def _build_fixed_eval_manifest(
 # ----------------------------------------------------------------------
 # Metrics (RMSE from eval_per_ber.csv)
 # ----------------------------------------------------------------------
-def _rmse_from_eval_per_ber(eval_per_ber_csv: str) -> float:
+def _metrics_from_eval_per_ber(eval_per_ber_csv: str) -> Dict[str, float]:
     """
-    Robustly compute a single scalar RMSE for this run from eval_per_ber.csv.
+    Robustly compute scalar metrics for this run from eval_per_ber.csv.
 
     Preferred schema (current Evaluator):
-      - ber, mean_rmse, std_rmse, n, min, max, ...
+      - ber, mean_rmse, std_rmse, ...
+      - mean_rmse_trim5, mean_rmse_q75 (optional)
+
     Legacy / alternate schemas:
       - rmse_model_mean, rmse_mu_mean, rmse_mean, rmse, ...
 
-    Returns mean across available BER rows (equal-weighted).
+    Returns:
+      {
+        "rmse": <mean across BER rows>,
+        "rmse_trim5": <mean across BER rows> (nan if missing),
+        "rmse_q75": <mean across BER rows> (nan if missing),
+      }
     """
+    out = {"rmse": np.nan, "rmse_trim5": np.nan, "rmse_q75": np.nan}
     if not os.path.isfile(eval_per_ber_csv):
-        return np.nan
+        return out
 
     try:
         df = pd.read_csv(eval_per_ber_csv)
         if df is None or df.empty:
-            return np.nan
+            return out
 
-        candidate_cols = [
-            "mean_rmse",         # <-- current Evaluator output
-            "rmse_model_mean",
-            "rmse_mu_mean",
-            "rmse_mean",
-            "rmse_model",
-            "rmse",
-        ]
+        def _mean_col(cands: List[str]) -> float:
+            for c in cands:
+                if c in df.columns:
+                    v = pd.to_numeric(df[c], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+                    if len(v) > 0:
+                        return float(v.mean())
+            # fallback: any rmse* col
+            if any("rmse" in str(c).lower() for c in df.columns):
+                cols = [c for c in df.columns if str(c).lower().startswith("rmse")]
+                if cols:
+                    v = pd.to_numeric(df[cols[0]], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+                    if len(v) > 0:
+                        return float(v.mean())
+            return float("nan")
 
-        rmse_col = None
-        for c in candidate_cols:
-            if c in df.columns:
-                rmse_col = c
-                break
+        out["rmse"] = _mean_col(
+            ["mean_rmse", "rmse_model_mean", "rmse_mu_mean", "rmse_mean", "rmse_model", "rmse"]
+        )
+        out["rmse_trim5"] = _mean_col(["mean_rmse_trim5", "rmse_trim5", "rmse_trim"])
+        out["rmse_q75"] = _mean_col(["mean_rmse_q75", "rmse_q75"])
 
-        if rmse_col is None:
-            rmse_cols = [c for c in df.columns if str(c).lower().startswith("rmse")]
-            if rmse_cols:
-                rmse_col = rmse_cols[0]
-
-        if rmse_col is None:
-            return np.nan
-
-        v = pd.to_numeric(df[rmse_col], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
-        if len(v) == 0:
-            return np.nan
-
-        return float(v.mean())
+        return out
     except Exception as e:
         print(f"[WARN] Failed parsing {eval_per_ber_csv}: {e}")
-        return np.nan
+        return out
 
 
 def _read_effective_recon_type(out_dir: str) -> str:
@@ -395,7 +396,7 @@ def _read_effective_recon_type(out_dir: str) -> str:
 
 
 # ----------------------------------------------------------------------
-# Override construction (disable curriculum + ES/LR plateau)
+# Override construction
 # ----------------------------------------------------------------------
 def _make_balanced_ber_sequence(bers: List[int], epochs: int, seed: int) -> List[int]:
     """
@@ -474,7 +475,7 @@ def _apply_exp1_style_eval_flags(ov: Dict[str, Any], eval_n_per_ber: int) -> Non
         ov["evaluation"]["n_per_ber"] = int(eval_n_per_ber)
         ov["evaluation"]["use_stratified"] = True
 
-        # Uniform metric enforcement
+        # Uniform metric enforcement (evaluator already forces RMSE, but keep these for compat)
         ov["evaluation"]["eval_mode"] = "rmse"
         ov["evaluation"]["metric_mode"] = "rmse"
         ov["evaluation"]["force_rmse"] = True
@@ -503,7 +504,18 @@ def _build_override_dict(
     batch_size: Optional[int],
     max_train_windows: Optional[int],
     round_robin_enabled: bool,
-    disable_lr_plateau: bool = True,
+    # EARLY STOP / LR PLATEAU (NEW)
+    early_stop_enabled: bool,
+    early_stop_monitor: str,
+    early_stop_mode: str,
+    early_stop_patience: int,
+    early_stop_min_delta: float,
+    early_stop_restore_best: bool,
+    lr_plateau_enabled: bool,
+    lr_plateau_monitor: str,
+    lr_plateau_patience: int,
+    lr_plateau_factor: float,
+    lr_plateau_min_lr: float,
 ) -> Dict[str, Any]:
     """
     JSON override consumed by ConfigManager(config_override).
@@ -535,13 +547,16 @@ def _build_override_dict(
     }
     ov["train_noise_dir"] = str(noise_dir_abs)
 
+    # Discovery (align with runner: NPZ)
+    ov["discovery"] = {"mode": "npz"}
+
     # Disable curriculum
     ov["train_curriculum"] = {"enabled": False, "per_epoch": False}
     ov["curriculum"] = {"enabled": False, "per_epoch": False}
 
     # Training controls
     tr: Dict[str, Any] = {
-        "epochs": int(epochs),
+        "epochs": int(epochs),  # maximum epochs; ES may stop earlier
         "balance_ber": True,
         "train_bers": [int(b) for b in bers],
         "mode": "round_robin" if round_robin_enabled else "standard",
@@ -565,9 +580,25 @@ def _build_override_dict(
         ov["max_train_windows"] = int(max_train_windows)
     ov["epochs"] = int(epochs)
 
-    ov["early_stop"] = {"enabled": False}
-    if disable_lr_plateau:
-        ov["lr_plateau"] = {"enabled": False}
+    # Early stopping
+    ov["early_stop"] = {
+        "enabled": bool(early_stop_enabled),
+        "monitor": str(early_stop_monitor),
+        "mode": str(early_stop_mode),
+        "patience": int(early_stop_patience),
+        "min_delta": float(early_stop_min_delta),
+        "restore_best_weights": bool(early_stop_restore_best),
+    }
+
+    # LR plateau (optional)
+    ov["lr_plateau"] = {
+        "enabled": bool(lr_plateau_enabled),
+        "monitor": str(lr_plateau_monitor),
+        "mode": "min",
+        "patience": int(lr_plateau_patience),
+        "factor": float(lr_plateau_factor),
+        "min_lr": float(lr_plateau_min_lr),
+    }
 
     ov["epoch_ber_sequence"] = _make_balanced_ber_sequence(bers, epochs, seed)
 
@@ -610,6 +641,8 @@ def _run_one_with_exp_runner(
     batch_size: Optional[int],
     max_train_windows: Optional[int],
     eval_n_per_ber: int,
+    no_early_stop: bool,
+    early_stop_monitor: str = "val_loss",
     clear_every_s: int = 120,
     tail_lines: int = 80,
     extra_env: Optional[Dict[str, str]] = None,
@@ -636,10 +669,15 @@ def _run_one_with_exp_runner(
         run_name,
         "--epochs",
         str(int(epochs)),
-        "--no_early_stop",
         "--eval_n_per_ber",
         str(int(eval_n_per_ber)),
     ]
+
+    if bool(no_early_stop):
+        cmd += ["--no_early_stop"]
+    else:
+        # Match exp2_decoders style if supported by the runner
+        cmd += ["--early_stop_monitor", str(early_stop_monitor)]
 
     if batch_size is not None:
         cmd += ["--batch_size", str(int(batch_size))]
@@ -692,7 +730,6 @@ def _run_one_with_exp_runner(
                 print("<no output yet>")
             else:
                 for ln in list(tail):
-                    # ln already contains newline
                     sys.stdout.write(ln)
             print("-" * 70)
             sys.stdout.flush()
@@ -787,7 +824,7 @@ def main():
     ap.add_argument("--repeats", type=int, default=10, help="Independent runs per loss (different seeds)")
     ap.add_argument("--seed_base", type=int, default=1337, help="Base seed; actual seed = seed_base + r")
 
-    ap.add_argument("--epochs", type=int, default=30, help="Train for exactly this many epochs (fixed cap).")
+    ap.add_argument("--epochs", type=int, default=30, help="Max epochs (early stopping may stop earlier).")
     ap.add_argument("--batch_size", type=int, default=None, help="Optional override batch size")
     ap.add_argument("--max_train_windows", type=int, default=None, help="Optional cap for training windows")
 
@@ -833,6 +870,22 @@ def main():
         action="store_true",
         help="Disable the bce_ieee_bitexp loss variant.",
     )
+
+    # ----------------------------
+    # NEW: Early stopping + LR plateau knobs
+    # ----------------------------
+    ap.add_argument("--early_stop", action="store_true", help="Enable early stopping.")
+    ap.add_argument("--early_stop_monitor", type=str, default="val_loss", help="Metric to monitor.")
+    ap.add_argument("--early_stop_mode", type=str, default="min", choices=["min", "max"], help="min or max.")
+    ap.add_argument("--early_stop_patience", type=int, default=10, help="Patience epochs.")
+    ap.add_argument("--early_stop_min_delta", type=float, default=0.0, help="Minimum improvement.")
+    ap.add_argument("--early_stop_restore_best", action="store_true", help="Restore best weights.")
+
+    ap.add_argument("--lr_plateau", action="store_true", help="Enable ReduceLROnPlateau.")
+    ap.add_argument("--lr_plateau_monitor", type=str, default="val_loss")
+    ap.add_argument("--lr_plateau_patience", type=int, default=5)
+    ap.add_argument("--lr_plateau_factor", type=float, default=0.5)
+    ap.add_argument("--lr_plateau_min_lr", type=float, default=1e-6)
 
     # Terminal overflow controls
     ap.add_argument(
@@ -1008,7 +1061,18 @@ def main():
                 batch_size=int(default_batch_size) if default_batch_size is not None else None,
                 max_train_windows=int(default_max_train_windows) if default_max_train_windows is not None else None,
                 round_robin_enabled=bool(rr_enabled),
-                disable_lr_plateau=True,
+                # ES/LR
+                early_stop_enabled=bool(args.early_stop),
+                early_stop_monitor=str(args.early_stop_monitor),
+                early_stop_mode=str(args.early_stop_mode),
+                early_stop_patience=int(args.early_stop_patience),
+                early_stop_min_delta=float(args.early_stop_min_delta),
+                early_stop_restore_best=bool(args.early_stop_restore_best),
+                lr_plateau_enabled=bool(args.lr_plateau),
+                lr_plateau_monitor=str(args.lr_plateau_monitor),
+                lr_plateau_patience=int(args.lr_plateau_patience),
+                lr_plateau_factor=float(args.lr_plateau_factor),
+                lr_plateau_min_lr=float(args.lr_plateau_min_lr),
             )
 
             override_path = os.path.join(out_dir_abs, "config_override.json")
@@ -1018,9 +1082,11 @@ def main():
             print(f"\n{'='*70}")
             print(f"[RUN] {run_name}")
             print(f"[INFO] out_dir={out_dir_abs}")
-            print(f"[INFO] epochs={args.epochs} ber_limit={args.ber_limit} eval_n_per_ber={args.eval_n_per_ber}")
+            print(f"[INFO] max_epochs={args.epochs} ber_limit={args.ber_limit} eval_n_per_ber={args.eval_n_per_ber}")
             print(f"[INFO] training.batch_size={default_batch_size} training.max_train_windows={default_max_train_windows}")
             print(f"[INFO] round_robin_enabled={rr_enabled}")
+            print(f"[INFO] early_stop={bool(args.early_stop)} monitor={args.early_stop_monitor} patience={args.early_stop_patience}")
+            print(f"[INFO] lr_plateau={bool(args.lr_plateau)} monitor={args.lr_plateau_monitor} patience={args.lr_plateau_patience}")
             print(f"[INFO] loss_cfg={loss_cfg}")
             print(f"[INFO] terminal_refresh: clear_every_s={args.clear_every_s} tail_lines={args.tail_lines}")
             print(f"{'='*70}")
@@ -1039,6 +1105,8 @@ def main():
                     batch_size=int(default_batch_size) if default_batch_size is not None else None,
                     max_train_windows=int(default_max_train_windows) if default_max_train_windows is not None else None,
                     eval_n_per_ber=int(args.eval_n_per_ber),
+                    no_early_stop=not bool(args.early_stop),
+                    early_stop_monitor=str(args.early_stop_monitor),
                     clear_every_s=int(args.clear_every_s),
                     tail_lines=int(args.tail_lines),
                 )
@@ -1047,9 +1115,9 @@ def main():
             active_type = _read_effective_recon_type(out_dir_abs)
             loss_tracking.setdefault(tag, []).append(active_type or "")
 
-            # Collect RMSE from evaluator artifacts
+            # Collect metrics from evaluator artifacts
             eval_per_ber_csv = os.path.join(out_dir_abs, "eval_per_ber.csv")
-            rmse = _rmse_from_eval_per_ber(eval_per_ber_csv)
+            mets = _metrics_from_eval_per_ber(eval_per_ber_csv)
 
             row: Dict[str, Any] = {
                 "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -1057,7 +1125,7 @@ def main():
                 "variant": run_name,
                 "recon_type": str(loss_cfg.get("recon_type", "")),
                 "active_recon_type": str(active_type or ""),
-                "epochs": int(args.epochs),
+                "max_epochs": int(args.epochs),
                 "seed": seed,
                 "bers": ",".join(str(b) for b in bers),
                 "ber_limit": int(args.ber_limit),
@@ -1067,9 +1135,15 @@ def main():
                 "round_robin_enabled": bool(rr_enabled),
                 "training_batch_size": int(default_batch_size) if default_batch_size is not None else np.nan,
                 "training_max_train_windows": int(default_max_train_windows) if default_max_train_windows is not None else np.nan,
+                "early_stop_enabled": bool(args.early_stop),
+                "early_stop_monitor": str(args.early_stop_monitor),
+                "early_stop_patience": int(args.early_stop_patience),
+                "lr_plateau_enabled": bool(args.lr_plateau),
                 "return_code": int(rc),
-                "rmse_single": float(rmse) if np.isfinite(rmse) else np.nan,
-                "rmse_is_finite": bool(np.isfinite(rmse)),
+                "rmse_single": float(mets["rmse"]) if np.isfinite(mets["rmse"]) else np.nan,
+                "rmse_trim5_single": float(mets["rmse_trim5"]) if np.isfinite(mets["rmse_trim5"]) else np.nan,
+                "rmse_q75_single": float(mets["rmse_q75"]) if np.isfinite(mets["rmse_q75"]) else np.nan,
+                "rmse_is_finite": bool(np.isfinite(mets["rmse"])),
                 "out_dir": out_dir_abs,
                 "runner_log": os.path.join(out_dir_abs, "runner_stdout.log"),
             }
@@ -1130,7 +1204,8 @@ def main():
     # Aggregate logs
     # ----------------------------
     df = pd.DataFrame(rows)
-    df["rmse_single"] = pd.to_numeric(df["rmse_single"], errors="coerce")
+    for c in ("rmse_single", "rmse_trim5_single", "rmse_q75_single"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
     df = df.replace([np.inf, -np.inf], np.nan)
 
     summary_path = os.path.join(out_root, "loss_sweep_summary.csv")

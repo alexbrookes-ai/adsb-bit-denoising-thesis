@@ -4,13 +4,12 @@ experiments/exp_evaluation/evaluator.py
 ----------------------------------------------------------------------
 Model evaluation with stratified sampling.
 
-DROP-IN (updated 2026-01-23)
+DROP-IN (updated 2026-01-28)
 
-Core behavior (NEW):
+Core behavior:
 - Evaluator ALWAYS computes float-domain RMSE by decoding predicted center bits
   (or center float) and comparing to decoded clean center float.
-- This makes Exp0's research story consistent: training loss varies (MSE/BCE/weighted BCE),
-  but the evaluation metric is always RMSE.
+- Training loss can vary (MSE/BCE/etc.), but evaluation metric stays consistent.
 
 Fixes retained:
 1) CRITICAL FIX (RMSE path shape bug):
@@ -26,12 +25,17 @@ Fixes retained:
 3) Standardizes model calling to named inputs:
       {"x_in": X, "adj_in": A}  or {"x_in": X}
 
+NEW (this drop):
+- Adds robust RMSE variants computed from per-sample squared error over VALID samples:
+    * rmse_trim5:  5% trimmed RMSE (drops worst 5% largest SE)
+    * rmse_q75:    sqrt(75th percentile of SE)
+- Adds these to:
+    * eval_per_file.csv  (per file metrics)
+    * eval_per_ber.csv   (aggregated mean/std/min/max per BER)
+
 Outputs:
   - eval_per_file.csv
   - eval_per_ber.csv
-
-Schema (RMSE):
-  columns include: ber, mean_rmse, std_rmse, n, min, max
 """
 
 from __future__ import annotations
@@ -329,8 +333,54 @@ def _pred_to_center_float(y_pred_any: tf.Tensor) -> tf.Tensor:
     return _bits_to_center_float(yp_bits)
 
 
+# --------------------------
+# Robust RMSE variants
+# --------------------------
+
+def _rmse_from_se(se: np.ndarray) -> float:
+    """RMSE from per-sample squared error array."""
+    se = np.asarray(se, dtype=np.float64)
+    se = se[np.isfinite(se)]
+    if se.size == 0:
+        return float("nan")
+    return float(math.sqrt(float(se.mean())))
+
+
+def _trimmed_rmse_from_se(se: np.ndarray, trim_frac: float = 0.05) -> float:
+    """
+    Trimmed RMSE: drop the worst trim_frac fraction of samples (by largest SE),
+    then compute RMSE on the remaining.
+    """
+    se = np.asarray(se, dtype=np.float64)
+    se = se[np.isfinite(se)]
+    if se.size == 0:
+        return float("nan")
+
+    trim_frac = float(trim_frac)
+    trim_frac = 0.0 if trim_frac < 0.0 else (0.99 if trim_frac >= 1.0 else trim_frac)
+
+    k = int(np.floor((1.0 - trim_frac) * se.size))
+    k = max(1, k)
+
+    se_sorted = np.sort(se)              # ascending
+    se_kept = se_sorted[:k]              # keep best (1-trim)% samples
+    return _rmse_from_se(se_kept)
+
+
+def _q_rmse_from_se(se: np.ndarray, q: float = 0.75) -> float:
+    """Quantile RMSE: sqrt(quantile_q(SE))."""
+    se = np.asarray(se, dtype=np.float64)
+    se = se[np.isfinite(se)]
+    if se.size == 0:
+        return float("nan")
+
+    q = float(q)
+    q = 0.0 if q < 0.0 else (1.0 if q > 1.0 else q)
+    return float(math.sqrt(float(np.quantile(se, q))))
+
+
 class Evaluator:
-    """Handles model evaluation (RMSE-only)."""
+    """Handles model evaluation (RMSE + robust variants)."""
 
     def __init__(
         self,
@@ -392,7 +442,7 @@ class Evaluator:
             default=1,
         )
 
-        # RMSE-only
+        # RMSE-only (forced) but we report robust variants too
         self.eval_mode = "rmse"
 
     # --------------------------
@@ -573,12 +623,13 @@ class Evaluator:
         return sum_sq, n_valid
 
     # --------------------------
-    # File eval (RMSE-only)
+    # File eval (RMSE + robust variants)
     # --------------------------
 
-    def _eval_one_file_rmse(self, noise_path: str) -> Tuple[float, int]:
+    def _eval_one_file_rmse(self, noise_path: str) -> Tuple[float, float, float, int]:
         """
-        Returns: (rmse, n_valid)
+        Returns: (rmse, rmse_trim5, rmse_q75, n_valid)
+        Robust metrics are computed from per-valid-sample squared error.
         """
         clean_path = self._find_clean_counterpart(noise_path)
         data = self.builder.load_pair(noise_path, clean_path)
@@ -595,10 +646,13 @@ class Evaluator:
 
         n = int(len(X))
         if n <= 0:
-            return float("nan"), 0
+            return float("nan"), float("nan"), float("nan"), 0
 
         sum_sq = 0.0
         n_valid = 0.0
+
+        # Collect per-valid-sample squared error (small: 3600 per file)
+        se_chunks: List[np.ndarray] = []
 
         bs = max(1, int(self.eval_batch_size))
         for i in range(0, n, bs):
@@ -610,6 +664,7 @@ class Evaluator:
             pred = self.vae(inputs, training=False)
             recon = _extract_recon(pred)
 
+            # Accumulate RMSE via existing safe path
             ss, nv = self._batch_rmse_accumulators(
                 tf.convert_to_tensor(Yb, tf.float32),
                 tf.cast(recon, tf.float32),
@@ -617,11 +672,38 @@ class Evaluator:
             sum_sq += float(ss.numpy())
             n_valid += float(nv.numpy())
 
+            # ALSO collect SE for robust metrics, using exact same float decode + validity logic
+            y_true_bits = _center_slice_bits(tf.convert_to_tensor(Yb, tf.float32))
+            y_true_bits = tf.cast(y_true_bits, tf.float32)
+            y_true_f = _bits_to_center_float(y_true_bits)  # (B,)
+
+            mu = _pred_to_center_float(tf.cast(recon, tf.float32))  # (B,)
+
+            mu_valid = tf.math.is_finite(mu) & tf.math.is_finite(y_true_f)
+            mu_v = tf.boolean_mask(mu, mu_valid)
+            yt_v = tf.boolean_mask(y_true_f, mu_valid)
+
+            diff = mu_v - yt_v
+            se = tf.square(diff)  # (n_valid_batch,)
+
+            se_np = se.numpy()
+            if se_np.size > 0:
+                se_chunks.append(np.asarray(se_np, dtype=np.float64))
+
         if n_valid <= 0:
-            return float("nan"), 0
+            return float("nan"), float("nan"), float("nan"), 0
 
         rmse = math.sqrt(sum_sq / n_valid)
-        return float(rmse), int(n_valid)
+
+        if len(se_chunks) == 0:
+            rmse_trim5 = float("nan")
+            rmse_q75 = float("nan")
+        else:
+            se_all = np.concatenate(se_chunks, axis=0)
+            rmse_trim5 = _trimmed_rmse_from_se(se_all, trim_frac=0.05)
+            rmse_q75 = _q_rmse_from_se(se_all, q=0.75)
+
+        return float(rmse), float(rmse_trim5), float(rmse_q75), int(n_valid)
 
     # --------------------------
     # Public API
@@ -651,18 +733,24 @@ class Evaluator:
             print(f"\n--- BER {ber} ({len(files)} files) ---")
             for p in files:
                 try:
-                    rmse, n_valid = self._eval_one_file_rmse(p)
-                    print(f"    {os.path.basename(p)}: RMSE={rmse:.6f}  (n={n_valid})")
+                    rmse, rmse_trim5, rmse_q75, n_valid = self._eval_one_file_rmse(p)
+                    print(
+                        f"    {os.path.basename(p)}: "
+                        f"RMSE={rmse:.6f}  TRIM5={rmse_trim5:.6f}  Q75={rmse_q75:.6f}  (n={n_valid})"
+                    )
                     rows.append(
                         {
                             "ber": ber,
                             "file": os.path.basename(p),
                             "rmse": float(rmse),
+                            "rmse_trim5": float(rmse_trim5),
+                            "rmse_q75": float(rmse_q75),
                             "n": int(n_valid),
                         }
                     )
                 except Exception as e:
                     print(f"    [ERR] Failed evaluating {os.path.basename(p)}: {e}")
+                    traceback.print_exc()
                     continue
 
         if not rows:
@@ -673,6 +761,7 @@ class Evaluator:
         try:
             import pandas as pd
             df = pd.DataFrame(rows)
+
             per_file_path = os.path.join(self.out_dir, "eval_per_file.csv")
             df.to_csv(per_file_path, index=False)
             print(f"\n[EVAL] Saved per-file results: {per_file_path}")
@@ -684,9 +773,21 @@ class Evaluator:
                 n=("rmse", "count"),
                 min=("rmse", "min"),
                 max=("rmse", "max"),
+
+                mean_rmse_trim5=("rmse_trim5", "mean"),
+                std_rmse_trim5=("rmse_trim5", "std"),
+                min_rmse_trim5=("rmse_trim5", "min"),
+                max_rmse_trim5=("rmse_trim5", "max"),
+
+                mean_rmse_q75=("rmse_q75", "mean"),
+                std_rmse_q75=("rmse_q75", "std"),
+                min_rmse_q75=("rmse_q75", "min"),
+                max_rmse_q75=("rmse_q75", "max"),
             )
-            print("\n[SUMMARY] Per-BER (RMSE):")
+
+            print("\n[SUMMARY] Per-BER (RMSE / TRIM5 / Q75):")
             print(per_ber.to_string(index=False))
+
             per_ber_path = os.path.join(self.out_dir, "eval_per_ber.csv")
             per_ber.to_csv(per_ber_path, index=False)
             print(f"\n[EVAL] Saved per-BER summary: {per_ber_path}")

@@ -33,18 +33,19 @@ experiments/
 └── exp_evaluation/            ← Training-time evaluation
     └── evaluator.py           - Stratified evaluation & metrics
 
-DROP-IN (updated 2026-01-21; RR enablement hardened)
+DROP-IN (updated 2026-01-28; monitor metric hardened)
 
 Key behavior changes vs your prior exp_runner.py:
-- Round-robin enablement is now *harder to misconfigure*:
-    * If any rr_* CLI knob is provided OR training.round_robin has knobs set,
-      we auto-enable RR (with a loud warning if enabled wasn't explicitly true).
-- If RR is enabled, we force training.balance_ber = False (RR controls sampling/streaming).
-  This prevents silently falling back to FileDiscovery.get_train_data() multi-BER bundles
-  (the common “1 file per BER” surprise when train_files_per_ber defaults to 1).
-- Prints an explicit training-mode summary so logs immediately show whether RR is active.
+- Ensures callback monitor metric is ALWAYS valid:
+    * Defaults to "val_total_loss" (repo emits this; not "val_loss")
+    * Maps "val_loss" -> "val_total_loss" for backward compatibility
+    * Mirrors resolved monitor into both:
+        - early_stop.monitor
+        - training.monitor
+  This prevents silent "no checkpoint saved" failures.
 
 Existing guardrails retained:
+- Round-robin enablement is harder to misconfigure
 - Injects resolved paths into config BEFORE saving effective_config.json
 - Cross-run checkpoint contamination prevention
 - Post-train/post-eval artifact checks
@@ -103,7 +104,7 @@ def parse_args():
     ap.add_argument("--early_stop_patience", type=int, default=None,
                     help="Override early_stop.patience")
     ap.add_argument("--early_stop_monitor", type=str, default=None,
-                    help="Override early_stop.monitor (e.g., val_loss)")
+                    help="Override early_stop.monitor (default: val_total_loss)")
     ap.add_argument("--early_stop_min_delta", type=float, default=None,
                     help="Override early_stop.min_delta")
     ap.add_argument("--early_stop_restore_best", type=int, default=None,
@@ -163,6 +164,43 @@ def _inject_resolved_paths_into_config(config: dict, path_mgr, out_dir: str) -> 
         config["noise_dir"] = getattr(path_mgr, "noise_dir", None)
 
 
+def _resolve_monitor_metric(config: dict) -> str:
+    """
+    Decide what metric callbacks should monitor.
+
+    Default: val_total_loss (this repo logs that, not val_loss)
+
+    Backward compat:
+      - if someone configures val_loss, map it to val_total_loss
+    """
+    if not isinstance(config, dict):
+        return "val_total_loss"
+
+    training = config.get("training", {}) or {}
+    early_stop = config.get("early_stop", {}) or {}
+
+    monitor = None
+    if isinstance(training, dict):
+        monitor = training.get("monitor", None)
+
+    if (not monitor) and isinstance(early_stop, dict):
+        monitor = early_stop.get("monitor", None)
+
+    if (not monitor):
+        monitor = config.get("monitor", None)
+
+    if not isinstance(monitor, str) or not monitor.strip():
+        monitor = "val_total_loss"
+
+    monitor = monitor.strip()
+
+    # Key fix: repo doesn’t emit val_loss; use val_total_loss.
+    if monitor == "val_loss":
+        monitor = "val_total_loss"
+
+    return monitor
+
+
 def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
     """Ensure CLI overrides are visible to modules that read config directly."""
     if not isinstance(config, dict):
@@ -198,8 +236,19 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
 
         if args.early_stop_patience is not None:
             es_cfg["patience"] = int(args.early_stop_patience)
+
+        # Always ensure monitor is something real.
+        # CLI overrides win, but default becomes val_total_loss.
         if args.early_stop_monitor is not None:
             es_cfg["monitor"] = str(args.early_stop_monitor)
+        else:
+            # Only set a default if nothing is already set
+            if not isinstance(es_cfg.get("monitor", None), str) or not es_cfg.get("monitor", "").strip():
+                es_cfg["monitor"] = "val_total_loss"
+            # Backward compat for old configs
+            if es_cfg.get("monitor", "").strip() == "val_loss":
+                es_cfg["monitor"] = "val_total_loss"
+
         if args.early_stop_min_delta is not None:
             es_cfg["min_delta"] = float(args.early_stop_min_delta)
         if args.early_stop_restore_best is not None:
@@ -218,6 +267,17 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
             sw_cfg["ao_k"] = int(args.ao_k)
         if args.ao_stride is not None:
             sw_cfg["ao_stride"] = int(args.ao_stride)
+
+    # Optional mirror so callbacks builder can read from training.monitor too.
+    # (Many codebases do training.monitor rather than early_stop.monitor.)
+    monitor = _resolve_monitor_metric(config)
+    tr_cfg = config.setdefault("training", {})
+    if isinstance(tr_cfg, dict):
+        tr_cfg["monitor"] = monitor
+    # Also normalize early_stop.monitor in case it was set to val_loss elsewhere
+    es_cfg = config.setdefault("early_stop", {})
+    if isinstance(es_cfg, dict):
+        es_cfg["monitor"] = monitor
 
 
 def _normalize_encoder_decoder_types(config: Dict[str, Any]) -> None:
@@ -469,6 +529,7 @@ def main():
 
     _debug_print_identity(config, out_dir)
     _print_training_mode_summary(config)
+    print(f"[RUNNER] callbacks monitor metric: {_resolve_monitor_metric(config)}")
 
     # 5) Discover and prepare data
     file_discovery = FileDiscovery(

@@ -4,27 +4,21 @@ experiments/exp2_decoders.py
 ----------------------------------------------------------------------
 Experiment 2: Decoder ablations + cnn+mlp baseline + optional pressure test compare.
 
-UPDATED DROP-IN (2026-01-28, rev D)
+UPDATED DROP-IN (2026-02-01, rev E)
 
-Why this update:
-- exp_runner.py is now hardened to ALWAYS resolve a valid callback monitor metric
-  (defaults to "val_total_loss", maps "val_loss" -> "val_total_loss", mirrors into:
-    training.monitor and early_stop.monitor).
-- Therefore exp2 no longer needs to spam overrides into many callback schema paths.
-  We just set:
-    training.monitor = <metric>
-    early_stop.monitor = <metric>
-  and optionally pass --early_stop_monitor to the runner when supported.
+Requested changes:
+- ALWAYS uses exp_runner.py (no fallback to exp1_run.py).
+- Round-robin training ENABLED by default (passes --round_robin to exp_runner.py).
+- Early stopping ENABLED by default (exp_runner.py default). You can disable with --no_early_stop.
+- Encoder sweep axis fixed to: ["cnn", "gnn_sef_base"].
+- Keeps: forced out_root results/exp2/decoder_sweep, per-run output_dir via config_override,
+  decoder-aware artifact detection, optional pressure_test compare, terminal log tailing.
 
-Behavior preserved:
-- Forced output root: results/exp2/decoder_sweep
-- Forced per-run output_dir via config_override
-- Round-robin flag auto-added when runner supports it
-- Encoder axis fixed to ["cnn", "gnn_w8_base"] by default
-- Always forces "mlp" into decoders to ensure cnn+mlp baseline exists
-- Optional pressure_test compare using fresh exp2 run dirs
-- Artifact detection is decoder-aware (keras vs sklearn/forest)
-- No fail-fast; optional fail-at-end with --fail_if_missing_weights
+Notes:
+- We still write:
+    training.monitor = <monitor_metric>
+    early_stop.monitor = <monitor_metric>
+  because exp_runner.py will normalize val_loss -> val_total_loss anyway, but we keep it explicit.
 """
 
 from __future__ import annotations
@@ -236,15 +230,21 @@ class RunnerInfo:
 
 
 def _detect_runner(args_runner: Optional[str]) -> str:
-    """Prefer exp_runner.py, fallback to exp1_run.py."""
+    """
+    Prefer exp_runner.py only. If missing, raise (we don't want silent fallback).
+    """
     if args_runner:
-        return os.path.abspath(args_runner)
+        rp = os.path.abspath(args_runner)
+        if not os.path.exists(rp):
+            raise FileNotFoundError(f"--runner not found: {rp}")
+        return rp
 
-    cand1 = os.path.join(REPO_ROOT, "experiments", "exp_runner.py")
-    if os.path.exists(cand1):
-        return cand1
-
-    return os.path.join(REPO_ROOT, "experiments", "exp1_run.py")
+    cand = os.path.join(REPO_ROOT, "experiments", "exp_runner.py")
+    if not os.path.exists(cand):
+        raise FileNotFoundError(
+            "experiments/exp_runner.py not found. This exp2 script requires exp_runner.py."
+        )
+    return cand
 
 
 def _get_runner_info(runner_path: str, python_exe: str) -> RunnerInfo:
@@ -306,6 +306,9 @@ def _run_subprocess(
 
 
 def _add_round_robin_flag_if_supported(cmd: List[str], ri: RunnerInfo) -> List[str]:
+    """
+    New exp_runner.py uses --round_robin. Keep a small alias list just in case.
+    """
     rr_candidates = [
         "--round_robin",
         "--round_robin_training",
@@ -316,6 +319,7 @@ def _add_round_robin_flag_if_supported(cmd: List[str], ri: RunnerInfo) -> List[s
     for f in rr_candidates:
         if _runner_supports(ri, f):
             return cmd + [f]
+    # If runner doesn't advertise RR, do not add unknown flag.
     return cmd
 
 
@@ -387,8 +391,11 @@ def _debug_log_save_lines(run_dir: str, max_lines: int = 200) -> None:
         log_path = os.path.join(run_dir, "runner.log")
         if not os.path.exists(log_path):
             return
-        keys = ("modelcheckpoint", "checkpoint", "ckpt", "save", "saved", "weights", ".keras", "joblib", ".pkl",
-                "val_total_loss", "val_loss", "early_stop", "monitor")
+        keys = (
+            "modelcheckpoint", "checkpoint", "ckpt", "save", "saved", "weights",
+            ".keras", "joblib", ".pkl", "val_total_loss", "val_loss",
+            "early_stop", "monitor"
+        )
         out = []
         with open(log_path, "r", encoding="utf-8", errors="replace") as f:
             for ln in f:
@@ -407,7 +414,7 @@ def _debug_log_save_lines(run_dir: str, max_lines: int = 200) -> None:
 
 # ----------------------------- exp2 logic -----------------------------
 
-_ALLOWED_ENCODERS = {"cnn", "gnn_w8_base"}
+_ALLOWED_ENCODERS = {"cnn", "gnn_sef_base"}
 
 
 def _build_run_name(
@@ -426,10 +433,10 @@ def _build_run_name(
 
 def _inject_monitor_override(payload: dict, monitor: str) -> None:
     """
-    Minimal + schema-aligned override for the NEW runner:
+    Minimal + schema-aligned override for exp_runner.py:
       - training.monitor
       - early_stop.monitor
-    The runner will map val_loss -> val_total_loss anyway, but we keep it explicit.
+    exp_runner.py will normalize val_loss -> val_total_loss anyway.
     """
     _deep_set(payload, ["training", "monitor"], monitor)
     _deep_set(payload, ["early_stop", "monitor"], monitor)
@@ -446,7 +453,7 @@ def _override_payload(
     monitor_metric: str,
 ) -> dict:
     """
-    CRITICAL: keep encoder/decoder as dicts (ModelBuilder expects dict) and force
+    Keep encoder/decoder as dicts (ModelBuilder expects dict) and force
     output_dir explicitly per-run. Also force NPZ discovery and dirs.
     """
     output_dir_rel = os.path.join(out_root_rel, run_name)
@@ -622,6 +629,8 @@ def _run_pressure_test_compare(
     gpus: str,
     max_repeats: int,
     force: bool,
+    # Encoder name strings must match this script's run_name patterns.
+    gnn_encoder_name: str,
 ) -> None:
     """
     Runs the compare script using the *fresh exp2 run dirs*.
@@ -632,14 +641,13 @@ def _run_pressure_test_compare(
     _ensure_dir(pt_out)
 
     # IMPORTANT: match the run_name patterns produced by this script (r{idx}_s{seed}).
-    # Provide flexible globs so older runs (if any) can also be matched.
-    gnn_mlp_runs = os.path.join(out_root_abs, "exp2_gnn_w8_base_mlp_r*_s*")
-    gnn_df_runs = os.path.join(out_root_abs, "exp2_gnn_w8_base_deep_forest_r*_s*")
+    gnn_mlp_runs = os.path.join(out_root_abs, f"exp2_{gnn_encoder_name}_mlp_r*_s*")
+    gnn_df_runs = os.path.join(out_root_abs, f"exp2_{gnn_encoder_name}_deep_forest_r*_s*")
     cnn_mlp_runs = os.path.join(out_root_abs, "exp2_cnn_mlp_r*_s*")
 
     # If repeats==1 the runs are exp2_*_s{seed}
-    gnn_mlp_runs_fallback = os.path.join(out_root_abs, "exp2_gnn_w8_base_mlp_s*")
-    gnn_df_runs_fallback = os.path.join(out_root_abs, "exp2_gnn_w8_base_deep_forest_s*")
+    gnn_mlp_runs_fallback = os.path.join(out_root_abs, f"exp2_{gnn_encoder_name}_mlp_s*")
+    gnn_df_runs_fallback = os.path.join(out_root_abs, f"exp2_{gnn_encoder_name}_deep_forest_s*")
     cnn_mlp_runs_fallback = os.path.join(out_root_abs, "exp2_cnn_mlp_s*")
 
     def _pick_glob(primary: str, fallback: str) -> str:
@@ -684,11 +692,12 @@ def parse_args():
     ap = argparse.ArgumentParser(description="Exp2: decoder ablation sweep (+ baseline) + pressure test")
 
     ap.add_argument("--decoders", nargs="+", required=True, help="Decoder names (e.g., deep_forest mdn_moe)")
+
     ap.add_argument(
         "--encoders",
         nargs="+",
         default=None,
-        help="Optional override. Only allowed: cnn gnn_w8_base. Default: both.",
+        help="Optional override. Only allowed: cnn gnn_sef_base. Default: both.",
     )
 
     ap.add_argument("--repeats", type=int, default=1, help="Number of repeats (training seeds per combo)")
@@ -711,7 +720,7 @@ def parse_args():
     ap.add_argument("--runner", default=None, help="Override runner path (default: experiments/exp_runner.py)")
 
     ap.add_argument("--cnn_config", default=None, help="Override base YAML for cnn encoder")
-    ap.add_argument("--gnn_config", default=None, help="Override base YAML for gnn_w8_base encoder")
+    ap.add_argument("--gnn_config", default=None, help="Override base YAML for gnn_sef_base encoder")
 
     # Monitor metric override (for callbacks + early stop)
     ap.add_argument(
@@ -721,12 +730,18 @@ def parse_args():
         help="Metric to monitor (default: val_total_loss). 'val_loss' will be mapped by runner anyway.",
     )
 
-    # Early stopping pass-through (optional)
+    # Early stopping pass-through (exp_runner.py default-on)
     ap.add_argument("--no_early_stop", action="store_true",
                     help="If runner supports it, disable early stopping (default is enabled).")
     ap.add_argument("--early_stop_patience", type=int, default=None)
     ap.add_argument("--early_stop_min_delta", type=float, default=None)
     ap.add_argument("--early_stop_restore_best", type=int, default=None)
+
+    # Round-robin knobs (optional pass-through)
+    ap.add_argument("--rr_batches_per_turn", type=int, default=None)
+    ap.add_argument("--rr_steps_per_epoch", type=int, default=None)
+    ap.add_argument("--rr_force_rotate_steps", type=int, default=None)
+    ap.add_argument("--rr_shuffle_within_pair", action="store_true")
 
     # Terminal throttling
     ap.add_argument("--refresh_s", type=float, default=5.0, help="How often to refresh tail output (seconds).")
@@ -754,6 +769,10 @@ def parse_args():
     ap.add_argument("--fail_if_missing_weights", action="store_true",
                     help="Fail the sweep if a run finishes without expected artifacts present (decoder-aware).")
 
+    ap.add_argument("--out_root_rel", type=str, default=os.path.join("results","exp2","decoder_sweep"),
+                help="Override exp2 output root (relative to repo).")
+
+
     return ap.parse_args()
 
 
@@ -764,7 +783,7 @@ def main():
 
     # Fixed encoders by default, but allow explicit subset override.
     if args.encoders is None:
-        encoders = ["cnn", "gnn_w8_base"]
+        encoders = ["cnn", "gnn_sef_base"]
     else:
         encoders = [str(x) for x in args.encoders]
         bad = [e for e in encoders if e not in _ALLOWED_ENCODERS]
@@ -790,7 +809,7 @@ def main():
     seed0 = int(args.seed)
 
     # Forced NEW exp2 out_root
-    out_root_rel = os.path.join("results", "exp2", "decoder_sweep")
+    out_root_rel = args.out_root_rel
     out_root_abs = os.path.join(REPO_ROOT, out_root_rel)
 
     batch_tag = _now_tag()
@@ -802,6 +821,8 @@ def main():
     print(f"Repeats: {repeats}")
     print(f"Eval n_per_ber: {args.eval_n_per_ber}")
     print(f"Eval only: {bool(args.eval_only)}")
+    print(f"Round-robin: ENABLED (passes --round_robin when supported)")
+    print(f"Early stopping: {'DISABLED' if args.no_early_stop else 'ENABLED'} (runner default-on)")
     print(f"Monitor metric: {args.monitor_metric} (written to training.monitor + early_stop.monitor in override)")
     print(f"Out root: {out_root_abs} (forced via override: {out_root_rel})")
     print(f"[TAIL] refresh_s={args.refresh_s} tail_lines={args.tail_lines} clear_every_s={args.clear_every_s} live_tail={not args.no_live_tail}")
@@ -838,14 +859,16 @@ def main():
                 raise FileNotFoundError(f"Could not find a cnn base config. Tried: {candidates}")
             return pick
 
-        if enc == "gnn_w8_base":
+        if enc == "gnn_sef_base":
             if args.gnn_config:
                 p = os.path.abspath(args.gnn_config)
                 if not os.path.exists(p):
                     raise FileNotFoundError(f"--gnn_config not found: {p}")
                 return p
 
+            # Best-effort: prefer a specifically-named SEF config if present, else fall back.
             candidates = [
+                os.path.join(cfg_dir, "exp1_gnn_sef_base.yaml"),
                 os.path.join(cfg_dir, "exp1_gnn_attn_swx4_s33.yaml"),
                 os.path.join(cfg_dir, "exp1_gnn_w8_base.yaml"),
                 os.path.join(cfg_dir, "exp1_gnn.yaml"),
@@ -853,7 +876,7 @@ def main():
             ]
             pick = _pick_first_existing(candidates)
             if not pick:
-                raise FileNotFoundError(f"Could not find a gnn_w8_base base config. Tried: {candidates}")
+                raise FileNotFoundError(f"Could not find a gnn_sef_base base config. Tried: {candidates}")
             return pick
 
         raise ValueError(f"Unexpected encoder: {enc}")
@@ -928,8 +951,18 @@ def main():
                     "--run_name", run_name,
                 ]
 
-                # Enable round-robin training by default if supported
+                # Round-robin: ENABLE by default when supported
                 cmd = _add_round_robin_flag_if_supported(cmd, ri)
+
+                # RR knobs pass-through (optional)
+                if args.rr_batches_per_turn is not None and _runner_supports(ri, "--rr_batches_per_turn"):
+                    cmd += ["--rr_batches_per_turn", str(int(args.rr_batches_per_turn))]
+                if args.rr_steps_per_epoch is not None and _runner_supports(ri, "--rr_steps_per_epoch"):
+                    cmd += ["--rr_steps_per_epoch", str(int(args.rr_steps_per_epoch))]
+                if args.rr_force_rotate_steps is not None and _runner_supports(ri, "--rr_force_rotate_steps"):
+                    cmd += ["--rr_force_rotate_steps", str(int(args.rr_force_rotate_steps))]
+                if args.rr_shuffle_within_pair and _runner_supports(ri, "--rr_shuffle_within_pair"):
+                    cmd += ["--rr_shuffle_within_pair"]
 
                 # Pass-through runner CLI flags when supported
                 if args.ao_k is not None and _runner_supports(ri, "--ao_k"):
@@ -952,7 +985,7 @@ def main():
                 if args.eval_save_bits_npz and _runner_supports(ri, "--eval_save_bits_npz"):
                     cmd += ["--eval_save_bits_npz"]
 
-                # Early stop pass-through (runner supports these in the new exp_runner.py drop-in)
+                # Early stop pass-through (runner default-on)
                 if args.no_early_stop and _runner_supports(ri, "--no_early_stop"):
                     cmd += ["--no_early_stop"]
                 if args.early_stop_patience is not None and _runner_supports(ri, "--early_stop_patience"):
@@ -1108,6 +1141,7 @@ def main():
             gpus=str(args.pressure_gpus),
             max_repeats=int(args.pressure_max_repeats),
             force=bool(args.pressure_test_force),
+            gnn_encoder_name="gnn_sef_base",
         )
 
     # Fail at end if requested

@@ -57,10 +57,7 @@ class NodeEmbedding(layers.Layer):
             # Infer N from ref: prefer last dim if it's an (.., N, N) adjacency.
             # Fallback: if not available, use max_nodes.
             ref_shape = ops.shape(ref)
-            # If rank>=4 and last two dims equal, treat as adjacency.
-            # ops.shape returns dynamic; compare by construction: just take last dim.
             n = ref_shape[-1]
-            # Safety clip to table size
             n = ops.minimum(n, ops.shape(self.table)[0])
 
         # Slice table to N
@@ -114,6 +111,66 @@ class NodeAttentionPooling(layers.Layer):
         cfg = super().get_config()
         cfg.update({"attn_dim": self.attn_dim, "dropout": self.dropout})
         return cfg
+
+
+class EdgeWeighting(layers.Layer):
+    """
+    Learn per-edge weights from node features.
+
+    Produces either:
+      - scalar weights: (B, T, N, N, 1)
+      - vector gates:   (B, T, N, N, D) where D = node feature dim
+
+    Supported modes:
+      - "scalar_softmax": attention-like scalar weights normalized over src neighbors
+      - "scalar_sigmoid": independent scalar gates in [0,1] (less stable)
+      - "vector_sigmoid": feature-wise gates in [0,1] for each edge and channel
+    """
+    def __init__(self, mode: str, hidden: int = 64, dropout: float = 0.0, name="edge_weighting", **kwargs):
+        super().__init__(name=name, **kwargs)
+        self.mode = (mode or "scalar_softmax").lower().strip()
+        self.hidden = int(hidden)
+        self.dropout = float(dropout)
+
+        self.proj = layers.Dense(self.hidden, activation="tanh", name=f"{name}_proj")
+        self.drop = layers.Dropout(self.dropout, name=f"{name}_drop") if self.dropout > 0 else None
+        self.head = None
+
+    def build(self, input_shape):
+        # input_shape: (B,T,N,N,2D)
+        twoD = int(input_shape[-1])
+        D = max(twoD // 2, 1)
+        out = D if self.mode.startswith("vector") else 1
+        self.head = layers.Dense(out, activation=None, name=f"{self.name}_head")
+        super().build(input_shape)
+
+    def call(self, pair_btij2d, mask_btij=None, training=None):
+        # pair_btij2d: (B,T,N,N,2D) where axis2=dst, axis3=src
+        h = self.proj(pair_btij2d)
+        if self.drop is not None:
+            h = self.drop(h, training=training)
+        s = self.head(h)  # (B,T,N,N,1) or (B,T,N,N,D)
+
+        if self.mode == "scalar_softmax":
+            if mask_btij is not None:
+                # mask: 1 for allowed edges, 0 for disallowed
+                big_neg = ops.cast(-1e9, s.dtype)
+                s = ops.where(mask_btij[..., None] > 0.0, s, big_neg)
+            return ops.softmax(s, axis=3)
+
+        if self.mode == "scalar_sigmoid":
+            w = ops.sigmoid(s)
+            if mask_btij is not None:
+                w = w * mask_btij[..., None]
+            return w
+
+        if self.mode == "vector_sigmoid":
+            g = ops.sigmoid(s)
+            if mask_btij is not None:
+                g = g * mask_btij[..., None]
+            return g
+
+        raise ValueError(f"{self.name}: unknown mode '{self.mode}'")
 
 
 def _graph_stats(adj_btij, eps=1e-8):
@@ -184,9 +241,10 @@ def bits_to_word_nodes(bits_bt32, mode: str = "four_8bit_words", bit_order: str 
         return y
 
     if m == "sign_exp_frac_padded":
-        sign = x[..., 0:1]
-        sign_pad = ops.zeros_like(x[..., 0:7])
-        sign8 = ops.concatenate([sign, sign_pad], axis=-1)
+        sign = x[..., 0:1]  # (B,T,1) in {0,1}
+        ones8 = ops.ones_like(x[..., 0:8])  # (B,T,8)
+        sign8 = ones8 * sign  # sign=1 -> all ones, sign=0 -> all zeros
+
 
         exp8 = x[..., 1:9]
 
@@ -322,10 +380,8 @@ def build_gnn_branch(
                 nf, refA = xs
                 nA = ops.shape(refA)[-1]
                 nF = ops.shape(nf)[2]
-                # pad if nF < nA
                 pad = ops.maximum(nA - nF, 0)
                 nf2 = ops.pad(nf, ((0, 0), (0, 0), (0, pad), (0, 0)))
-                # crop if nF > nA
                 nf2 = nf2[:, :, :nA, :]
                 return nf2
 
@@ -335,10 +391,71 @@ def build_gnn_branch(
         node_feats = _activation_layer(act_name, name=f"{name_prefix}_x_act")(node_feats)
 
     # ---- One-step message passing using inter-layer adjacency ----
+    # A is edges i(t-1) -> j(t) with shape (B,T-1,N,N).
+    # We aggregate src=i into dst=j, so we use A_T (dst,src) for aggregation.
     A_T = layers.Lambda(lambda x: ops.transpose(x, (0, 1, 3, 2)),
                         name=f"{name_prefix}_adj_T")(A)  # (B, T-1, N, N)
-    msg = layers.Lambda(lambda xs: ops.matmul(xs[0], xs[1]),
-                        name=f"{name_prefix}_messages")([A_T, node_feats])  # (B, T-1, N, Emb)
+
+    edge_mode = str(_get_nested(cfg, "encoder.edge_weighting.mode", "none")).lower().strip()
+    edge_hidden = int(_get_nested(cfg, "encoder.edge_weighting.hidden", 64))
+    edge_drop = float(_get_nested(cfg, "encoder.edge_weighting.dropout", 0.0))
+
+    if edge_mode in ("none", "", "off"):
+        msg = layers.Lambda(lambda xs: ops.matmul(xs[0], xs[1]),
+                            name=f"{name_prefix}_messages")([A_T, node_feats])  # (B,T-1,N,Emb)
+    else:
+        # Pairwise features: concat([src || dst]) -> (B,T,N(dst),N(src),2D)
+        def _pairwise_concat(nf):
+            # nf: (B,T,N,D)
+            dst = ops.expand_dims(nf, axis=3)  # (B,T,N,1,D)
+            src = ops.expand_dims(nf, axis=2)  # (B,T,1,N,D)
+            b = ops.shape(nf)[0]
+            t = ops.shape(nf)[1]
+            n = ops.shape(nf)[2]
+            d = ops.shape(nf)[3]
+            dst = ops.broadcast_to(dst, (b, t, n, n, d))
+            src = ops.broadcast_to(src, (b, t, n, n, d))
+            return ops.concatenate([src, dst], axis=-1)  # (B,T,N,N,2D)
+
+        pair = layers.Lambda(_pairwise_concat, name=f"{name_prefix}_edge_pair")(node_feats)
+
+        # Mask is adjacency in (dst,src) orientation.
+        mask = A_T  # (B,T-1,N,N)
+
+        W = EdgeWeighting(
+            mode=edge_mode,
+            hidden=edge_hidden,
+            dropout=edge_drop,
+            name=f"{name_prefix}_edge_w",
+        )(pair, mask_btij=mask)
+
+        if edge_mode.startswith("vector"):
+            # Vector gate:
+            # msg(dst,:) = sum_src A_T(dst,src) * (gate(dst,src,:) * h_src(:))
+            def _vector_msg(xs):
+                aT, nf, g = xs  # aT: (B,T,N,N), nf: (B,T,N,D), g: (B,T,N,N,D)
+                b = ops.shape(nf)[0]
+                t = ops.shape(nf)[1]
+                n = ops.shape(nf)[2]
+                d = ops.shape(nf)[3]
+                src = ops.expand_dims(nf, axis=2)              # (B,T,1,N,D)
+                src = ops.broadcast_to(src, (b, t, n, n, d))   # (B,T,N,N,D)
+                m = g * src                                    # (B,T,N,N,D)
+                w = ops.expand_dims(aT, axis=-1)               # (B,T,N,N,1)
+                m = w * m
+                return ops.sum(m, axis=3)                       # sum over src -> (B,T,N,D)
+
+            msg = layers.Lambda(_vector_msg, name=f"{name_prefix}_messages_vec")([A_T, node_feats, W])
+
+        else:
+            # Scalar weights:
+            # msg = (A_T * w) @ node_feats
+            def _scalar_msg(xs):
+                aT, nf, w = xs  # w: (B,T,N,N,1)
+                aW = aT * ops.squeeze(w, axis=-1)  # (B,T,N,N)
+                return ops.matmul(aW, nf)          # (B,T,N,D)
+
+            msg = layers.Lambda(_scalar_msg, name=f"{name_prefix}_messages_w")([A_T, node_feats, W])
 
     # ---- Graph stats ----
     deg_in, edge_sum = _graph_stats(A)

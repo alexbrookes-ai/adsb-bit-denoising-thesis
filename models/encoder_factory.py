@@ -2,30 +2,13 @@
 """
 Unified encoder input + trunk builder.
 
-DROP-IN (updated 2026-01-19)
+DROP-IN (updated 2026-02-02)
 
-Why this update (your current bug symptom):
-- You observed gnn / gnn_attn producing *identical* eval CSVs to cnn.
-  The most common cause is silent config mismatch / fallback where the
-  encoder path taken is not the one you think.
-
-What this drop-in does:
-1) **LAZY TF imports** (matches your repo’s new rule: importing modules should not
-   initialize TF before setup_environment()).
-2) **Robust variant resolution**:
-   - uses config['model_type'] primarily
-   - also considers config['encoder']['type'] if present
-3) **Fail-fast guardrails**:
-   - if model_type implies GNN but encoder.type implies CNN (or vice versa),
-     raise unless encoder.allow_type_mismatch=True
-   - if a GNN/hybrid variant is selected but adj_in is missing, raise
-4) **One-line debug prints** (can be disabled):
-   - prints the *actual branch* taken: cnn / gnn / cnn_gnn
-
-Preserves:
-- Your CNN 2D grid->seq backbone exactly (same math)
-- Your GNN hooks: build_gnn_sequence_encoder + apply_local_attn
-- Optional transformer helpers: add_local_attention / add_cross_modal_attention
+Fixes:
+- Treats model_type='vae' as overall model class, NOT encoder variant -> defaults to 'cnn'
+- Adds explicit support for XCA encoder variants (x-only, no adjacency)
+- Prevents silent fallback: if encoder.type is set, it becomes the encoder variant
+- Maintains lazy TF imports (no TF side-effects at module import time)
 """
 
 from __future__ import annotations
@@ -69,17 +52,23 @@ def _get_encoder_type(config: Dict[str, Any]) -> str:
     return ""
 
 
+def _is_xca_variant(v: str) -> bool:
+    v = _norm(v)
+    # Keep this permissive: any encoder.type starting with "xca" counts.
+    return v.startswith("xca")
+
+
 def _resolve_variant(config: Dict[str, Any]) -> str:
     """
     Decide which encoder trunk to build.
 
-    Primary driver: model_type.
-    Secondary: encoder.type (used for consistency checks / mild fallback).
+    IMPORTANT:
+    - model_type='vae' describes the overall model class, not the encoder choice.
+    - encoder.type, when set, explicitly selects the encoder variant.
     """
     mt = _get_model_type(config)
     et = _get_encoder_type(config)
 
-    # Canonicalize common aliases (optional)
     alias = {
         "cnn+gnn": "cnn_gnn",
         "cnn-gnn": "cnn_gnn",
@@ -90,31 +79,19 @@ def _resolve_variant(config: Dict[str, Any]) -> str:
     }
     mt = alias.get(mt, mt)
 
-    # Consistency guard: prevent silent mismatch
-    enc_cfg = config.get("encoder", {}) or {}
-    allow_mismatch = bool(enc_cfg.get("allow_type_mismatch", False))
-
-    mt_is_gnnish = ("gnn" in mt)
-    et_is_gnnish = ("gnn" in et)
-
-    # If user explicitly declared encoder.type and it disagrees with model_type, fail-fast.
-    if et and (mt_is_gnnish != et_is_gnnish) and (mt not in ("vae", "")):
-        if not allow_mismatch:
-            raise ValueError(
-                f"Config mismatch: model_type='{mt}' but encoder.type='{et}'. "
-                f"Set encoder.allow_type_mismatch=true to bypass (not recommended)."
-            )
-
-    # If model_type is missing/unknown but encoder.type is set, use encoder.type.
-    if mt in ("", "vae") and et:
+    # If encoder.type is explicitly set, it wins (this is how sweeps should control encoders).
+    if et:
         return et
+
+    # model_type='vae' is NOT an encoder; default to CNN encoder unless overridden.
+    if mt in ("", "vae"):
+        return "cnn"
 
     return mt
 
 
 def _debug_enabled(config: Dict[str, Any]) -> bool:
     dbg = config.get("debug", {}) or {}
-    # default True: this is a high-value log for your current bug.
     return bool(dbg.get("print_encoder_factory", True))
 
 
@@ -129,7 +106,6 @@ def _cnn_backbone_2d_seq(x_in, config: dict, name: str = "cnn2d"):
     Grid:   (B, T, 32, 1)
     Output: (B, T, D)  sequence features (time preserved)
     """
-    # Lazy TF/Keras import
     import tensorflow as tf
     from tensorflow.keras import layers, regularizers
 
@@ -139,7 +115,6 @@ def _cnn_backbone_2d_seq(x_in, config: dict, name: str = "cnn2d"):
     l2v = float(config.get("cnn_l2", 1e-4))
     l2 = regularizers.l2(l2v) if l2v and l2v > 0 else None
 
-    # kernels / filters (optional knobs)
     k_time1 = int(config.get("cnn_time_k1", 5))
     k_time2 = int(config.get("cnn_time_k2", 5))
     dil2 = int(config.get("cnn_time_dilation2", 2))
@@ -151,37 +126,31 @@ def _cnn_backbone_2d_seq(x_in, config: dict, name: str = "cnn2d"):
     f_sq = int(config.get("cnn_stem_filters_square", 32))
     f_fuse = int(config.get("cnn_fuse_filters", 64))
 
-    # Static reshape is safe in your pipeline (T and F are known)
     T = int(x_in.shape[1]) if x_in.shape[1] is not None else int(config.get("receptive_field", 33))
     F = int(x_in.shape[2]) if x_in.shape[2] is not None else int(config.get("input_shape", [T, 32])[1])
 
-    x = layers.Reshape((T, F, 1), name=f"{name}_to_hw1")(x_in)  # (B,T,32,1)
+    x = layers.Reshape((T, F, 1), name=f"{name}_to_hw1")(x_in)
 
-    # (k,1) time-only
     b_time = layers.Conv2D(
         f_time, (k_time1, 1), padding="same", activation="relu",
         kernel_regularizer=l2, name=f"{name}_time{k_time1}"
     )(x)
 
-    # dilated (k,1) time-only
     b_time_dil = layers.Conv2D(
         f_time, (k_time2, 1), padding="same", activation="relu",
         dilation_rate=(dil2, 1), kernel_regularizer=l2, name=f"{name}_time{k_time2}_dil{dil2}"
     )(x)
 
-    # (1,k) bit-neighborhood
     b_bit = layers.Conv2D(
         f_bit, (1, k_bit), padding="same", activation="relu",
         kernel_regularizer=l2, name=f"{name}_bit{k_bit}"
     )(x)
 
-    # (k,k) local joint
     b_sq = layers.Conv2D(
         f_sq, (k_sq, k_sq), padding="same", activation="relu",
         kernel_regularizer=l2, name=f"{name}_sq{k_sq}"
     )(x)
 
-    # fuse
     h = layers.Concatenate(name=f"{name}_stem_concat")([b_time, b_time_dil, b_bit, b_sq])
     h = layers.Dropout(dropout, name=f"{name}_stem_drop")(h)
     h = layers.Conv2D(
@@ -190,7 +159,6 @@ def _cnn_backbone_2d_seq(x_in, config: dict, name: str = "cnn2d"):
     )(h)
     h = layers.LayerNormalization(epsilon=1e-5, name=f"{name}_stem_ln")(h)
 
-    # deepen (still local)
     h = layers.Conv2D(
         f_fuse, (3, 3), padding="same", activation="relu",
         kernel_regularizer=l2, name=f"{name}_deepen"
@@ -198,14 +166,12 @@ def _cnn_backbone_2d_seq(x_in, config: dict, name: str = "cnn2d"):
     h = layers.Dropout(dropout, name=f"{name}_post_drop")(h)
     h = layers.LayerNormalization(epsilon=1e-5, name=f"{name}_post_ln")(h)
 
-    # Compress bit-axis -> (B,T,C)
     h_seq = layers.Lambda(lambda t: tf.reduce_mean(t, axis=2), name=f"{name}_mean_bits")(h)
 
-    # Project to d_model for attention compatibility
     h_seq = layers.Dense(d_model, activation="relu", name=f"{name}_proj")(h_seq)
     h_seq = layers.LayerNormalization(epsilon=1e-5, name=f"{name}_proj_ln")(h_seq)
 
-    return h_seq  # (B,T,d_model)
+    return h_seq
 
 
 # --------------------------------
@@ -216,15 +182,13 @@ def build_encoder_inputs(config: dict) -> List[Any]:
     Create Keras Inputs for the chosen variant.
 
     Returns:
-      [x_in] for CNN-only
+      [x_in] for CNN-only / XCA
       [x_in, adj_in] for GNN / hybrid
     """
-    # Lazy TF/Keras import
     from tensorflow import keras
 
     enc_cfg = (config.get("encoder", {}) or {})
 
-    # Determine (T, F)
     if isinstance(enc_cfg, dict) and enc_cfg.get("input_shape") is not None:
         T, F = int(enc_cfg["input_shape"][0]), int(enc_cfg["input_shape"][1])
     elif isinstance(enc_cfg, dict) and enc_cfg.get("input_length") is not None:
@@ -237,6 +201,11 @@ def build_encoder_inputs(config: dict) -> List[Any]:
     x_in = keras.Input(shape=(T, F), name="x_in")
 
     variant = _resolve_variant(config)
+
+    # XCA is x-only (no adjacency)
+    if _is_xca_variant(variant):
+        return [x_in]
+
     if variant in ("cnn", "cnn_attn"):
         return [x_in]
 
@@ -250,9 +219,6 @@ def build_encoder_inputs(config: dict) -> List[Any]:
         mode = _norm(wording.get("mode", "four_8bit_words"))
         V_default = 5 if mode == "sign_exp_frac_padded" else 4
         V = int((enc_cfg.get("V", V_default) if isinstance(enc_cfg, dict) else V_default))
-
-        # Most of your pipeline uses (T-1) for adjacency timesteps.
-        # If you ever switch adjacency to length T, update AdjacencyBuilder + this.
         gshape = (max(1, T - 1), V, V)
 
     adj_in = keras.Input(shape=tuple(gshape), name="adj_in")
@@ -269,7 +235,6 @@ def build_encoder(config: dict, inputs: List[Any]) -> Tuple[Any, Dict[str, Any]]
     features: (B, T, D) sequence features (time preserved)
     meta:     dict with lightweight details
     """
-    # Lazy TF/Keras import
     from tensorflow.keras import layers
 
     variant = _resolve_variant(config)
@@ -290,6 +255,25 @@ def build_encoder(config: dict, inputs: List[Any]) -> Tuple[Any, Dict[str, Any]]
         in_sig = "x" if len(inputs) == 1 else "x+adj"
         print(f"[ENCODER_FACTORY] build_encoder: variant={variant} inputs={in_sig} T={T}")
 
+    # ------------- XCA -------------
+    if _is_xca_variant(variant):
+        if len(inputs) != 1:
+            raise ValueError(f"variant='{variant}' expects [x_in] only, got {len(inputs)} inputs.")
+
+        # NOTE: Update these imports to match your actual XCA module/function names.
+        # Expected: returns (B, T, D) (time preserved)
+        try:
+            from models.xca import build_xca_sequence_encoder as _build_xca_sequence_encoder
+        except Exception as e:
+            raise ImportError(
+                "XCA variant selected but models.xca.build_xca_sequence_encoder is not available. "
+                "Add it or update encoder_factory imports to your actual XCA builder."
+            ) from e
+
+        h_seq = _build_xca_sequence_encoder(config, x_in, variant=variant)
+        meta["xca_seq"] = True
+        return h_seq, meta
+
     # ------------- CNN-only -------------
     if variant in ("cnn", "cnn_attn"):
         if len(inputs) != 1:
@@ -299,7 +283,6 @@ def build_encoder(config: dict, inputs: List[Any]) -> Tuple[Any, Dict[str, Any]]
         meta["cnn_d_model"] = int(h_cnn.shape[-1]) if h_cnn.shape[-1] is not None else None
 
         if variant == "cnn_attn":
-            # Optional helper: transformer local attention
             try:
                 from models.transformer_layers import add_local_attention as _add_local_attention
             except Exception:
@@ -321,7 +304,6 @@ def build_encoder(config: dict, inputs: List[Any]) -> Tuple[Any, Dict[str, Any]]
                     attn_out = cand[0]
                 h_cnn = attn_out
             else:
-                # Fallback: simple residual FF block (kept from your original)
                 d = int(h_cnn.shape[-1] or 128)
                 f = layers.Dense(2 * d, activation="relu", name="cnn_attn_ff1")(h_cnn)
                 f = layers.Dropout(float(config.get("attn_dropout", 0.1)), name="cnn_attn_drop")(f)
@@ -330,7 +312,7 @@ def build_encoder(config: dict, inputs: List[Any]) -> Tuple[Any, Dict[str, Any]]
 
             meta["used_attn"] = True
 
-        return h_cnn, meta  # (B, T, D)
+        return h_cnn, meta
 
     # ------------- GNN-only -------------
     if variant in ("gnn", "gnn_attn"):
@@ -338,7 +320,6 @@ def build_encoder(config: dict, inputs: List[Any]) -> Tuple[Any, Dict[str, Any]]
             raise ValueError(f"variant='{variant}' requires [x_in, adj_in], got {len(inputs)} inputs.")
         adj_in = inputs[1]
 
-        # Lazy import to avoid TF side effects at module import time
         from models.gnn import build_gnn_sequence_encoder as _build_gnn_sequence_encoder
         from models.gnn import apply_local_attn as _apply_local_attn
 
@@ -362,7 +343,6 @@ def build_encoder(config: dict, inputs: List[Any]) -> Tuple[Any, Dict[str, Any]]
         h_cnn = _cnn_backbone_2d_seq(x_in, config, name="cnn2d")
         h_gnn = _build_gnn_sequence_encoder(config, x_in, adj_in, return_sequence=True)
 
-        # Your original: GNN often uses T-1; trim CNN to match
         h_cnn_trim = layers.Lambda(lambda t: t[:, :-1, :], name="cnn_trim_to_Tm1")(h_cnn)
 
         if variant == "cnn_gnn_attn":

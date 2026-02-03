@@ -1,0 +1,12 @@
+{
+  "early_stop": {
+    "enabled": true,
+    "monitor": "val_total_loss",
+    "patience": 10,
+    "min_delta": 0.0,
+    "restore_best_weights": true
+  },
+  "training": {
+    "monitor": "val_total_loss"
+  }
+}

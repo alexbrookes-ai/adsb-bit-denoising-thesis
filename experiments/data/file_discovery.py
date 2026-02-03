@@ -5,7 +5,7 @@ experiments/data/file_discovery.py
 
 BER-aware file discovery and pairing logic.
 
-DROP-IN (updated 2026-01-21)
+DROP-IN (updated 2026-02-02)
 
 What this drop-in guarantees
 ----------------------------
@@ -19,7 +19,8 @@ What this drop-in guarantees
        - sorted file list
        - val_fraction
        - optional split_salt
-   - Split is computed ONCE and cached per (seed, val_fraction, split_salt, noise_type_filter)
+       - optional noise_type filter
+   - Split is computed ONCE and cached per (seed, val_fraction, split_salt, noise_type_filter, exts, mode)
 
 2) get_train_data() behavior
    - If training.round_robin.enabled is True, get_train_data() ALWAYS returns a MULTI-BER bundle
@@ -27,23 +28,24 @@ What this drop-in guarantees
    - Supports multi-BER UNBALANCED bundles (still returns window-aligned 'ber').
    - Carries through optional 'adj' returned by DatasetBuilder.load_pair(), with correct alignment
      under sampling, concatenation, shuffle, and slicing.
-   - IMPORTANT FIX (vs 2026-01-20): when round_robin is disabled, balance_by_ber=False now yields
-     UNBALANCED MULTI-BER (not single-file), unless curriculum-per-epoch is enabled.
+   - IMPORTANT: when round_robin is disabled, balance_by_ber=False yields UNBALANCED MULTI-BER
+     (not single-file), unless curriculum-per-epoch is enabled.
 
 3) Exposes APIs for trainers/runners
-   - select_training_files_per_ber(bers, noise_type=..., val_fraction=..., seed=...)
-   - select_validation_files_per_ber(bers, noise_type=..., val_fraction=..., seed=...)
+   - select_training_files_per_ber(bers, noise_type=..., val_fraction=..., seed=..., split_salt=...)
+   - select_validation_files_per_ber(bers, noise_type=..., val_fraction=..., seed=..., split_salt=...)
    - get_all_noise_files_train(...)
    - get_all_noise_files_val(...)
    - plus compatibility aliases used by older trainers:
        get_all_noise_files(), list_noise_files(), discover_noise_files(), all_noise_files()
 
-Notes
------
-- This file does NOT build tf.data datasets; it only selects files and loads
-  (via DatasetBuilder.load_pair()) when get_train_data() is used.
-- If a trainer needs a validation dataset, it should use
-  select_validation_files_per_ber(...) to construct it.
+Fixes vs 2026-01-21
+-------------------
+- BER parsing is now CASE-INSENSITIVE (handles 'ber20', 'BER20', 'Ber20', etc.).
+- NPZ mode detection no longer requires BER token in filename (detects any .npz in noise_dir).
+- Extension matching is case-insensitive (handles '.NPZ', '.CSV.GZ', etc.).
+- get_train_data() / split selection reads val_fraction + split_salt dynamically from config
+  at call-time (not only the __init__ defaults), preventing mismatch if config is adjusted.
 
 Config keys supported (all optional)
 ------------------------------------
@@ -78,9 +80,13 @@ import re
 import hashlib
 from typing import List, Optional, Tuple, Dict, Any
 
-BER_TOKEN_RE = re.compile(r"BER(\d{1,3})(?=[^/]*$)")
+BER_TOKEN_RE = re.compile(r"BER(\d{1,3})(?=[^/]*$)", re.IGNORECASE)
 LEGACY_NOISE_EXTS = (".gv", ".csv.gz", ".csv", ".gz")
 NPZ_EXT = (".npz",)
+
+
+def _lower_exts(exts: Tuple[str, ...]) -> Tuple[str, ...]:
+    return tuple(e.lower() for e in exts)
 
 
 class FileDiscovery:
@@ -92,7 +98,7 @@ class FileDiscovery:
         self.config = config or {}
         self.seed = int(self.config.get("seed", 1337))
 
-        # Split config (defaults)
+        # Split defaults (may be overridden at call-time)
         self._val_fraction_default = self._get_val_fraction_default()
         self._split_salt_default = self._get_split_salt_default()
 
@@ -107,7 +113,7 @@ class FileDiscovery:
         self.exts, self.mode = self._detect_format()
         print(f"[DISCOVERY] Mode: {self.mode}, Extensions: {self.exts}")
         print(
-            f"[DISCOVERY] Runtime split: train={(1.0 - self._val_fraction_default):.2f}, "
+            f"[DISCOVERY] Runtime split defaults: train={(1.0 - self._val_fraction_default):.2f}, "
             f"val={self._val_fraction_default:.2f}, salt='{self._split_salt_default}'"
         )
 
@@ -134,6 +140,26 @@ class FileDiscovery:
         salt = v_cfg.get("split_salt", "")
         return str(salt) if salt is not None else ""
 
+    def _get_val_fraction_dynamic(self) -> float:
+        # Reads current config (in case config was mutated post-init)
+        v_cfg = self.config.get("validation", {}) or {}
+        e_cfg = self.config.get("evaluation", {}) or {}
+        frac = v_cfg.get("fraction", v_cfg.get("val_fraction", e_cfg.get("val_fraction", None)))
+        if frac is None:
+            return float(self._val_fraction_default)
+        try:
+            frac = float(frac)
+        except Exception:
+            return float(self._val_fraction_default)
+        return float(min(max(frac, 0.0), 0.9))
+
+    def _get_split_salt_dynamic(self) -> str:
+        v_cfg = self.config.get("validation", {}) or {}
+        salt = v_cfg.get("split_salt", None)
+        if salt is None:
+            return str(self._split_salt_default)
+        return str(salt)
+
     # ----------------------------- paths / format -----------------------------
 
     def _canonical_clean_dir(self, clean_dir: str) -> str:
@@ -146,29 +172,33 @@ class FileDiscovery:
         return cd
 
     def _detect_format(self) -> Tuple[Tuple[str, ...], str]:
-        # If any NPZ exists, prefer NPZ mode; else legacy.
-        npz_files = self._walk_noise_files_uncached(NPZ_EXT)
+        """
+        If any NPZ exists anywhere under noise_dir, prefer NPZ mode.
+        IMPORTANT: This detection does NOT require BER token in filename.
+        """
+        npz_files = self._walk_noise_files_uncached(NPZ_EXT, require_ber=False)
         if npz_files:
             return NPZ_EXT, "npz"
         return LEGACY_NOISE_EXTS, "legacy"
 
-    def _walk_noise_files_uncached(self, exts: Tuple[str, ...]) -> List[str]:
+    def _walk_noise_files_uncached(self, exts: Tuple[str, ...], *, require_ber: bool = True) -> List[str]:
         out: List[str] = []
+        exts_l = _lower_exts(tuple(exts))
         for root, _, files in os.walk(self.noise_dir):
             for f in files:
-                if not f.endswith(exts):
+                if not f.lower().endswith(exts_l):
                     continue
-                if self._extract_ber(f) is None:
+                if require_ber and (self._extract_ber(f) is None):
                     continue
                 out.append(os.path.join(root, f))
         return sorted(out)
 
     def _walk_noise_files(self, exts: Tuple[str, ...]) -> List[str]:
-        # cheap cache keyed by extension tuple
-        key = tuple(exts)
+        # cheap cache keyed by extension tuple (normalized to lowercase)
+        key = _lower_exts(tuple(exts))
         if key in self._all_noise_files_cache:
             return list(self._all_noise_files_cache[key])
-        files = self._walk_noise_files_uncached(exts)
+        files = self._walk_noise_files_uncached(exts, require_ber=True)
         self._all_noise_files_cache[key] = list(files)
         return files
 
@@ -199,7 +229,7 @@ class FileDiscovery:
     # ----------------------------- clean pairing -----------------------------
 
     def find_clean_counterpart(self, noise_path: str) -> str:
-        if noise_path.endswith(".npz"):
+        if noise_path.lower().endswith(".npz"):
             return self._clean_from_npz(noise_path)
         return self._find_clean_legacy(noise_path)
 
@@ -221,7 +251,7 @@ class FileDiscovery:
         except Exception as e:
             raise RuntimeError(f"Failed reading npz: {noise_npz_path} ({e})")
 
-        # if stored path exists, use it
+        # If stored path exists, use it
         if src:
             src = src.strip().strip("'").strip('"')
             if os.path.isfile(src):
@@ -232,15 +262,16 @@ class FileDiscovery:
             if os.path.isfile(candidate):
                 return candidate
 
-        # fall back to stem heuristics
+        # fall back to stem heuristics (BER token optional)
         base = os.path.basename(noise_npz_path)
-        stem = re.sub(r"_(uniform|burst|mixed)_BER\d{1,3}\.npz$", "", base)
-        stem = re.sub(r"\.npz$", "", stem)
+        stem = re.sub(r"_(uniform|burst|mixed)_BER\d{1,3}\.npz$", "", base, flags=re.IGNORECASE)
+        stem = re.sub(r"\.npz$", "", stem, flags=re.IGNORECASE)
 
         candidates: List[str] = []
         try:
             for fn in os.listdir(self.clean_dir):
-                if fn.endswith((".csv.gz", ".gz", ".csv")) and (fn.startswith(stem) or stem in fn):
+                fn_l = fn.lower()
+                if fn_l.endswith((".csv.gz", ".gz", ".csv")) and (fn.startswith(stem) or stem in fn):
                     candidates.append(os.path.join(self.clean_dir, fn))
         except FileNotFoundError:
             raise FileNotFoundError(f"clean_dir not found: {self.clean_dir}")
@@ -262,7 +293,7 @@ class FileDiscovery:
         candidates = os.listdir(self.clean_dir)
 
         for pref in prefixes:
-            matches = [f for f in candidates if f.startswith(pref) and f.endswith((".csv.gz", ".gz", ".csv"))]
+            matches = [f for f in candidates if f.startswith(pref) and f.lower().endswith((".csv.gz", ".gz", ".csv"))]
             if matches:
                 return os.path.join(self.clean_dir, self._pick_best_by_ext(matches))
 
@@ -275,9 +306,9 @@ class FileDiscovery:
 
     @staticmethod
     def _derive_clean_prefixes(noise_name: str) -> List[str]:
-        root = re.sub(r"\.(csv\.gz|csv|gz|gv|npz)$", "", noise_name)
-        root_no_ber = re.sub(r"_BER\d+.*$", "", root)
-        demod = re.sub(r"(?:\.csv)?_(uniform|mixed|burst)$", ".csv", root_no_ber)
+        root = re.sub(r"\.(csv\.gz|csv|gz|gv|npz)$", "", noise_name, flags=re.IGNORECASE)
+        root_no_ber = re.sub(r"_BER\d+.*$", "", root, flags=re.IGNORECASE)
+        demod = re.sub(r"(?:\.csv)?_(uniform|mixed|burst)$", ".csv", root_no_ber, flags=re.IGNORECASE)
 
         prefixes = [root_no_ber]
         if demod != root_no_ber:
@@ -285,7 +316,7 @@ class FileDiscovery:
         if demod.endswith(".csv"):
             prefixes.append(demod[:-4])
 
-        conservative = re.sub(r"(\.csv)?(_uniform|_mixed|_burst)?$", "", root_no_ber)
+        conservative = re.sub(r"(\.csv)?(_uniform|_mixed|_burst)?$", "", root_no_ber, flags=re.IGNORECASE)
         if conservative not in prefixes:
             prefixes.append(conservative)
 
@@ -301,8 +332,9 @@ class FileDiscovery:
         priority = {".csv.gz": 0, ".gz": 1, ".csv": 2, ".gv": 3}
 
         def score(name: str) -> int:
+            nl = name.lower()
             for ext, pr in priority.items():
-                if name.endswith(ext):
+                if nl.endswith(ext):
                     return pr
             return 99
 
@@ -313,16 +345,19 @@ class FileDiscovery:
     def _group_noise_by_ber(self, noise_type: Optional[str] = None) -> Dict[int, List[str]]:
         files = self.get_all_noise_files()
         grouped: Dict[int, List[str]] = {}
+        type_pattern = None
+        if noise_type:
+            type_pattern = f"_{noise_type.lower().strip()}_"
+
         for p in files:
             base = os.path.basename(p)
             b = self._extract_ber(base)
             if b is None:
                 continue
-            if noise_type:
-                type_pattern = f"_{noise_type.lower().strip()}_"
-                if type_pattern not in base.lower():
-                    continue
+            if type_pattern and (type_pattern not in base.lower()):
+                continue
             grouped.setdefault(int(b), []).append(p)
+
         for b in list(grouped.keys()):
             grouped[b] = sorted(grouped[b])
         return grouped
@@ -371,7 +406,7 @@ class FileDiscovery:
         noise_type: Optional[str],
     ) -> Tuple[Any, ...]:
         nt = (noise_type.lower().strip() if isinstance(noise_type, str) and noise_type.strip() else None)
-        return (int(seed), float(val_fraction), str(split_salt), nt, tuple(self.exts), self.mode)
+        return (int(seed), float(val_fraction), str(split_salt), nt, _lower_exts(tuple(self.exts)), self.mode)
 
     def _ensure_split(
         self,
@@ -392,10 +427,7 @@ class FileDiscovery:
             vf = float(val_fraction)
         except Exception:
             vf = float(self._val_fraction_default)
-        if vf < 0.0:
-            vf = 0.0
-        if vf > 0.9:
-            vf = 0.9
+        vf = float(min(max(vf, 0.0), 0.9))
 
         key = self._split_key(seed=seed, val_fraction=vf, split_salt=split_salt, noise_type=noise_type)
         if key in self._split_cache:
@@ -446,18 +478,18 @@ class FileDiscovery:
 
     def _get_val_fraction(self, val_fraction: Optional[float]) -> float:
         if val_fraction is None:
-            return float(self._val_fraction_default)
+            return float(self._get_val_fraction_dynamic())
         try:
-            return float(val_fraction)
+            return float(min(max(float(val_fraction), 0.0), 0.9))
         except Exception:
-            return float(self._val_fraction_default)
+            return float(self._get_val_fraction_dynamic())
 
     def _get_split_salt(self, split_salt: Optional[str]) -> str:
         if split_salt is None:
-            return str(self._split_salt_default)
+            return str(self._get_split_salt_dynamic())
         return str(split_salt)
 
-    # ----------------------------- public selection APIs (NEW) -----------------------------
+    # ----------------------------- public selection APIs -----------------------------
 
     def select_training_files_per_ber(
         self,
@@ -725,13 +757,16 @@ class FileDiscovery:
         else:
             bers = sorted([b for b in train_bers if int(b) in grouped_all])
 
-        # Runtime split selection (train side)
+        # Runtime split selection (train side) - read val_fraction/salt dynamically from current config
+        vf_dyn = self._get_val_fraction_dynamic()
+        salt_dyn = self._get_split_salt_dynamic()
+
         train_by_ber = self.select_training_files_per_ber(
             bers,
             noise_type=train_noise_type,
             seed=self.seed,
-            val_fraction=self._val_fraction_default,
-            split_salt=self._split_salt_default,
+            val_fraction=vf_dyn,
+            split_salt=salt_dyn,
         )
 
         # Remove empty buckets

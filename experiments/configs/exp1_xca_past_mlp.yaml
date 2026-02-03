@@ -1,0 +1,11 @@
+# experiments/configs/exp1_xca_past_mlp.yaml
+model:
+  encoder: xca_past_mlp
+
+xca:
+  d_model: 64
+  num_heads: 4
+  dropout: 0.1
+  mlp_hidden: 128
+  mlp_layers: 2
+  use_layernorm: true

@@ -6,52 +6,25 @@ Main experiment runner - orchestrates training and evaluation.
 
 Refactored from exp1_run.py (2026-01-11) into modular components.
 
-DIRECTORY STRUCTURE:
---------------------
-This runner coordinates multiple specialized modules:
+DROP-IN (updated 2026-02-02; + hard-mining trainer support; + RMSE recon default + RMSE-aware monitor override)
 
-experiments/
-├── exp_runner.py              ← You are here (main orchestrator)
-├── core/                      ← Infrastructure (GPU, config, paths, loss)
-│   ├── environment.py         - TensorFlow/GPU setup
-│   ├── config_manager.py      - YAML/JSON config loading & merging
-│   ├── paths.py               - Path resolution & output directories
-│   └── loss_config.py         - Loss function configuration
-├── data/                      ← Data discovery & preprocessing
-│   ├── file_discovery.py      - BER-aware noise/clean file pairing
-│   ├── sampling.py            - Stratified sampling for evaluation
-│   ├── superwindow.py         - Attention over Observations (AoO) packing
-│   └── dataset_builder.py     - TensorFlow dataset creation
-├── builders/                  ← Model building utilities
-│   ├── model_builder.py       - VAE construction orchestration
-│   ├── adjacency.py           - GNN adjacency matrix generation
-│   └── callbacks.py           - Training callbacks (checkpoints, early stop)
-├── trainers/                  ← Training strategies
-│   ├── standard_trainer.py    - Standard fit() training
-│   ├── round_robin_trainer.py - Per-epoch round robin ber training
-│   └── curriculum_trainer.py  - Per-epoch curriculum training
-└── exp_evaluation/            ← Training-time evaluation
-    └── evaluator.py           - Stratified evaluation & metrics
-
-DROP-IN (updated 2026-01-28; monitor metric hardened)
-
-Key behavior changes vs your prior exp_runner.py:
-- Ensures callback monitor metric is ALWAYS valid:
-    * Defaults to "val_total_loss" (repo emits this; not "val_loss")
-    * Maps "val_loss" -> "val_total_loss" for backward compatibility
-    * Mirrors resolved monitor into both:
-        - early_stop.monitor
-        - training.monitor
-  This prevents silent "no checkpoint saved" failures.
-
-Existing guardrails retained:
-- Round-robin enablement is harder to misconfigure
-- Injects resolved paths into config BEFORE saving effective_config.json
-- Cross-run checkpoint contamination prevention
-- Post-train/post-eval artifact checks
-- Early stopping CLI support with DEFAULT-ON behavior:
-    default: early_stop.enabled = True
-    disable: --no_early_stop
+What this drop-in fixes / adds:
+- Forces reconstruction loss to RMSE when loss.recon_type is unspecified (repo policy).
+- Early stopping + checkpoint monitoring defaults to reconstruction loss (RMSE)
+  when the experiment is configured for RMSE reconstruction.
+    * Default monitor becomes: "val_reconstruction_loss"
+    * Backward compat: maps "val_loss" -> "val_total_loss" (still)
+    * If user explicitly sets a monitor via CLI (--early_stop_monitor), it is respected.
+- Additionally: if recon is RMSE and config pins monitor to val_total_loss (legacy default),
+  automatically flips config monitor(s) to val_reconstruction_loss UNLESS CLI monitor override is present.
+- Resolved monitor is mirrored into BOTH:
+    - early_stop.monitor
+    - training.monitor
+- Adds HardMiningTrainer wiring:
+    * CLI flags: --hard_mining and hm_* overrides
+    * Config injection: training.hard_mining.*
+    * Trainer selection branch: curriculum -> hard_mining -> round_robin -> standard
+    * Guardrail if both hard_mining and round_robin are enabled (hard_mining wins)
 """
 
 from __future__ import annotations
@@ -87,28 +60,69 @@ def parse_args():
     ap.add_argument("--max_train_windows", type=int, default=None, help="Cap training windows (memory safety)")
 
     # Round-robin training
-    ap.add_argument("--round_robin", action="store_true",
-                    help="Enable round-robin training (trajectory streams by BER).")
-    ap.add_argument("--rr_batches_per_turn", type=int, default=None,
-                    help="Batches per BER before switching (round robin).")
-    ap.add_argument("--rr_steps_per_epoch", type=int, default=None,
-                    help="Steps per epoch for round robin (overrides derived).")
-    ap.add_argument("--rr_force_rotate_steps", type=int, default=None,
-                    help="Force rotate trajectory after N steps even if not exhausted.")
-    ap.add_argument("--rr_shuffle_within_pair", action="store_true",
-                    help="Shuffle within a single trajectory pair (NOT recommended for 'consecutive').")
+    ap.add_argument(
+        "--round_robin",
+        action="store_true",
+        help="Enable round-robin training (trajectory streams by BER).",
+    )
+    ap.add_argument(
+        "--rr_batches_per_turn",
+        type=int,
+        default=None,
+        help="Batches per BER before switching (round robin).",
+    )
+    ap.add_argument(
+        "--rr_steps_per_epoch",
+        type=int,
+        default=None,
+        help="Steps per epoch for round robin (overrides derived).",
+    )
+    ap.add_argument(
+        "--rr_force_rotate_steps",
+        type=int,
+        default=None,
+        help="Force rotate trajectory after N steps even if not exhausted.",
+    )
+    ap.add_argument(
+        "--rr_shuffle_within_pair",
+        action="store_true",
+        help="Shuffle within a single trajectory pair (NOT recommended for 'consecutive').",
+    )
+
+    # ------------------------------------------------------------------
+    # Hard-mining training (trajectory-aware window selection)
+    # ------------------------------------------------------------------
+    ap.add_argument(
+        "--hard_mining",
+        action="store_true",
+        help="Enable hard-mining trainer (select N hardest windows from K candidates per BER turn).",
+    )
+    ap.add_argument("--hm_k_candidates", type=int, default=None, help="Override training.hard_mining.k_candidates")
+    ap.add_argument("--hm_n_selected", type=int, default=None, help="Override training.hard_mining.n_selected")
+    ap.add_argument("--hm_hard_frac", type=float, default=None, help="Override training.hard_mining.hard_frac")
+    ap.add_argument("--hm_score_loss", type=str, default=None, help="Override training.hard_mining.score_loss ('mse'|'huber')")
+    ap.add_argument("--hm_huber_delta", type=float, default=None, help="Override training.hard_mining.huber_delta")
+    ap.add_argument("--hm_warmup_steps", type=int, default=None, help="Override training.hard_mining.warmup_steps")
+    ap.add_argument("--hm_ignore_top_frac", type=float, default=None, help="Override training.hard_mining.ignore_top_frac")
+    ap.add_argument("--hm_turns_before_reload", type=int, default=None, help="Override training.hard_mining.turns_before_reload")
+    ap.add_argument("--hm_turns_per_epoch", type=int, default=None, help="Override training.hard_mining.turns_per_epoch")
 
     # Early stopping (DEFAULT ON unless --no_early_stop)
-    ap.add_argument("--no_early_stop", action="store_true",
-                    help="Disable early stopping (default: enabled).")
-    ap.add_argument("--early_stop_patience", type=int, default=None,
-                    help="Override early_stop.patience")
-    ap.add_argument("--early_stop_monitor", type=str, default=None,
-                    help="Override early_stop.monitor (default: val_total_loss)")
-    ap.add_argument("--early_stop_min_delta", type=float, default=None,
-                    help="Override early_stop.min_delta")
-    ap.add_argument("--early_stop_restore_best", type=int, default=None,
-                    help="Override early_stop.restore_best_weights (0/1)")
+    ap.add_argument("--no_early_stop", action="store_true", help="Disable early stopping (default: enabled).")
+    ap.add_argument("--early_stop_patience", type=int, default=None, help="Override early_stop.patience")
+    ap.add_argument(
+        "--early_stop_monitor",
+        type=str,
+        default=None,
+        help="Override early_stop.monitor (default: auto; prefers val_reconstruction_loss for RMSE)",
+    )
+    ap.add_argument("--early_stop_min_delta", type=float, default=None, help="Override early_stop.min_delta")
+    ap.add_argument(
+        "--early_stop_restore_best",
+        type=int,
+        default=None,
+        help="Override early_stop.restore_best_weights (0/1)",
+    )
 
     # Evaluation overrides
     ap.add_argument("--eval_n_per_ber", type=int, default=None, help="Stratified sample size per BER")
@@ -164,14 +178,89 @@ def _inject_resolved_paths_into_config(config: dict, path_mgr, out_dir: str) -> 
         config["noise_dir"] = getattr(path_mgr, "noise_dir", None)
 
 
+def _infer_recon_type(config: dict) -> str:
+    """
+    Best-effort inference of reconstruction type from config.
+
+    We check:
+      - config['loss']['recon_type']
+      - config['recon_type']
+      - config['loss_type'] (fallback)
+    """
+    if not isinstance(config, dict):
+        return ""
+
+    loss_cfg = config.get("loss", {}) or {}
+    recon_type = ""
+    if isinstance(loss_cfg, dict):
+        rt = loss_cfg.get("recon_type", None)
+        if isinstance(rt, str) and rt.strip():
+            recon_type = rt.strip()
+
+    if not recon_type:
+        rt = config.get("recon_type", None)
+        if isinstance(rt, str) and rt.strip():
+            recon_type = rt.strip()
+
+    if not recon_type:
+        lt = config.get("loss_type", None)
+        if isinstance(lt, str) and lt.strip():
+            recon_type = lt.strip()
+
+    return str(recon_type).strip().lower()
+
+
+def _set_default_recon_rmse_if_unspecified(config: dict) -> None:
+    """
+    Repo policy: if recon_type is unspecified, default to RMSE.
+
+    This ensures:
+      - losses.py uses rmse
+      - monitor policy can resolve to val_reconstruction_loss
+    """
+    if not isinstance(config, dict):
+        return
+
+    loss_cfg = config.get("loss", None)
+    if loss_cfg is None or not isinstance(loss_cfg, dict):
+        loss_cfg = {}
+        config["loss"] = loss_cfg
+
+    rt = loss_cfg.get("recon_type", None)
+    if not isinstance(rt, str) or not rt.strip():
+        loss_cfg["recon_type"] = "rmse"
+        print("[LOSS][INFO] Set reconstruction loss to 'rmse' (default (loss.recon_type was unspecified)).")
+
+
+def _default_monitor_for_config(config: dict) -> str:
+    """
+    Policy:
+    - If recon is RMSE, prefer monitoring val_reconstruction_loss
+    - Otherwise monitor val_total_loss
+
+    (This assumes the repo logs:
+      - val_reconstruction_loss
+      - val_total_loss
+    which matches your printed training logs.)
+    """
+    recon = _infer_recon_type(config)
+    if recon == "rmse":
+        return "val_reconstruction_loss"
+    return "val_total_loss"
+
+
 def _resolve_monitor_metric(config: dict) -> str:
     """
     Decide what metric callbacks should monitor.
 
-    Default: val_total_loss (this repo logs that, not val_loss)
+    Resolution order (highest -> lowest priority):
+      1) training.monitor
+      2) early_stop.monitor
+      3) top-level config.monitor
+      4) policy default (RMSE -> val_reconstruction_loss, else val_total_loss)
 
     Backward compat:
-      - if someone configures val_loss, map it to val_total_loss
+      - "val_loss" -> "val_total_loss" (repo does not emit val_loss)
     """
     if not isinstance(config, dict):
         return "val_total_loss"
@@ -190,15 +279,61 @@ def _resolve_monitor_metric(config: dict) -> str:
         monitor = config.get("monitor", None)
 
     if not isinstance(monitor, str) or not monitor.strip():
-        monitor = "val_total_loss"
+        monitor = _default_monitor_for_config(config)
 
     monitor = monitor.strip()
 
-    # Key fix: repo doesn’t emit val_loss; use val_total_loss.
+    # Backward compat: repo doesn’t emit val_loss; use val_total_loss.
     if monitor == "val_loss":
         monitor = "val_total_loss"
 
     return monitor
+
+
+def _rmse_monitor_override_if_legacy_total_loss(config: dict, args) -> None:
+    """
+    If recon is RMSE, prefer val_reconstruction_loss.
+
+    BUT:
+      - Respect an explicit CLI override (--early_stop_monitor).
+      - Treat config monitor=val_total_loss as a legacy default and flip it.
+    """
+    if not isinstance(config, dict):
+        return
+
+    if getattr(args, "early_stop_monitor", None) is not None:
+        # Explicit CLI override wins; do nothing.
+        return
+
+    if _infer_recon_type(config) != "rmse":
+        return
+
+    tr = config.get("training", {}) or {}
+    es = config.get("early_stop", {}) or {}
+
+    tr_mon = tr.get("monitor", None) if isinstance(tr, dict) else None
+    es_mon = es.get("monitor", None) if isinstance(es, dict) else None
+    top_mon = config.get("monitor", None)
+
+    flipped = False
+
+    if isinstance(tr_mon, str) and tr_mon.strip() == "val_total_loss" and isinstance(tr, dict):
+        tr["monitor"] = "val_reconstruction_loss"
+        flipped = True
+
+    if isinstance(es_mon, str) and es_mon.strip() == "val_total_loss" and isinstance(es, dict):
+        es["monitor"] = "val_reconstruction_loss"
+        flipped = True
+
+    if isinstance(top_mon, str) and top_mon.strip() == "val_total_loss":
+        config["monitor"] = "val_reconstruction_loss"
+        flipped = True
+
+    if flipped:
+        print("[MONITOR][INFO] RMSE recon detected -> flipped legacy monitor 'val_total_loss' to 'val_reconstruction_loss' (no CLI override).")
+
+    config["training"] = tr
+    config["early_stop"] = es
 
 
 def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
@@ -229,6 +364,31 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
             if bool(getattr(args, "rr_shuffle_within_pair", False)):
                 rr["shuffle_within_pair"] = True
 
+        # Hard-mining injection
+        hm = tr_cfg.setdefault("hard_mining", {})
+        if isinstance(hm, dict):
+            if bool(getattr(args, "hard_mining", False)):
+                hm["enabled"] = True
+
+            if args.hm_k_candidates is not None:
+                hm["k_candidates"] = int(args.hm_k_candidates)
+            if args.hm_n_selected is not None:
+                hm["n_selected"] = int(args.hm_n_selected)
+            if args.hm_hard_frac is not None:
+                hm["hard_frac"] = float(args.hm_hard_frac)
+            if args.hm_score_loss is not None:
+                hm["score_loss"] = str(args.hm_score_loss).strip()
+            if args.hm_huber_delta is not None:
+                hm["huber_delta"] = float(args.hm_huber_delta)
+            if args.hm_warmup_steps is not None:
+                hm["warmup_steps"] = int(args.hm_warmup_steps)
+            if args.hm_ignore_top_frac is not None:
+                hm["ignore_top_frac"] = float(args.hm_ignore_top_frac)
+            if args.hm_turns_before_reload is not None:
+                hm["turns_before_reload"] = int(args.hm_turns_before_reload)
+            if args.hm_turns_per_epoch is not None:
+                hm["turns_per_epoch"] = int(args.hm_turns_per_epoch)
+
     # Early stopping (DEFAULT ON unless --no_early_stop)
     es_cfg = config.setdefault("early_stop", {})
     if isinstance(es_cfg, dict):
@@ -237,16 +397,10 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
         if args.early_stop_patience is not None:
             es_cfg["patience"] = int(args.early_stop_patience)
 
-        # Always ensure monitor is something real.
-        # CLI overrides win, but default becomes val_total_loss.
+        # CLI override wins if provided
         if args.early_stop_monitor is not None:
-            es_cfg["monitor"] = str(args.early_stop_monitor)
-        else:
-            # Only set a default if nothing is already set
-            if not isinstance(es_cfg.get("monitor", None), str) or not es_cfg.get("monitor", "").strip():
-                es_cfg["monitor"] = "val_total_loss"
-            # Backward compat for old configs
-            if es_cfg.get("monitor", "").strip() == "val_loss":
+            es_cfg["monitor"] = str(args.early_stop_monitor).strip()
+            if es_cfg["monitor"] == "val_loss":
                 es_cfg["monitor"] = "val_total_loss"
 
         if args.early_stop_min_delta is not None:
@@ -268,13 +422,16 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
         if args.ao_stride is not None:
             sw_cfg["ao_stride"] = int(args.ao_stride)
 
-    # Optional mirror so callbacks builder can read from training.monitor too.
-    # (Many codebases do training.monitor rather than early_stop.monitor.)
+    # If RMSE recon is active, flip legacy monitor=val_total_loss unless CLI monitor override is present
+    _rmse_monitor_override_if_legacy_total_loss(config, args)
+
+    # Mirror resolved monitor into BOTH training.monitor and early_stop.monitor
     monitor = _resolve_monitor_metric(config)
+
     tr_cfg = config.setdefault("training", {})
     if isinstance(tr_cfg, dict):
         tr_cfg["monitor"] = monitor
-    # Also normalize early_stop.monitor in case it was set to val_loss elsewhere
+
     es_cfg = config.setdefault("early_stop", {})
     if isinstance(es_cfg, dict):
         es_cfg["monitor"] = monitor
@@ -405,6 +562,26 @@ def _has_any_rr_knobs(rr_cfg: dict) -> bool:
     return False
 
 
+def _has_any_hm_knobs(hm_cfg: dict) -> bool:
+    if not isinstance(hm_cfg, dict):
+        return False
+    for k in (
+        "k_candidates",
+        "n_selected",
+        "hard_frac",
+        "score_loss",
+        "huber_delta",
+        "warmup_steps",
+        "ignore_top_frac",
+        "turns_before_reload",
+        "turns_per_epoch",
+        "ber_order",
+    ):
+        if k in hm_cfg and hm_cfg.get(k) is not None:
+            return True
+    return False
+
+
 def _finalize_round_robin_enablement(config: dict, args) -> bool:
     """
     Make RR harder to accidentally leave "off" when the user clearly intended it.
@@ -432,8 +609,10 @@ def _finalize_round_robin_enablement(config: dict, args) -> bool:
     if (cli_rr_knob or cfg_rr_knobs) and (not cfg_rr_enabled) and (not cli_rr):
         rr_cfg["enabled"] = True
         cfg_rr_enabled = True
-        print("[RR][WARN] training.round_robin had RR knobs set but enabled was not true. "
-              "Auto-enabling round-robin to match intent.")
+        print(
+            "[RR][WARN] training.round_robin had RR knobs set but enabled was not true. "
+            "Auto-enabling round-robin to match intent."
+        )
 
     # CLI flag always wins
     if cli_rr and not cfg_rr_enabled:
@@ -444,31 +623,104 @@ def _finalize_round_robin_enablement(config: dict, args) -> bool:
     if cfg_rr_enabled:
         if tr_cfg.get("balance_ber", None) is not False:
             if "balance_ber" in tr_cfg:
-                print("[RR][INFO] Round-robin enabled -> forcing training.balance_ber=False "
-                      "(RR streams across files; avoid FileDiscovery.get_train_data bundles).")
+                print(
+                    "[RR][INFO] Round-robin enabled -> forcing training.balance_ber=False "
+                    "(RR streams across files; avoid FileDiscovery.get_train_data bundles)."
+                )
             tr_cfg["balance_ber"] = False
 
-    # write back (in case tr_cfg was a copy)
     config["training"] = tr_cfg
     return bool(cfg_rr_enabled)
+
+
+def _finalize_hard_mining_enablement(config: dict, args) -> bool:
+    """
+    Make hard-mining harder to accidentally leave "off" when the user clearly intended it.
+    Also force balance_ber=False when hard-mining is enabled.
+    """
+    tr_cfg = config.get("training", {}) or {}
+    if not isinstance(tr_cfg, dict):
+        return False
+
+    hm_cfg = tr_cfg.get("hard_mining", {}) or {}
+    if not isinstance(hm_cfg, dict):
+        hm_cfg = {}
+        tr_cfg["hard_mining"] = hm_cfg
+
+    cli_hm = bool(getattr(args, "hard_mining", False))
+    cli_hm_knob = any(
+        getattr(args, nm, None) is not None
+        for nm in (
+            "hm_k_candidates",
+            "hm_n_selected",
+            "hm_hard_frac",
+            "hm_score_loss",
+            "hm_huber_delta",
+            "hm_warmup_steps",
+            "hm_ignore_top_frac",
+            "hm_turns_before_reload",
+            "hm_turns_per_epoch",
+        )
+    )
+
+    cfg_hm_enabled = bool(hm_cfg.get("enabled", False))
+    cfg_hm_knobs = _has_any_hm_knobs(hm_cfg)
+
+    if (cli_hm_knob or cfg_hm_knobs) and (not cfg_hm_enabled) and (not cli_hm):
+        hm_cfg["enabled"] = True
+        cfg_hm_enabled = True
+        print(
+            "[HM][WARN] training.hard_mining had HM knobs set but enabled was not true. "
+            "Auto-enabling hard-mining to match intent."
+        )
+
+    if cli_hm and not cfg_hm_enabled:
+        hm_cfg["enabled"] = True
+        cfg_hm_enabled = True
+
+    if cfg_hm_enabled:
+        if tr_cfg.get("balance_ber", None) is not False:
+            if "balance_ber" in tr_cfg:
+                print(
+                    "[HM][INFO] Hard-mining enabled -> forcing training.balance_ber=False "
+                    "(HM streams across files/BERs; avoid FileDiscovery.get_train_data bundles)."
+                )
+            tr_cfg["balance_ber"] = False
+
+    config["training"] = tr_cfg
+    return bool(cfg_hm_enabled)
 
 
 def _print_training_mode_summary(config: dict) -> None:
     tr_cfg = config.get("training", {}) or {}
     rr_cfg = (tr_cfg.get("round_robin", {}) or {}) if isinstance(tr_cfg, dict) else {}
+    hm_cfg = (tr_cfg.get("hard_mining", {}) or {}) if isinstance(tr_cfg, dict) else {}
     cur_cfg = config.get("train_curriculum", {}) or {}
 
     use_curriculum = bool(cur_cfg.get("enabled", False)) and bool(cur_cfg.get("per_epoch", False))
+    use_hm = bool(hm_cfg.get("enabled", False))
     use_rr = bool(rr_cfg.get("enabled", False))
 
     mode = "standard"
     if use_curriculum:
         mode = "curriculum"
+    elif use_hm:
+        mode = "hard_mining"
     elif use_rr:
         mode = "round_robin"
 
     print("[TRAINING_MODE]")
     print(f"  mode={mode}")
+    if use_hm:
+        print(f"  hm.k_candidates={hm_cfg.get('k_candidates', None)}")
+        print(f"  hm.n_selected={hm_cfg.get('n_selected', None)}")
+        print(f"  hm.hard_frac={hm_cfg.get('hard_frac', None)}")
+        print(f"  hm.score_loss={hm_cfg.get('score_loss', None)}")
+        print(f"  hm.huber_delta={hm_cfg.get('huber_delta', None)}")
+        print(f"  hm.warmup_steps={hm_cfg.get('warmup_steps', None)}")
+        print(f"  hm.ignore_top_frac={hm_cfg.get('ignore_top_frac', None)}")
+        print(f"  hm.turns_before_reload={hm_cfg.get('turns_before_reload', None)}")
+        print(f"  hm.turns_per_epoch={hm_cfg.get('turns_per_epoch', None)}")
     if use_rr:
         print(f"  rr.batches_per_turn={rr_cfg.get('batches_per_turn', None)}")
         print(f"  rr.steps_per_epoch={rr_cfg.get('steps_per_epoch', None)}")
@@ -502,13 +754,22 @@ def main():
     config_mgr.apply_overrides(args)
     config = config_mgr.config
 
+    # ------------------------------------------------------------------
+    # Recon loss policy: if unspecified, default to RMSE
+    # (do this BEFORE CLI injection so monitor policy sees rmse)
+    # ------------------------------------------------------------------
+    _set_default_recon_rmse_if_unspecified(config)
+
     # Ensure CLI overrides are written into config dict for downstream modules
     _inject_cli_training_overrides_into_config(config, args)
 
     # Normalize encoder/decoder type fields to prevent silent fallback
     _normalize_encoder_decoder_types(config)
 
-    # Finalize RR enablement (harder to misconfigure) + force balance_ber=False when RR is on
+    # Finalize HM enablement + force balance_ber=False when HM is on
+    _finalize_hard_mining_enablement(config, args)
+
+    # Finalize RR enablement + force balance_ber=False when RR is on
     _finalize_round_robin_enablement(config, args)
 
     # 4) Setup paths and output directory
@@ -599,19 +860,36 @@ def main():
         bool(curriculum_config.get("per_epoch", False))
     )
 
-    rr_cfg = ((config.get("training", {}) or {}).get("round_robin", {}) or {})
+    tr_cfg = (config.get("training", {}) or {})
+    rr_cfg = (tr_cfg.get("round_robin", {}) or {}) if isinstance(tr_cfg, dict) else {}
+    hm_cfg = (tr_cfg.get("hard_mining", {}) or {}) if isinstance(tr_cfg, dict) else {}
+
     use_round_robin = bool(rr_cfg.get("enabled", False))
+    use_hard_mining = bool(hm_cfg.get("enabled", False))
+
+    if use_hard_mining and use_round_robin:
+        print("[WARN] Both hard_mining and round_robin are enabled. "
+              "Using hard_mining trainer and ignoring round_robin trainer selection.")
 
     # Default balance_ber behavior:
     # - curriculum: usually unbalanced by design (handled inside curriculum trainer)
+    # - HM: forced False (handled by _finalize_hard_mining_enablement)
     # - RR: forced False (handled by _finalize_round_robin_enablement)
     # - standard: default True
     tr_cfg = config.setdefault("training", {})
     if isinstance(tr_cfg, dict) and ("balance_ber" not in tr_cfg):
-        tr_cfg["balance_ber"] = (not use_curriculum) and (not use_round_robin)
+        tr_cfg["balance_ber"] = (not use_curriculum) and (not use_round_robin) and (not use_hard_mining)
 
     if use_curriculum:
         trainer = CurriculumTrainer(
+            vae=vae,
+            config=config,
+            file_discovery=file_discovery,
+            out_dir=out_dir
+        )
+    elif use_hard_mining:
+        from experiments.trainers.hard_mining_trainer import HardMiningTrainer
+        trainer = HardMiningTrainer(
             vae=vae,
             config=config,
             file_discovery=file_discovery,

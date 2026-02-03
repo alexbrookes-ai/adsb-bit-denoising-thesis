@@ -42,7 +42,7 @@ import pandas as pd
 
 from experiments.exp1_run import load_yaml, deep_update, ensure_dirs
 
-FORCED_CLEAN_DIR_REL = os.path.join("data", "datasets", "lla_u32_v1")
+FORCED_CLEAN_DIR_REL = os.path.join("data", "Clean")
 FORCED_NOISE_DIR_REL = os.path.join("data", "Train_Validation")
 
 

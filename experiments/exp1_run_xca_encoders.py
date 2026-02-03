@@ -15,6 +15,10 @@ Behavior:
 - Forces output under <out_root>/<run_name>
 - Forces RMSE loss + RMSE eval + stratified per BER
 - Forces round-robin training by default (disable with --no_round_robin)
+- Optional hard-mining (HM) training:
+    --hard_mining enables HM and automatically disables round-robin (HM supersedes RR)
+    Writes numeric HM fields into config_override.json (prevents warmup_steps=None crash)
+    Mirrors HM flags to runner when supported
 - Early stopping:
     --early_stop     force-enable via override
     --no_early_stop  force-disable via override + pass --no_early_stop to runner if supported
@@ -384,8 +388,18 @@ def _build_override_dict(
     bers: List[int],
     eval_n_per_ber: int,
     rr_enabled: bool,
+    hard_mining_enabled: bool,
+    hm_k_candidates: int,
+    hm_n_selected: int,
+    hm_turns_per_epoch: int,
+    hm_hard_frac: float,
+    hm_score_loss: str,
+    hm_huber_delta: float,
+    hm_ignore_top_frac: float,
+    hm_warmup_steps: int,
+    hm_turns_before_reload: int,
     force_early_stop: Optional[bool],
-    # NEW: early stopping hyperparams
+    # early stopping hyperparams
     early_stop_patience: Optional[int],
     early_stop_min_delta: Optional[float],
     early_stop_monitor: Optional[str],
@@ -416,13 +430,18 @@ def _build_override_dict(
         "train_noise_dir": str(noise_dir_abs),
     }
 
-    # ---------------- Training ----------------
+    # ---------------- Training mode selection ----------------
+    # HM supersedes RR (RR must be off when HM is on).
+    rr_enabled = bool(rr_enabled and (not hard_mining_enabled))
+    mode = "hard_mining" if hard_mining_enabled else ("round_robin" if rr_enabled else "standard")
+
     tr: Dict[str, Any] = {
         "epochs": int(epochs),
         "batch_size": int(batch_size),
-        "balance_ber": True,
+        # HM performs selection; do not also attempt to "balance_ber" per epoch in the same way.
+        "balance_ber": (False if hard_mining_enabled else True),
         "train_bers": [int(b) for b in bers],
-        "mode": "round_robin" if rr_enabled else "standard",
+        "mode": mode,
         "round_robin": {
             "enabled": bool(rr_enabled),
             "yield_named_inputs": True,
@@ -440,6 +459,21 @@ def _build_override_dict(
         ov["max_train_windows"] = int(max_train_windows)
 
     ov["epoch_ber_sequence"] = _make_balanced_ber_sequence(bers, epochs, seed)
+
+    # ---------------- Hard-mining override block (numeric, never None) ----------------
+    if hard_mining_enabled:
+        ov["hard_mining"] = {
+            "enabled": True,
+            "k_candidates": int(hm_k_candidates),
+            "n_selected": int(hm_n_selected),
+            "turns_per_epoch": int(hm_turns_per_epoch),
+            "hard_frac": float(hm_hard_frac),
+            "score_loss": str(hm_score_loss),
+            "huber_delta": float(hm_huber_delta),
+            "ignore_top_frac": float(hm_ignore_top_frac),
+            "warmup_steps": int(hm_warmup_steps),  # IMPORTANT: avoid None -> int(None) crash
+            "turns_before_reload": int(hm_turns_before_reload),
+        }
 
     # ---------------- Early stop forcing + hyperparams (optional) ----------------
     if (
@@ -512,6 +546,16 @@ def _spawn_job(
     max_train_windows: Optional[int],
     eval_n_per_ber: int,
     force_no_early_stop_flag: bool,
+    hard_mining_enabled: bool,
+    hm_k_candidates: int,
+    hm_n_selected: int,
+    hm_turns_per_epoch: int,
+    hm_hard_frac: float,
+    hm_score_loss: str,
+    hm_huber_delta: float,
+    hm_ignore_top_frac: float,
+    hm_warmup_steps: int,
+    hm_turns_before_reload: int,
 ) -> ActiveJob:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
@@ -544,6 +588,31 @@ def _spawn_job(
     if force_no_early_stop_flag and _runner_supports(ri, "--no_early_stop"):
         cmd += ["--no_early_stop"]
 
+    # Mirror HM flags to runner when supported.
+    # NOTE: override json already contains hard_mining block with numeric fields.
+    if hard_mining_enabled and _runner_supports(ri, "--hard_mining"):
+        cmd += [
+            "--hard_mining",
+        ]
+        if _runner_supports(ri, "--hm_k_candidates"):
+            cmd += ["--hm_k_candidates", str(int(hm_k_candidates))]
+        if _runner_supports(ri, "--hm_n_selected"):
+            cmd += ["--hm_n_selected", str(int(hm_n_selected))]
+        if _runner_supports(ri, "--hm_turns_per_epoch"):
+            cmd += ["--hm_turns_per_epoch", str(int(hm_turns_per_epoch))]
+        if _runner_supports(ri, "--hm_hard_frac"):
+            cmd += ["--hm_hard_frac", str(float(hm_hard_frac))]
+        if _runner_supports(ri, "--hm_score_loss"):
+            cmd += ["--hm_score_loss", str(hm_score_loss)]
+        if _runner_supports(ri, "--hm_huber_delta"):
+            cmd += ["--hm_huber_delta", str(float(hm_huber_delta))]
+        if _runner_supports(ri, "--hm_ignore_top_frac"):
+            cmd += ["--hm_ignore_top_frac", str(float(hm_ignore_top_frac))]
+        if _runner_supports(ri, "--hm_warmup_steps"):
+            cmd += ["--hm_warmup_steps", str(int(hm_warmup_steps))]
+        if _runner_supports(ri, "--hm_turns_before_reload"):
+            cmd += ["--hm_turns_before_reload", str(int(hm_turns_before_reload))]
+
     p = subprocess.Popen(
         cmd,
         cwd=REPO_ROOT,
@@ -571,15 +640,52 @@ def main() -> None:
     ap.add_argument("--eval_n_per_ber", type=int, default=100, help="Stratified eval windows per BER (default: 100)")
     ap.add_argument("--train_bers", type=str, default="10,20,30,40", help="Comma-separated training BERs.")
 
-    ap.add_argument("--no_round_robin", action="store_true", help="Disable round-robin training. Default: enabled.")
+    ap.add_argument("--no_round_robin", action="store_true", help="Disable round-robin training. Default: enabled (unless HM).")
 
     ap.add_argument("--early_stop", action="store_true", help="Force-enable early stopping via config_override.")
-    ap.add_argument("--no_early_stop", action="store_true", help="Force-disable early stopping via override (+ runner flag if supported).")
+    ap.add_argument(
+        "--no_early_stop",
+        action="store_true",
+        help="Force-disable early stopping via override (+ runner flag if supported).",
+    )
 
-    # NEW: early stopping hyperparams (written into config_override.json)
-    ap.add_argument("--early_stop_patience", type=int, default=None, help="EarlyStopping patience (epochs). If set, overrides config.")
-    ap.add_argument("--early_stop_min_delta", type=float, default=None, help="EarlyStopping min_delta. If set, overrides config.")
-    ap.add_argument("--early_stop_monitor", type=str, default=None, help="EarlyStopping monitor metric (e.g., val_reconstruction_loss). If set, overrides config.")
+    # Early stopping hyperparams (written into config_override.json)
+    ap.add_argument(
+        "--early_stop_patience",
+        type=int,
+        default=None,
+        help="EarlyStopping patience (epochs). If set, overrides config.",
+    )
+    ap.add_argument(
+        "--early_stop_min_delta",
+        type=float,
+        default=None,
+        help="EarlyStopping min_delta. If set, overrides config.",
+    )
+    ap.add_argument(
+        "--early_stop_monitor",
+        type=str,
+        default=None,
+        help="EarlyStopping monitor metric (e.g., val_reconstruction_loss). If set, overrides config.",
+    )
+    # Back-compat (some wrappers used this)
+    ap.add_argument(
+        "--early_stop_restore_best",
+        action="store_true",
+        help="(Compat) If set, ensures restore_best_weights=True in override.",
+    )
+
+    # Hard-mining (HM)
+    ap.add_argument("--hard_mining", action="store_true", help="Enable hard-mining training mode (disables RR).")
+    ap.add_argument("--hm_k_candidates", type=int, default=128)
+    ap.add_argument("--hm_n_selected", type=int, default=32)
+    ap.add_argument("--hm_turns_per_epoch", type=int, default=8)
+    ap.add_argument("--hm_hard_frac", type=float, default=0.25)
+    ap.add_argument("--hm_score_loss", type=str, default="huber", choices=["huber", "mse", "rmse"])
+    ap.add_argument("--hm_huber_delta", type=float, default=1.0)
+    ap.add_argument("--hm_ignore_top_frac", type=float, default=0.0)
+    ap.add_argument("--hm_warmup_steps", type=int, default=0)  # IMPORTANT: numeric default (avoid None)
+    ap.add_argument("--hm_turns_before_reload", type=int, default=1)  # IMPORTANT: numeric default (avoid None)
 
     ap.add_argument("--repeats", type=int, default=1, help="Independent repeats per model (default: 1)")
     ap.add_argument("--seed_base", type=int, default=1337, help="Base seed; seed = seed_base + rep (default: 1337)")
@@ -611,7 +717,9 @@ def main() -> None:
     gpu_ids = [g.strip() for g in str(args.gpus).split(",") if g.strip() != ""]
     if not gpu_ids:
         gpu_ids = ["0"]
-    rr_enabled = not bool(args.no_round_robin)
+
+    hm_enabled = bool(args.hard_mining)
+    rr_enabled = (not bool(args.no_round_robin)) and (not hm_enabled)
 
     bers = [int(x.strip()) for x in str(args.train_bers).split(",") if x.strip()]
     if not bers:
@@ -668,11 +776,32 @@ def main() -> None:
                 bers=bers,
                 eval_n_per_ber=int(args.eval_n_per_ber),
                 rr_enabled=bool(rr_enabled),
+                hard_mining_enabled=bool(hm_enabled),
+                hm_k_candidates=int(args.hm_k_candidates),
+                hm_n_selected=int(args.hm_n_selected),
+                hm_turns_per_epoch=int(args.hm_turns_per_epoch),
+                hm_hard_frac=float(args.hm_hard_frac),
+                hm_score_loss=str(args.hm_score_loss),
+                hm_huber_delta=float(args.hm_huber_delta),
+                hm_ignore_top_frac=float(args.hm_ignore_top_frac),
+                hm_warmup_steps=int(args.hm_warmup_steps),
+                hm_turns_before_reload=int(args.hm_turns_before_reload),
                 force_early_stop=force_early_stop,
                 early_stop_patience=args.early_stop_patience,
                 early_stop_min_delta=args.early_stop_min_delta,
                 early_stop_monitor=args.early_stop_monitor,
             )
+
+            # Compat: ensure restore_best_weights=True if requested
+            if bool(args.early_stop_restore_best):
+                override.setdefault("early_stop", {})
+                if isinstance(override["early_stop"], dict):
+                    override["early_stop"]["restore_best_weights"] = True
+                override.setdefault("training", {})
+                if isinstance(override["training"], dict):
+                    override["training"].setdefault("early_stop", {})
+                    if isinstance(override["training"]["early_stop"], dict):
+                        override["training"]["early_stop"]["restore_best_weights"] = True
 
             override_path = os.path.join(out_dir, "config_override.json")
             with open(override_path, "w", encoding="utf-8") as f:
@@ -706,17 +835,33 @@ def main() -> None:
     print(f"[INFO] FORCED clean_dir (dataset root): {clean_dir_dataset_root_abs}")
     print(f"[INFO] FORCED noise_dir: {noise_dir_abs}")
     print(f"[INFO] train_bers: {bers}")
-    print(f"[INFO] epochs(max)={int(args.epochs)} batch_size={int(args.batch_size)} max_train_windows={int(args.max_train_windows)}")
+    print(
+        f"[INFO] epochs(max)={int(args.epochs)} batch_size={int(args.batch_size)} "
+        f"max_train_windows={int(args.max_train_windows)}"
+    )
+    print(f"[INFO] hard_mining_enabled={bool(hm_enabled)}")
+    if hm_enabled:
+        print(
+            "[INFO] hm:"
+            f" K={int(args.hm_k_candidates)} N={int(args.hm_n_selected)} turns_per_epoch={int(args.hm_turns_per_epoch)}"
+            f" hard_frac={float(args.hm_hard_frac)} score_loss={args.hm_score_loss}"
+            f" warmup_steps={int(args.hm_warmup_steps)} turns_before_reload={int(args.hm_turns_before_reload)}"
+        )
     print(f"[INFO] round_robin_enabled={bool(rr_enabled)}")
     print(f"[INFO] loss.recon_type=rmse (forced)")
     if force_early_stop is None:
         print("[INFO] early_stop: not forced by wrapper (runner/config decides)")
     else:
         print(f"[INFO] early_stop forced by wrapper: {force_early_stop}")
-    if args.early_stop_patience is not None or args.early_stop_min_delta is not None or (args.early_stop_monitor is not None and str(args.early_stop_monitor).strip()):
+    if (
+        args.early_stop_patience is not None
+        or args.early_stop_min_delta is not None
+        or (args.early_stop_monitor is not None and str(args.early_stop_monitor).strip())
+    ):
         print(
             "[INFO] early_stop hyperparams (override): "
-            f"patience={args.early_stop_patience} min_delta={args.early_stop_min_delta} monitor={args.early_stop_monitor}"
+            f"patience={args.early_stop_patience} min_delta={args.early_stop_min_delta} "
+            f"monitor={args.early_stop_monitor}"
         )
     print(f"[INFO] eval: stratified per BER, metric=RMSE, n_per_ber={int(args.eval_n_per_ber)}")
     print(f"[INFO] total_runs={total_jobs}")
@@ -763,7 +908,10 @@ def main() -> None:
                 rc = a.proc.poll()
                 st = time.time() - a.start_ts
                 last = _last_nonempty_line(a.log_path)
-                print(f"[GPU {gid}] pid={a.proc.pid}  run={a.job.run_name}  elapsed_min={st/60.0:.1f}  rc={rc if rc is not None else 'RUN'}")
+                print(
+                    f"[GPU {gid}] pid={a.proc.pid}  run={a.job.run_name}  "
+                    f"elapsed_min={st/60.0:.1f}  rc={rc if rc is not None else 'RUN'}"
+                )
                 print(f"         last: {last[:200] if last else '<no output yet>'}")
 
         print("-" * 90)
@@ -801,6 +949,7 @@ def main() -> None:
             "runner_log": a.log_path,
             "requested_recon_type": "rmse",
             "requested_eval_mode": "rmse",
+            "hard_mining_enabled": bool(hm_enabled),
             "early_stop_forced": (None if force_early_stop is None else bool(force_early_stop)),
             "early_stop_patience": (None if args.early_stop_patience is None else int(args.early_stop_patience)),
             "early_stop_min_delta": (None if args.early_stop_min_delta is None else float(args.early_stop_min_delta)),
@@ -844,6 +993,16 @@ def main() -> None:
                 max_train_windows=int(args.max_train_windows) if args.max_train_windows is not None else None,
                 eval_n_per_ber=int(args.eval_n_per_ber),
                 force_no_early_stop_flag=bool(args.no_early_stop),
+                hard_mining_enabled=bool(hm_enabled),
+                hm_k_candidates=int(args.hm_k_candidates),
+                hm_n_selected=int(args.hm_n_selected),
+                hm_turns_per_epoch=int(args.hm_turns_per_epoch),
+                hm_hard_frac=float(args.hm_hard_frac),
+                hm_score_loss=str(args.hm_score_loss),
+                hm_huber_delta=float(args.hm_huber_delta),
+                hm_ignore_top_frac=float(args.hm_ignore_top_frac),
+                hm_warmup_steps=int(args.hm_warmup_steps),
+                hm_turns_before_reload=int(args.hm_turns_before_reload),
             )
             active[gid] = aj
 

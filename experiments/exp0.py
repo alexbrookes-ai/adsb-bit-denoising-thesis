@@ -2,16 +2,15 @@
 """
 experiments/exp0.py
 ----------------------------------------------------------------------
-Experiment 0: Loss sweep runner (UPDATED for hard-mining + early stopping)
+Experiment 0: Loss sweep runner (UPDATED for hard-mining + early stopping + bit plots)
 
-DROP-IN (updated 2026-02-02)
+DROP-IN (updated 2026-02-03)
 ----------------------------------------------------------------------
 
-Fixes:
-- HardMiningTrainer expects hm.warmup_steps to be numeric; YAML/defaults may provide None.
-  This drop-in now forces hard-mining config values to valid numeric types in BOTH:
-    (1) config_override.json, and
-    (2) CLI flags passed to exp_runner.py
+Enhancements:
+- Saves best model weights for each run
+- Generates bit-view plots (noisy, clean, predicted) for each BER
+- Uses shared eval files across all loss variants for fair comparison
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ import time
 from collections import deque
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
+from pathlib import Path
 
 # ----------------------------------------------------------------------
 # Repo path MUST be set before importing repo modules
@@ -45,6 +45,303 @@ from experiments.exp1_run import load_yaml, deep_update, ensure_dirs
 FORCED_CLEAN_DIR_REL = os.path.join("data", "Clean")
 FORCED_NOISE_DIR_REL = os.path.join("data", "Train_Validation")
 
+
+# ========================================================================
+# BIT PLOT GENERATION (adapted from exp_test_run.py)
+# ========================================================================
+
+def _read_npz_u32_pair(npz_path: str, max_rows: int = 3600) -> Tuple[np.ndarray, np.ndarray]:
+    """Read noisy and clean u32 data from NPZ."""
+    with np.load(npz_path) as z:
+        files = set(z.files)
+        if "lat_u32" not in files:
+            raise ValueError(f"[NPZ] missing 'lat_u32': {npz_path}")
+        if "clean_lat_u32" not in files:
+            raise ValueError(f"[NPZ] missing 'clean_lat_u32': {npz_path}")
+
+        noisy = np.asarray(z["lat_u32"], dtype=np.uint32).reshape(-1)[:max_rows]
+        clean = np.asarray(z["clean_lat_u32"], dtype=np.uint32).reshape(-1)[:max_rows]
+
+    N = min(int(noisy.shape[0]), int(clean.shape[0]))
+    return noisy[:N], clean[:N]
+
+
+def _u32_to_bits_T32(u: np.ndarray) -> np.ndarray:
+    """Convert u32 array to (N, 32) bit array."""
+    u = np.asarray(u, dtype=np.uint32).reshape(-1)
+    shifts = np.arange(32, dtype=np.uint32)[None, :]
+    bits = ((u[:, None] >> shifts) & np.uint32(1)).astype(np.float32)
+    return bits
+
+
+def _pack_bits_T32_to_u32(bits_T32: np.ndarray) -> np.ndarray:
+    """Convert (N, 32) bit array back to u32."""
+    b = (np.asarray(bits_T32) > 0.5).astype(np.uint32)
+    shifts = np.arange(32, dtype=np.uint32)[None, :]
+    u64 = np.sum(b * (np.uint32(1) << shifts), axis=1, dtype=np.uint64)
+    return u64.astype(np.uint32)
+
+
+def _make_center_windows(bits_T32: np.ndarray, win_T: int) -> np.ndarray:
+    """Create sliding windows centered on each position."""
+    bits = np.asarray(bits_T32, dtype=np.float32)
+    T = int(bits.shape[0])
+    half = win_T // 2
+    bits_pad = np.pad(bits, pad_width=((half, half), (0, 0)), mode="constant", constant_values=0.0)
+
+    s0, s1 = bits_pad.strides
+    out_shape = (T, int(win_T), 32)
+    out_strides = (s0, s0, s1)
+    windows = np.lib.stride_tricks.as_strided(bits_pad, shape=out_shape, strides=out_strides)
+    return np.array(windows, copy=False)
+
+
+def _extract_reconstruction_from_output(out: Any, win_T: int) -> np.ndarray:
+    """Extract reconstruction tensor from model output."""
+    if isinstance(out, np.ndarray):
+        return out
+    
+    if isinstance(out, dict):
+        for key in ['recon_x', 'reconstruction', 'decoded', 'output', 'x_recon']:
+            if key in out:
+                return np.asarray(out[key])
+        
+        for key, val in out.items():
+            try:
+                arr = np.asarray(val)
+                if arr.ndim == 3 and arr.shape[1] == win_T and arr.shape[2] == 32:
+                    return arr
+            except:
+                continue
+        
+        raise ValueError(f"Could not find reconstruction in dict with keys: {list(out.keys())}")
+    
+    if isinstance(out, (tuple, list)):
+        if len(out) > 0:
+            try:
+                arr = np.asarray(out[0])
+                if arr.ndim == 3:
+                    return arr
+            except:
+                pass
+        
+        for i, elem in enumerate(out):
+            try:
+                arr = np.asarray(elem)
+                if arr.ndim == 3 and arr.shape[1] == win_T and arr.shape[2] == 32:
+                    return arr
+            except:
+                continue
+        
+        raise ValueError(f"Could not find reconstruction in tuple/list with {len(out)} elements")
+    
+    raise ValueError(f"Unknown model output format: {type(out)}")
+
+
+def _predict_bits_center_stitch(model, noisy_bits: np.ndarray, *, win_T: int, batch_size: int, stride: int) -> np.ndarray:
+    """Run inference and stitch center predictions."""
+    windows = _make_center_windows(noisy_bits, win_T=win_T)
+    idx = np.arange(0, windows.shape[0], max(int(stride), 1), dtype=np.int64)
+    windows_s = windows[idx]
+
+    half = win_T // 2
+    pred_bits = np.zeros_like(noisy_bits, dtype=np.float32)
+
+    n = int(windows_s.shape[0])
+    for i0 in range(0, n, int(batch_size)):
+        xb = windows_s[i0:i0 + int(batch_size)]
+        out = model(xb, training=False)
+        recon = _extract_reconstruction_from_output(out, win_T)
+        recon = np.asarray(recon)
+        
+        if recon.ndim != 3 or recon.shape[1] != win_T or recon.shape[2] != 32:
+            raise RuntimeError(f"Unexpected recon shape {recon.shape}, expected (B,{win_T},32)")
+
+        centers = recon[:, half, :]
+        pred_bits[idx[i0:i0 + centers.shape[0]]] = centers.astype(np.float32, copy=False)
+
+    if stride > 1:
+        last = pred_bits[idx[0]].copy()
+        idx_set = set(idx.tolist())
+        for t in range(pred_bits.shape[0]):
+            if t in idx_set:
+                last = pred_bits[t].copy()
+            else:
+                pred_bits[t] = last
+
+    return (pred_bits > 0.5).astype(np.float32)
+
+
+def _save_bitview_png(noisy_bits: np.ndarray, clean_bits: np.ndarray, pred_bits: np.ndarray, 
+                       out_png: str, title_suffix: str = "") -> None:
+    """Save 3-row bit visualization plot."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    def _prep(b):
+        b = np.asarray(b, dtype=np.float32)
+        return np.flipud(b.T)  # (32,T), bit 31 at top
+
+    A = _prep(noisy_bits)
+    B = _prep(clean_bits)
+    C = _prep(pred_bits)
+
+    fig, axes = plt.subplots(3, 1, figsize=(14, 8), dpi=150, constrained_layout=True)
+
+    axes[0].imshow(A, aspect="auto", interpolation="nearest", cmap="gray")
+    axes[0].set_title(f"Noisy (bit-view){title_suffix}")
+    axes[0].set_ylabel("bit (31..0)")
+
+    axes[1].imshow(B, aspect="auto", interpolation="nearest", cmap="gray")
+    axes[1].set_title(f"Clean/Target (bit-view){title_suffix}")
+    axes[1].set_ylabel("bit (31..0)")
+
+    axes[2].imshow(C, aspect="auto", interpolation="nearest", cmap="gray")
+    axes[2].set_title(f"Predicted (bit-view, center-stitch){title_suffix}")
+    axes[2].set_ylabel("bit (31..0)")
+    axes[2].set_xlabel("timestep")
+
+    ensure_dirs(os.path.dirname(out_png))
+    fig.savefig(out_png, bbox_inches='tight')
+    plt.close(fig)
+
+
+def _load_model_with_weights(run_dir: str) -> Tuple[Any, int]:
+    """Load trained model and return (model, window_size)."""
+    from models.vae_builder import build_vae
+    
+    eff_cfg_path = os.path.join(run_dir, "effective_config.json")
+    if not os.path.isfile(eff_cfg_path):
+        raise RuntimeError(f"Missing effective_config.json: {eff_cfg_path}")
+    
+    with open(eff_cfg_path, 'r') as f:
+        cfg = json.load(f)
+    
+    # Extract window size
+    input_shape = cfg.get("input_shape")
+    if input_shape and isinstance(input_shape, (list, tuple)) and len(input_shape) >= 1:
+        window_T = int(input_shape[0])
+    else:
+        print(f"[WARN] Could not find input_shape in config, defaulting to 33")
+        window_T = 33
+        cfg["input_shape"] = [33, 32]
+    
+    print(f"[MODEL] Building with window T={window_T}")
+    model = build_vae(cfg)
+    
+    # Initialize
+    dummy = np.zeros((1, window_T, 32), dtype=np.float32)
+    _ = model(dummy, training=True)
+    _ = model(dummy, training=False)
+    model.build(input_shape=(None, window_T, 32))
+    
+    # Load weights
+    weights_path = os.path.join(run_dir, "ckpt", "best.weights.h5")
+    if not os.path.isfile(weights_path):
+        # Fallback
+        ckpt_dir = os.path.join(run_dir, "ckpt")
+        if os.path.isdir(ckpt_dir):
+            candidates = [f for f in os.listdir(ckpt_dir) if f.endswith(".weights.h5")]
+            if candidates:
+                weights_path = os.path.join(ckpt_dir, sorted(candidates)[0])
+    
+    if not os.path.isfile(weights_path):
+        raise RuntimeError(f"Could not find weights in {run_dir}")
+    
+    print(f"[MODEL] Loading weights: {weights_path}")
+    model.load_weights(weights_path)
+    print(f"[MODEL] Loaded successfully!")
+    
+    return model, window_T
+
+
+def _generate_bit_plots_for_run(
+    run_dir: str,
+    ber_files: Dict[int, str],
+    batch_size: int = 32,
+    stride: int = 1,
+    max_rows: int = 600,
+) -> Dict[int, str]:
+    """
+    Generate bit plots for each BER using the trained model.
+    
+    Args:
+        run_dir: Directory containing the trained model
+        ber_files: Dict mapping BER -> NPZ file path
+        batch_size: Batch size for inference
+        stride: Stride for sliding window inference
+        max_rows: Max rows to process from each file
+    
+    Returns:
+        Dict mapping BER -> generated PNG path
+    """
+    print(f"\n[BITPLOTS] Generating for {run_dir}")
+    
+    try:
+        model, window_T = _load_model_with_weights(run_dir)
+    except Exception as e:
+        print(f"[ERROR] Failed to load model: {e}")
+        return {}
+    
+    plots_dir = os.path.join(run_dir, "bitplots")
+    ensure_dirs(plots_dir)
+    
+    generated = {}
+    
+    for ber, npz_path in sorted(ber_files.items()):
+        try:
+            print(f"[BITPLOTS] Processing BER{ber}: {os.path.basename(npz_path)}")
+            
+            # Read data
+            noisy_u32, clean_u32 = _read_npz_u32_pair(npz_path, max_rows=max_rows)
+            noisy_bits = _u32_to_bits_T32(noisy_u32)
+            clean_bits = _u32_to_bits_T32(clean_u32)
+            
+            # Predict
+            pred_bits = _predict_bits_center_stitch(
+                model, noisy_bits, 
+                win_T=window_T, 
+                batch_size=batch_size, 
+                stride=stride
+            )
+            
+            # Save plot
+            out_png = os.path.join(plots_dir, f"bitview_BER{ber}.png")
+            _save_bitview_png(
+                noisy_bits, clean_bits, pred_bits, 
+                out_png, 
+                title_suffix=f" - BER{ber}"
+            )
+            
+            print(f"[BITPLOTS] Saved: {out_png}")
+            generated[ber] = out_png
+            
+            # Also save NPZ with predictions
+            out_npz = os.path.join(plots_dir, f"pred_BER{ber}.npz")
+            pred_u32 = _pack_bits_T32_to_u32(pred_bits)
+            np.savez_compressed(
+                out_npz,
+                noisy_u32=noisy_u32,
+                clean_u32=clean_u32,
+                pred_u32=pred_u32,
+                noisy_bits=noisy_bits,
+                clean_bits=clean_bits,
+                pred_bits=pred_bits,
+            )
+            
+        except Exception as e:
+            print(f"[ERROR] Failed to generate plot for BER{ber}: {e}")
+            import traceback
+            traceback.print_exc()
+            continue
+    
+    return generated
+
+
+# ========================================================================
+# ORIGINAL EXP0 FUNCTIONS (preserved)
+# ========================================================================
 
 def _forced_dirs_abs_or_fallback(cfg: dict) -> Tuple[str, str]:
     forced_clean = os.path.abspath(os.path.join(REPO_ROOT, FORCED_CLEAN_DIR_REL))
@@ -238,6 +535,30 @@ def _build_fixed_eval_manifest(
     return rows
 
 
+def _select_one_file_per_ber_for_plots(eval_rows: List[Dict[str, str]], bers: List[int], seed: int) -> Dict[int, str]:
+    """
+    Select one NPZ file per BER for consistent plot generation across all variants.
+    
+    Returns:
+        Dict mapping BER -> noise_path (NPZ file)
+    """
+    rng = random.Random(int(seed))
+    
+    ber_files = {}
+    for ber in bers:
+        candidates = [r for r in eval_rows if int(r.get("ber", -1)) == ber and r.get("noise_path", "").endswith(".npz")]
+        if not candidates:
+            print(f"[WARN] No NPZ files found for BER{ber} in eval manifest")
+            continue
+        
+        # Use first one (or random if you prefer)
+        selected = candidates[0]
+        ber_files[ber] = selected["noise_path"]
+        print(f"[INFO] Selected for BER{ber} plots: {os.path.basename(selected['noise_path'])}")
+    
+    return ber_files
+
+
 def _metrics_from_eval_per_ber(eval_per_ber_csv: str) -> Dict[str, float]:
     out = {"rmse": np.nan, "rmse_trim5": np.nan, "rmse_q75": np.nan}
     if not os.path.isfile(eval_per_ber_csv):
@@ -383,11 +704,6 @@ def _make_ieee32_bitexp_weights(base: float, normalize: str = "mean1") -> List[f
 
 
 def _choose_es_monitor_for_loss_tag(loss_tag: str) -> str:
-    """
-    Match your runner logic:
-      - For MSE/RMSE family: monitor reconstruction loss.
-      - For BCE family: monitor total/val_loss (legacy naming).
-    """
     t = str(loss_tag).lower()
     if t in ("rmse", "mse"):
         return "val_reconstruction_loss"
@@ -463,7 +779,6 @@ def _build_override_dict(
     ov["train_curriculum"] = {"enabled": False, "per_epoch": False}
     ov["curriculum"] = {"enabled": False, "per_epoch": False}
 
-    # Training: HM supersedes RR, but keep RR block harmlessly present.
     tr: Dict[str, Any] = {
         "epochs": int(epochs),
         "balance_ber": (False if hard_mining_enabled else True),
@@ -488,9 +803,6 @@ def _build_override_dict(
         ov["max_train_windows"] = int(max_train_windows)
     ov["epochs"] = int(epochs)
 
-    # -----------------------------
-    # HARD MINING: FORCE SAFE TYPES (no None)
-    # -----------------------------
     if hard_mining_enabled:
         ov["hard_mining"] = {
             "enabled": True,
@@ -515,7 +827,6 @@ def _build_override_dict(
     _apply_exp1_style_eval_flags(ov, eval_n_per_ber=int(eval_n_per_ber))
     _apply_center_only_task_semantics(ov)
 
-    # Early stopping
     monitor = _choose_es_monitor_for_loss_tag(loss_tag=str(run_name).split("_", 2)[1] if "_" in run_name else "")
     ov["early_stop"] = {
         "enabled": bool(early_stop_enabled),
@@ -526,7 +837,6 @@ def _build_override_dict(
         "restore_best_weights": bool(early_stop_restore_best),
     }
 
-    # LR plateau (optional)
     ov["lr_plateau"] = {
         "enabled": bool(lr_plateau_enabled),
         "monitor": str(monitor),
@@ -741,9 +1051,7 @@ def main():
     ap.add_argument("--lr_plateau_factor", type=float, default=0.5)
     ap.add_argument("--lr_plateau_min_lr", type=float, default=1e-6)
 
-    # ----------------------------
-    # NEW: Hard Mining knobs (safe defaults)
-    # ----------------------------
+    # Hard Mining
     ap.add_argument("--hard_mining", action="store_true", help="Enable hard mining training mode.")
     ap.add_argument("--hm_k_candidates", type=int, default=128)
     ap.add_argument("--hm_n_selected", type=int, default=32)
@@ -754,6 +1062,12 @@ def main():
     ap.add_argument("--hm_ignore_top_frac", type=float, default=0.0)
     ap.add_argument("--hm_warmup_steps", type=int, default=0)
     ap.add_argument("--hm_turns_before_reload", type=int, default=1)
+
+    # Bit plots
+    ap.add_argument("--generate_plots", action="store_true", help="Generate bit plots after each run")
+    ap.add_argument("--plot_batch_size", type=int, default=32, help="Batch size for plot inference")
+    ap.add_argument("--plot_stride", type=int, default=1, help="Stride for plot inference")
+    ap.add_argument("--plot_max_rows", type=int, default=600, help="Max rows to process for plots")
 
     ap.add_argument("--clear_every_s", type=int, default=120)
     ap.add_argument("--tail_lines", type=int, default=80)
@@ -810,8 +1124,7 @@ def main():
     print(f"[INFO] Manifest clean_dir (pairing): {clean_dir_for_manifest}")
     print(f"[INFO] Hard-mining enabled: {hm_enabled}")
     print(f"[INFO] Round-robin enabled: {rr_enabled}")
-    if hm_enabled and rr_enabled:
-        print("[INFO] HM enabled -> RR disabled in exp0 (HM trainer supersedes RR).")
+    print(f"[INFO] Generate plots: {args.generate_plots}")
 
     if args.eval_manifest:
         eval_manifest_path = os.path.abspath(args.eval_manifest)
@@ -838,6 +1151,12 @@ def main():
         raise RuntimeError(f"Eval manifest is empty: {eval_manifest_path}")
 
     print(f"[INFO] Fixed eval manifest: {eval_manifest_path} (n={eval_n}, k_per_ber={args.eval_k_per_ber})")
+
+    # Select shared files for plotting
+    ber_files_for_plots = _select_one_file_per_ber_for_plots(eval_rows, bers, args.eval_seed)
+    
+    if args.generate_plots:
+        print(f"[INFO] Will generate plots for {len(ber_files_for_plots)} BERs using shared files")
 
     base_ieee_weights = {
         "sign": 6.0,
@@ -976,6 +1295,22 @@ def main():
                     tail_lines=int(args.tail_lines),
                 )
 
+            # Generate bit plots if requested
+            plot_paths = {}
+            if args.generate_plots and rc == 0 and ber_files_for_plots:
+                try:
+                    plot_paths = _generate_bit_plots_for_run(
+                        run_dir=out_dir_abs,
+                        ber_files=ber_files_for_plots,
+                        batch_size=args.plot_batch_size,
+                        stride=args.plot_stride,
+                        max_rows=args.plot_max_rows,
+                    )
+                except Exception as e:
+                    print(f"[ERROR] Plot generation failed: {e}")
+                    import traceback
+                    traceback.print_exc()
+
             active_type = _read_effective_recon_type(out_dir_abs)
             loss_tracking.setdefault(tag, []).append(active_type or "")
 
@@ -1019,6 +1354,8 @@ def main():
                 "rmse_is_finite": bool(np.isfinite(mets["rmse"])),
                 "out_dir": out_dir_abs,
                 "runner_log": os.path.join(out_dir_abs, "runner_stdout.log"),
+                "plots_generated": len(plot_paths) if plot_paths else 0,
+                "plot_bers": ",".join(str(b) for b in sorted(plot_paths.keys())) if plot_paths else "",
             }
 
             for k in ["ieee_weighted_scope", "ieee_field_weights", "ieee_bit_weights_32", "bit_exp_base", "bit_exp_normalize"]:
@@ -1056,6 +1393,9 @@ def main():
     print("\n[STATS] RMSE (grouped by loss_tag)")
     print(rmse_stats)
     print(f"[LOGGED] {stats_path}")
+    
+    if args.generate_plots:
+        print(f"\n[INFO] Bit plots saved in <run_dir>/bitplots/ for each variant")
 
 
 if __name__ == "__main__":

@@ -2,15 +2,34 @@
 """
 experiments/exp0.py
 ----------------------------------------------------------------------
-Experiment 0: Loss sweep runner (UPDATED for hard-mining + early stopping + bit plots)
+Experiment 0: Loss sweep runner
 
-DROP-IN (updated 2026-02-03)
+DROP-IN (updated 2026-02-05)
 ----------------------------------------------------------------------
 
-Enhancements:
-- Saves best model weights for each run
-- Generates bit-view plots (noisy, clean, predicted) for each BER
-- Uses shared eval files across all loss variants for fair comparison
+What this drop-in guarantees (NEW):
+1) ALWAYS uses STANDARD TRAINER (like exp_test_run.py)
+   - No round-robin, no hard-mining, regardless of CLI flags.
+   - Writes training.trainer="standard" and training.train_loop="standard".
+
+2) Model persistence (NEW):
+   - Relies on exp_runner checkpointing to produce ckpt/best.weights.h5
+   - Additionally exports a reloadable SavedModel per run:
+       <run_dir>/saved_model/
+     This is produced by:
+       - building model from effective_config.json
+       - loading best.weights.h5
+       - model.save(saved_model_dir)
+     Includes:
+       - saved_model_manifest.json
+       - reload check (loads back once)
+
+3) Bit plots (existing):
+   - Noisy / Clean / Predicted for one shared NPZ per BER (optional via --generate_plots)
+
+Notes:
+- Keeps your fixed eval manifest behavior for fair comparison across losses.
+- Uses current working directory for any temp output produced here (plots go under run_dir/bitplots).
 """
 
 from __future__ import annotations
@@ -100,41 +119,41 @@ def _extract_reconstruction_from_output(out: Any, win_T: int) -> np.ndarray:
     """Extract reconstruction tensor from model output."""
     if isinstance(out, np.ndarray):
         return out
-    
+
     if isinstance(out, dict):
-        for key in ['recon_x', 'reconstruction', 'decoded', 'output', 'x_recon']:
+        for key in ["recon_x", "reconstruction", "decoded", "output", "x_recon"]:
             if key in out:
                 return np.asarray(out[key])
-        
+
         for key, val in out.items():
             try:
                 arr = np.asarray(val)
                 if arr.ndim == 3 and arr.shape[1] == win_T and arr.shape[2] == 32:
                     return arr
-            except:
+            except Exception:
                 continue
-        
+
         raise ValueError(f"Could not find reconstruction in dict with keys: {list(out.keys())}")
-    
+
     if isinstance(out, (tuple, list)):
         if len(out) > 0:
             try:
                 arr = np.asarray(out[0])
                 if arr.ndim == 3:
                     return arr
-            except:
+            except Exception:
                 pass
-        
-        for i, elem in enumerate(out):
+
+        for elem in out:
             try:
                 arr = np.asarray(elem)
                 if arr.ndim == 3 and arr.shape[1] == win_T and arr.shape[2] == 32:
                     return arr
-            except:
+            except Exception:
                 continue
-        
+
         raise ValueError(f"Could not find reconstruction in tuple/list with {len(out)} elements")
-    
+
     raise ValueError(f"Unknown model output format: {type(out)}")
 
 
@@ -149,16 +168,16 @@ def _predict_bits_center_stitch(model, noisy_bits: np.ndarray, *, win_T: int, ba
 
     n = int(windows_s.shape[0])
     for i0 in range(0, n, int(batch_size)):
-        xb = windows_s[i0:i0 + int(batch_size)]
+        xb = windows_s[i0 : i0 + int(batch_size)]
         out = model(xb, training=False)
         recon = _extract_reconstruction_from_output(out, win_T)
         recon = np.asarray(recon)
-        
+
         if recon.ndim != 3 or recon.shape[1] != win_T or recon.shape[2] != 32:
             raise RuntimeError(f"Unexpected recon shape {recon.shape}, expected (B,{win_T},32)")
 
         centers = recon[:, half, :]
-        pred_bits[idx[i0:i0 + centers.shape[0]]] = centers.astype(np.float32, copy=False)
+        pred_bits[idx[i0 : i0 + centers.shape[0]]] = centers.astype(np.float32, copy=False)
 
     if stride > 1:
         last = pred_bits[idx[0]].copy()
@@ -172,88 +191,163 @@ def _predict_bits_center_stitch(model, noisy_bits: np.ndarray, *, win_T: int, ba
     return (pred_bits > 0.5).astype(np.float32)
 
 
-def _save_bitview_png(noisy_bits: np.ndarray, clean_bits: np.ndarray, pred_bits: np.ndarray, 
-                       out_png: str, title_suffix: str = "") -> None:
-    """Save 3-row bit visualization plot."""
+
+def _save_bitview_png(noisy_bits, clean_bits, pred_bits, out_png, title_suffix=""):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    import numpy as np
 
-    def _prep(b):
-        b = np.asarray(b, dtype=np.float32)
-        return np.flipud(b.T)  # (32,T), bit 31 at top
+    def _img_lsb_first(bits_T32: np.ndarray) -> np.ndarray:
+        # bits_T32 is (T,32) where col 0 is bit0 (LSB)
+        # We want rows as bit31..0 (top..bottom)
+        return bits_T32[:, ::-1].T  # (32,T)
 
-    A = _prep(noisy_bits)
-    B = _prep(clean_bits)
-    C = _prep(pred_bits)
+    def _img_msb_first(bits_T32: np.ndarray) -> np.ndarray:
+        # bits_T32 is (T,32) where col 0 is bit31 (MSB)
+        # We want rows as bit31..0 (top..bottom)
+        return bits_T32.T  # already MSB..LSB down rows after transpose
+
+    noisy_bits = np.asarray(noisy_bits, dtype=np.float32)
+    clean_bits = np.asarray(clean_bits, dtype=np.float32)
+    pred_bits  = np.asarray(pred_bits,  dtype=np.float32)
+
+    # Auto-detect whether pred bits are msb-first or lsb-first by comparing to noisy
+    d_lsb = float(np.mean(np.abs(noisy_bits - pred_bits)))
+    d_msb = float(np.mean(np.abs(noisy_bits[:, ::-1] - pred_bits)))
+    pred_is_msb_first = (d_msb < d_lsb)
+
+    A = _img_lsb_first(noisy_bits)
+    B = _img_lsb_first(clean_bits)
+    C = _img_msb_first(pred_bits) if pred_is_msb_first else _img_lsb_first(pred_bits)
 
     fig, axes = plt.subplots(3, 1, figsize=(14, 8), dpi=150, constrained_layout=True)
 
-    axes[0].imshow(A, aspect="auto", interpolation="nearest", cmap="gray")
-    axes[0].set_title(f"Noisy (bit-view){title_suffix}")
-    axes[0].set_ylabel("bit (31..0)")
+    for ax, img, title in [
+        (axes[0], A, f"Noisy (bit-view){title_suffix}"),
+        (axes[1], B, f"Clean/Target (bit-view){title_suffix}"),
+        (axes[2], C, f"Predicted (bit-view, center-stitch){title_suffix}"),
+    ]:
+        ax.imshow(img, aspect="auto", interpolation="nearest", cmap="viridis", vmin=0.0, vmax=1.0)
+        ax.set_title(title)
+        ax.set_ylabel("bit (31..0)")
 
-    axes[1].imshow(B, aspect="auto", interpolation="nearest", cmap="gray")
-    axes[1].set_title(f"Clean/Target (bit-view){title_suffix}")
-    axes[1].set_ylabel("bit (31..0)")
-
-    axes[2].imshow(C, aspect="auto", interpolation="nearest", cmap="gray")
-    axes[2].set_title(f"Predicted (bit-view, center-stitch){title_suffix}")
-    axes[2].set_ylabel("bit (31..0)")
     axes[2].set_xlabel("timestep")
 
     ensure_dirs(os.path.dirname(out_png))
-    fig.savefig(out_png, bbox_inches='tight')
+    fig.savefig(out_png, bbox_inches="tight")
     plt.close(fig)
 
 
-def _load_model_with_weights(run_dir: str) -> Tuple[Any, int]:
-    """Load trained model and return (model, window_size)."""
+# ========================================================================
+# MODEL LOAD + SAVE (NEW)
+# ========================================================================
+
+def _find_best_weights(run_dir: str) -> str:
+    p = os.path.join(run_dir, "ckpt", "best.weights.h5")
+    if os.path.isfile(p):
+        return p
+    ckpt_dir = os.path.join(run_dir, "ckpt")
+    if os.path.isdir(ckpt_dir):
+        cands = sorted([os.path.join(ckpt_dir, f) for f in os.listdir(ckpt_dir) if f.endswith(".weights.h5")])
+        if cands:
+            return cands[0]
+    raise RuntimeError(f"Could not find best weights under: {run_dir}/ckpt")
+
+
+def _extract_trained_window_size(cfg: Dict[str, Any]) -> int:
+    if "input_shape" in cfg and isinstance(cfg["input_shape"], (list, tuple)) and len(cfg["input_shape"]) >= 1:
+        return int(cfg["input_shape"][0])
+    if "model" in cfg and isinstance(cfg["model"], dict) and "input_shape" in cfg["model"]:
+        ish = cfg["model"]["input_shape"]
+        if isinstance(ish, (list, tuple)) and len(ish) >= 1:
+            return int(ish[0])
+    if "encoder" in cfg and isinstance(cfg["encoder"], dict) and "input_shape" in cfg["encoder"]:
+        ish = cfg["encoder"]["input_shape"]
+        if isinstance(ish, (list, tuple)) and len(ish) >= 1:
+            return int(ish[0])
+    return 33
+
+
+def _normalize_cfg_for_build(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(cfg)
+    if "input_shape" not in out or not isinstance(out.get("input_shape"), (list, tuple)) or len(out["input_shape"]) < 2:
+        T = _extract_trained_window_size(cfg)
+        out["input_shape"] = [int(T), 32]
+    if "model_type" not in out:
+        out["model_type"] = str(out.get("model", {}).get("type", out.get("model_type", "cnn")))
+    return out
+
+
+def _load_model_with_weights(run_dir: str) -> Tuple[Any, int, Dict[str, Any]]:
     from models.vae_builder import build_vae
-    
+
     eff_cfg_path = os.path.join(run_dir, "effective_config.json")
     if not os.path.isfile(eff_cfg_path):
         raise RuntimeError(f"Missing effective_config.json: {eff_cfg_path}")
-    
-    with open(eff_cfg_path, 'r') as f:
+
+    with open(eff_cfg_path, "r") as f:
         cfg = json.load(f)
-    
-    # Extract window size
-    input_shape = cfg.get("input_shape")
-    if input_shape and isinstance(input_shape, (list, tuple)) and len(input_shape) >= 1:
-        window_T = int(input_shape[0])
-    else:
-        print(f"[WARN] Could not find input_shape in config, defaulting to 33")
-        window_T = 33
-        cfg["input_shape"] = [33, 32]
-    
-    print(f"[MODEL] Building with window T={window_T}")
-    model = build_vae(cfg)
-    
-    # Initialize
+    cfg2 = _normalize_cfg_for_build(cfg)
+
+    window_T = int(cfg2["input_shape"][0])
+    model = build_vae(cfg2)
+
     dummy = np.zeros((1, window_T, 32), dtype=np.float32)
     _ = model(dummy, training=True)
     _ = model(dummy, training=False)
     model.build(input_shape=(None, window_T, 32))
-    
-    # Load weights
-    weights_path = os.path.join(run_dir, "ckpt", "best.weights.h5")
-    if not os.path.isfile(weights_path):
-        # Fallback
-        ckpt_dir = os.path.join(run_dir, "ckpt")
-        if os.path.isdir(ckpt_dir):
-            candidates = [f for f in os.listdir(ckpt_dir) if f.endswith(".weights.h5")]
-            if candidates:
-                weights_path = os.path.join(ckpt_dir, sorted(candidates)[0])
-    
-    if not os.path.isfile(weights_path):
-        raise RuntimeError(f"Could not find weights in {run_dir}")
-    
-    print(f"[MODEL] Loading weights: {weights_path}")
+
+    weights_path = _find_best_weights(run_dir)
     model.load_weights(weights_path)
-    print(f"[MODEL] Loaded successfully!")
-    
-    return model, window_T
+    return model, window_T, cfg2
+
+
+def _export_saved_model(run_dir: str) -> Optional[str]:
+    """
+    Export a reloadable SavedModel under <run_dir>/saved_model and verify reload once.
+    Returns saved_model_dir (string) on success; None on failure.
+    """
+    try:
+        import tensorflow as tf  # noqa: F401
+    except Exception:
+        print("[WARN] TensorFlow not importable here; skipping SavedModel export.")
+        return None
+
+    saved_dir = os.path.join(run_dir, "saved_model")
+    ensure_dirs(saved_dir)
+
+    model, window_T, cfg2 = _load_model_with_weights(run_dir)
+
+    # Export
+    try:
+        model.save(saved_dir, include_optimizer=False)
+    except TypeError:
+        # Older tf/keras may not accept include_optimizer
+        model.save(saved_dir)
+
+    # Write manifest
+    man = {
+        "saved_model_dir": saved_dir,
+        "weights_source": _find_best_weights(run_dir),
+        "window_T": int(window_T),
+        "input_shape": cfg2.get("input_shape"),
+        "effective_config": os.path.join(run_dir, "effective_config.json"),
+        "exported_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    with open(os.path.join(run_dir, "saved_model_manifest.json"), "w") as f:
+        json.dump(man, f, indent=2, sort_keys=True)
+
+    # Reload check (fail fast)
+    try:
+        import tensorflow as tf
+        _ = tf.keras.models.load_model(saved_dir)
+    except Exception as e:
+        print(f"[ERROR] SavedModel reload check FAILED: {e}")
+        return None
+
+    print(f"[MODEL] SavedModel exported + reload-verified: {saved_dir}")
+    return saved_dir
 
 
 def _generate_bit_plots_for_run(
@@ -263,61 +357,41 @@ def _generate_bit_plots_for_run(
     stride: int = 1,
     max_rows: int = 600,
 ) -> Dict[int, str]:
-    """
-    Generate bit plots for each BER using the trained model.
-    
-    Args:
-        run_dir: Directory containing the trained model
-        ber_files: Dict mapping BER -> NPZ file path
-        batch_size: Batch size for inference
-        stride: Stride for sliding window inference
-        max_rows: Max rows to process from each file
-    
-    Returns:
-        Dict mapping BER -> generated PNG path
-    """
+    """Generate bit plots for each BER using the trained model."""
     print(f"\n[BITPLOTS] Generating for {run_dir}")
-    
+
     try:
-        model, window_T = _load_model_with_weights(run_dir)
+        model, window_T, _cfg2 = _load_model_with_weights(run_dir)
     except Exception as e:
         print(f"[ERROR] Failed to load model: {e}")
         return {}
-    
+
     plots_dir = os.path.join(run_dir, "bitplots")
     ensure_dirs(plots_dir)
-    
-    generated = {}
-    
+
+    generated: Dict[int, str] = {}
+
     for ber, npz_path in sorted(ber_files.items()):
         try:
             print(f"[BITPLOTS] Processing BER{ber}: {os.path.basename(npz_path)}")
-            
-            # Read data
+
             noisy_u32, clean_u32 = _read_npz_u32_pair(npz_path, max_rows=max_rows)
             noisy_bits = _u32_to_bits_T32(noisy_u32)
             clean_bits = _u32_to_bits_T32(clean_u32)
-            
-            # Predict
+
             pred_bits = _predict_bits_center_stitch(
-                model, noisy_bits, 
-                win_T=window_T, 
-                batch_size=batch_size, 
-                stride=stride
+                model,
+                noisy_bits,
+                win_T=window_T,
+                batch_size=batch_size,
+                stride=stride,
             )
-            
-            # Save plot
+
             out_png = os.path.join(plots_dir, f"bitview_BER{ber}.png")
-            _save_bitview_png(
-                noisy_bits, clean_bits, pred_bits, 
-                out_png, 
-                title_suffix=f" - BER{ber}"
-            )
-            
+            _save_bitview_png(noisy_bits, clean_bits, pred_bits, out_png, title_suffix=f" - BER{ber}")
             print(f"[BITPLOTS] Saved: {out_png}")
             generated[ber] = out_png
-            
-            # Also save NPZ with predictions
+
             out_npz = os.path.join(plots_dir, f"pred_BER{ber}.npz")
             pred_u32 = _pack_bits_T32_to_u32(pred_bits)
             np.savez_compressed(
@@ -329,13 +403,13 @@ def _generate_bit_plots_for_run(
                 clean_bits=clean_bits,
                 pred_bits=pred_bits,
             )
-            
+
         except Exception as e:
             print(f"[ERROR] Failed to generate plot for BER{ber}: {e}")
             import traceback
             traceback.print_exc()
             continue
-    
+
     return generated
 
 
@@ -538,24 +612,20 @@ def _build_fixed_eval_manifest(
 def _select_one_file_per_ber_for_plots(eval_rows: List[Dict[str, str]], bers: List[int], seed: int) -> Dict[int, str]:
     """
     Select one NPZ file per BER for consistent plot generation across all variants.
-    
-    Returns:
-        Dict mapping BER -> noise_path (NPZ file)
+    Returns dict: BER -> noise_path (NPZ)
     """
     rng = random.Random(int(seed))
-    
-    ber_files = {}
+    _ = rng  # deterministic placeholder; selection is stable via first item
+
+    ber_files: Dict[int, str] = {}
     for ber in bers:
         candidates = [r for r in eval_rows if int(r.get("ber", -1)) == ber and r.get("noise_path", "").endswith(".npz")]
         if not candidates:
             print(f"[WARN] No NPZ files found for BER{ber} in eval manifest")
             continue
-        
-        # Use first one (or random if you prefer)
         selected = candidates[0]
         ber_files[ber] = selected["noise_path"]
         print(f"[INFO] Selected for BER{ber} plots: {os.path.basename(selected['noise_path'])}")
-    
     return ber_files
 
 
@@ -712,6 +782,29 @@ def _choose_es_monitor_for_loss_tag(loss_tag: str) -> str:
     return "val_loss"
 
 
+def _force_standard_trainer(ov: Dict[str, Any]) -> None:
+    """
+    NEW: Force the standard trainer (like exp_test_run).
+    This is the key change you requested.
+    """
+    ov.setdefault("training", {})
+
+    # Force trainer selection
+    ov["training"]["trainer"] = "standard"
+    ov["training"]["trainer_type"] = "standard"
+    ov["training"]["train_loop"] = "standard"
+    ov["training"]["mode"] = "standard"
+
+    # Force off alt modes
+    ov["training"].pop("round_robin", None)
+    ov["training"]["round_robin"] = {"enabled": False}
+
+    ov.pop("hard_mining", None)
+    ov["training"]["hard_mining"] = False
+    ov["training"]["hard_mining_enabled"] = False
+    ov["training"]["use_hard_mining"] = False
+
+
 def _build_override_dict(
     *,
     run_name: str,
@@ -729,17 +822,6 @@ def _build_override_dict(
     loss_cfg: dict,
     batch_size: Optional[int],
     max_train_windows: Optional[int],
-    round_robin_enabled: bool,
-    hard_mining_enabled: bool,
-    hm_k_candidates: int,
-    hm_n_selected: int,
-    hm_turns_per_epoch: int,
-    hm_hard_frac: float,
-    hm_score_loss: str,
-    hm_huber_delta: float,
-    hm_ignore_top_frac: float,
-    hm_warmup_steps: int,
-    hm_turns_before_reload: int,
     early_stop_enabled: bool,
     early_stop_patience: int,
     early_stop_min_delta: float,
@@ -781,15 +863,9 @@ def _build_override_dict(
 
     tr: Dict[str, Any] = {
         "epochs": int(epochs),
-        "balance_ber": (False if hard_mining_enabled else True),
+        "balance_ber": True,
         "train_bers": [int(b) for b in bers],
-        "mode": ("hard_mining" if hard_mining_enabled else ("round_robin" if round_robin_enabled else "standard")),
-        "round_robin": {
-            "enabled": bool(round_robin_enabled and (not hard_mining_enabled)),
-            "yield_named_inputs": True,
-            "input_name_x": "x_in",
-            "input_name_adj": "adj_in",
-        },
+        "mode": "standard",
     }
     if batch_size is not None:
         tr["batch_size"] = int(batch_size)
@@ -803,20 +879,6 @@ def _build_override_dict(
         ov["max_train_windows"] = int(max_train_windows)
     ov["epochs"] = int(epochs)
 
-    if hard_mining_enabled:
-        ov["hard_mining"] = {
-            "enabled": True,
-            "k_candidates": int(hm_k_candidates),
-            "n_selected": int(hm_n_selected),
-            "turns_per_epoch": int(hm_turns_per_epoch),
-            "hard_frac": float(hm_hard_frac),
-            "score_loss": str(hm_score_loss),
-            "huber_delta": float(hm_huber_delta),
-            "ignore_top_frac": float(hm_ignore_top_frac),
-            "warmup_steps": int(hm_warmup_steps),
-            "turns_before_reload": int(hm_turns_before_reload),
-        }
-
     ov["epoch_ber_sequence"] = _make_balanced_ber_sequence(bers, epochs, seed)
 
     ov["eval_manifest"] = str(eval_manifest_path)
@@ -827,7 +889,9 @@ def _build_override_dict(
     _apply_exp1_style_eval_flags(ov, eval_n_per_ber=int(eval_n_per_ber))
     _apply_center_only_task_semantics(ov)
 
+    # Early stop / LR plateau monitor selection
     monitor = _choose_es_monitor_for_loss_tag(loss_tag=str(run_name).split("_", 2)[1] if "_" in run_name else "")
+
     ov["early_stop"] = {
         "enabled": bool(early_stop_enabled),
         "monitor": str(monitor),
@@ -845,6 +909,9 @@ def _build_override_dict(
         "factor": float(lr_plateau_factor),
         "min_lr": float(lr_plateau_min_lr),
     }
+
+    # NEW: force standard trainer always
+    _force_standard_trainer(ov)
 
     return ov
 
@@ -870,20 +937,14 @@ def _run_one_with_exp_runner(
     max_train_windows: Optional[int],
     eval_n_per_ber: int,
     early_stop_monitor: str,
-    hard_mining_enabled: bool,
-    hm_k_candidates: int,
-    hm_n_selected: int,
-    hm_turns_per_epoch: int,
-    hm_hard_frac: float,
-    hm_score_loss: str,
-    hm_huber_delta: float,
-    hm_ignore_top_frac: float,
-    hm_warmup_steps: int,
-    hm_turns_before_reload: int,
     clear_every_s: int = 120,
     tail_lines: int = 80,
     extra_env: Optional[Dict[str, str]] = None,
 ) -> int:
+    """
+    NOTE: We intentionally do NOT pass --hard_mining or any rr flags here.
+    The override forces standard trainer.
+    """
     cmd = [
         sys.executable,
         "-u",
@@ -906,29 +967,6 @@ def _run_one_with_exp_runner(
         cmd += ["--batch_size", str(int(batch_size))]
     if max_train_windows is not None:
         cmd += ["--max_train_windows", str(int(max_train_windows))]
-
-    if hard_mining_enabled:
-        cmd += [
-            "--hard_mining",
-            "--hm_k_candidates",
-            str(int(hm_k_candidates)),
-            "--hm_n_selected",
-            str(int(hm_n_selected)),
-            "--hm_turns_per_epoch",
-            str(int(hm_turns_per_epoch)),
-            "--hm_hard_frac",
-            str(float(hm_hard_frac)),
-            "--hm_score_loss",
-            str(hm_score_loss),
-            "--hm_huber_delta",
-            str(float(hm_huber_delta)),
-            "--hm_ignore_top_frac",
-            str(float(hm_ignore_top_frac)),
-            "--hm_warmup_steps",
-            str(int(hm_warmup_steps)),
-            "--hm_turns_before_reload",
-            str(int(hm_turns_before_reload)),
-        ]
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
@@ -1023,8 +1061,6 @@ def main():
     ap.add_argument("--batch_size", type=int, default=None)
     ap.add_argument("--max_train_windows", type=int, default=None)
 
-    ap.add_argument("--no_round_robin", action="store_true")
-
     ap.add_argument("--bers", type=str, default="10,20,30,40")
     ap.add_argument("--ber_limit", type=int, default=40)
 
@@ -1033,7 +1069,6 @@ def main():
     ap.add_argument("--eval_seed", type=int, default=2026)
     ap.add_argument("--regen_eval_manifest", action="store_true")
     ap.add_argument("--eval_manifest_strict_k", action="store_true")
-
     ap.add_argument("--eval_n_per_ber", type=int, default=100)
 
     ap.add_argument("--bit_exp_base", type=float, default=1.10)
@@ -1051,32 +1086,21 @@ def main():
     ap.add_argument("--lr_plateau_factor", type=float, default=0.5)
     ap.add_argument("--lr_plateau_min_lr", type=float, default=1e-6)
 
-    # Hard Mining
-    ap.add_argument("--hard_mining", action="store_true", help="Enable hard mining training mode.")
-    ap.add_argument("--hm_k_candidates", type=int, default=128)
-    ap.add_argument("--hm_n_selected", type=int, default=32)
-    ap.add_argument("--hm_turns_per_epoch", type=int, default=8)
-    ap.add_argument("--hm_hard_frac", type=float, default=0.25)
-    ap.add_argument("--hm_score_loss", type=str, default="huber", choices=["huber", "mse", "rmse"])
-    ap.add_argument("--hm_huber_delta", type=float, default=1.0)
-    ap.add_argument("--hm_ignore_top_frac", type=float, default=0.0)
-    ap.add_argument("--hm_warmup_steps", type=int, default=0)
-    ap.add_argument("--hm_turns_before_reload", type=int, default=1)
-
     # Bit plots
     ap.add_argument("--generate_plots", action="store_true", help="Generate bit plots after each run")
     ap.add_argument("--plot_batch_size", type=int, default=32, help="Batch size for plot inference")
     ap.add_argument("--plot_stride", type=int, default=1, help="Stride for plot inference")
     ap.add_argument("--plot_max_rows", type=int, default=600, help="Max rows to process for plots")
 
+    # NEW: SavedModel export
+    ap.add_argument("--save_models", action="store_true", help="Export reloadable SavedModel for each run")
+    ap.add_argument("--skip_reload_check", action="store_true", help="Skip SavedModel reload check (faster)")
+
     ap.add_argument("--clear_every_s", type=int, default=120)
     ap.add_argument("--tail_lines", type=int, default=80)
 
     ap.add_argument("--dry_run", action="store_true")
     args = ap.parse_args()
-
-    rr_enabled = (not bool(args.no_round_robin)) and (not bool(args.hard_mining))
-    hm_enabled = bool(args.hard_mining)
 
     cfg_path = os.path.abspath(args.config)
     runner_py = os.path.abspath(args.runner)
@@ -1122,9 +1146,9 @@ def main():
     print(f"[INFO] FORCED clean_dir (dataset root): {clean_dir_dataset_root_abs}")
     print(f"[INFO] FORCED noise_dir: {noise_dir_abs}")
     print(f"[INFO] Manifest clean_dir (pairing): {clean_dir_for_manifest}")
-    print(f"[INFO] Hard-mining enabled: {hm_enabled}")
-    print(f"[INFO] Round-robin enabled: {rr_enabled}")
+    print(f"[INFO] TRAINER FORCED: standard")
     print(f"[INFO] Generate plots: {args.generate_plots}")
+    print(f"[INFO] Save models: {args.save_models}")
 
     if args.eval_manifest:
         eval_manifest_path = os.path.abspath(args.eval_manifest)
@@ -1152,9 +1176,7 @@ def main():
 
     print(f"[INFO] Fixed eval manifest: {eval_manifest_path} (n={eval_n}, k_per_ber={args.eval_k_per_ber})")
 
-    # Select shared files for plotting
     ber_files_for_plots = _select_one_file_per_ber_for_plots(eval_rows, bers, args.eval_seed)
-    
     if args.generate_plots:
         print(f"[INFO] Will generate plots for {len(ber_files_for_plots)} BERs using shared files")
 
@@ -1222,17 +1244,6 @@ def main():
                 loss_cfg=loss_cfg,
                 batch_size=int(default_batch_size) if default_batch_size is not None else None,
                 max_train_windows=int(default_max_train_windows) if default_max_train_windows is not None else None,
-                round_robin_enabled=bool(rr_enabled),
-                hard_mining_enabled=hm_enabled,
-                hm_k_candidates=int(args.hm_k_candidates),
-                hm_n_selected=int(args.hm_n_selected),
-                hm_turns_per_epoch=int(args.hm_turns_per_epoch),
-                hm_hard_frac=float(args.hm_hard_frac),
-                hm_score_loss=str(args.hm_score_loss),
-                hm_huber_delta=float(args.hm_huber_delta),
-                hm_ignore_top_frac=float(args.hm_ignore_top_frac),
-                hm_warmup_steps=int(args.hm_warmup_steps),
-                hm_turns_before_reload=int(args.hm_turns_before_reload),
                 early_stop_enabled=bool(args.early_stop),
                 early_stop_patience=int(args.early_stop_patience),
                 early_stop_min_delta=float(args.early_stop_min_delta),
@@ -1252,14 +1263,7 @@ def main():
             print(f"[INFO] out_dir={out_dir_abs}")
             print(f"[INFO] max_epochs={args.epochs} ber_limit={args.ber_limit} eval_n_per_ber={args.eval_n_per_ber}")
             print(f"[INFO] training.batch_size={default_batch_size} training.max_train_windows={default_max_train_windows}")
-            print(f"[INFO] hard_mining_enabled={hm_enabled}")
-            if hm_enabled:
-                print(
-                    f"[INFO] hm: K={args.hm_k_candidates} N={args.hm_n_selected} turns_per_epoch={args.hm_turns_per_epoch} "
-                    f"hard_frac={args.hm_hard_frac} score_loss={args.hm_score_loss} warmup_steps={args.hm_warmup_steps} "
-                    f"turns_before_reload={args.hm_turns_before_reload}"
-                )
-            print(f"[INFO] round_robin_enabled={rr_enabled}")
+            print(f"[INFO] TRAINER FORCED: standard")
             print(f"[INFO] early_stop={bool(args.early_stop)} monitor={monitor} patience={args.early_stop_patience}")
             print(f"[INFO] lr_plateau={bool(args.lr_plateau)}")
             print(f"[INFO] loss_cfg={loss_cfg}")
@@ -1281,19 +1285,43 @@ def main():
                     max_train_windows=int(default_max_train_windows) if default_max_train_windows is not None else None,
                     eval_n_per_ber=int(args.eval_n_per_ber),
                     early_stop_monitor=str(monitor),
-                    hard_mining_enabled=hm_enabled,
-                    hm_k_candidates=int(args.hm_k_candidates),
-                    hm_n_selected=int(args.hm_n_selected),
-                    hm_turns_per_epoch=int(args.hm_turns_per_epoch),
-                    hm_hard_frac=float(args.hm_hard_frac),
-                    hm_score_loss=str(args.hm_score_loss),
-                    hm_huber_delta=float(args.hm_huber_delta),
-                    hm_ignore_top_frac=float(args.hm_ignore_top_frac),
-                    hm_warmup_steps=int(args.hm_warmup_steps),
-                    hm_turns_before_reload=int(args.hm_turns_before_reload),
                     clear_every_s=int(args.clear_every_s),
                     tail_lines=int(args.tail_lines),
                 )
+
+            # Export reloadable SavedModel (NEW)
+            saved_model_dir = ""
+            if (not args.dry_run) and rc == 0 and bool(args.save_models):
+                try:
+                    # If you truly want to skip reload test for speed, we still export
+                    if bool(args.skip_reload_check):
+                        # Export without reload test by calling save directly
+                        _m, _T, cfg2 = _load_model_with_weights(out_dir_abs)
+                        saved_dir = os.path.join(out_dir_abs, "saved_model")
+                        ensure_dirs(saved_dir)
+                        try:
+                            _m.save(saved_dir, include_optimizer=False)
+                        except TypeError:
+                            _m.save(saved_dir)
+                        man = {
+                            "saved_model_dir": saved_dir,
+                            "weights_source": _find_best_weights(out_dir_abs),
+                            "window_T": int(_T),
+                            "input_shape": cfg2.get("input_shape"),
+                            "effective_config": os.path.join(out_dir_abs, "effective_config.json"),
+                            "exported_at": datetime.now().isoformat(timespec="seconds"),
+                            "reload_check": False,
+                        }
+                        with open(os.path.join(out_dir_abs, "saved_model_manifest.json"), "w") as f:
+                            json.dump(man, f, indent=2, sort_keys=True)
+                        saved_model_dir = saved_dir
+                        print(f"[MODEL] SavedModel exported (reload check skipped): {saved_dir}")
+                    else:
+                        saved_model_dir = _export_saved_model(out_dir_abs) or ""
+                except Exception as e:
+                    print(f"[ERROR] SavedModel export failed: {e}")
+                    import traceback
+                    traceback.print_exc()
 
             # Generate bit plots if requested
             plot_paths = {}
@@ -1330,17 +1358,7 @@ def main():
                 "eval_manifest": os.path.abspath(eval_manifest_path),
                 "eval_n_files_manifest": eval_n,
                 "eval_n_per_ber": int(args.eval_n_per_ber),
-                "hard_mining_enabled": hm_enabled,
-                "hm_k_candidates": int(args.hm_k_candidates),
-                "hm_n_selected": int(args.hm_n_selected),
-                "hm_turns_per_epoch": int(args.hm_turns_per_epoch),
-                "hm_hard_frac": float(args.hm_hard_frac),
-                "hm_score_loss": str(args.hm_score_loss),
-                "hm_huber_delta": float(args.hm_huber_delta),
-                "hm_ignore_top_frac": float(args.hm_ignore_top_frac),
-                "hm_warmup_steps": int(args.hm_warmup_steps),
-                "hm_turns_before_reload": int(args.hm_turns_before_reload),
-                "round_robin_enabled": bool(rr_enabled),
+                "trainer_forced": "standard",
                 "training_batch_size": int(default_batch_size) if default_batch_size is not None else np.nan,
                 "training_max_train_windows": int(default_max_train_windows) if default_max_train_windows is not None else np.nan,
                 "early_stop_enabled": bool(args.early_stop),
@@ -1356,6 +1374,7 @@ def main():
                 "runner_log": os.path.join(out_dir_abs, "runner_stdout.log"),
                 "plots_generated": len(plot_paths) if plot_paths else 0,
                 "plot_bers": ",".join(str(b) for b in sorted(plot_paths.keys())) if plot_paths else "",
+                "saved_model_dir": saved_model_dir,
             }
 
             for k in ["ieee_weighted_scope", "ieee_field_weights", "ieee_bit_weights_32", "bit_exp_base", "bit_exp_normalize"]:
@@ -1365,7 +1384,6 @@ def main():
             rows.append(row)
             pd.DataFrame([row]).to_csv(os.path.join(out_dir_abs, "exp0_eval.csv"), index=False)
 
-    # Aggregate logs
     df = pd.DataFrame(rows)
     for c in ("rmse_single", "rmse_trim5_single", "rmse_q75_single"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
@@ -1393,9 +1411,11 @@ def main():
     print("\n[STATS] RMSE (grouped by loss_tag)")
     print(rmse_stats)
     print(f"[LOGGED] {stats_path}")
-    
+
     if args.generate_plots:
         print(f"\n[INFO] Bit plots saved in <run_dir>/bitplots/ for each variant")
+    if args.save_models:
+        print(f"[INFO] SavedModels saved in <run_dir>/saved_model/ for each variant")
 
 
 if __name__ == "__main__":

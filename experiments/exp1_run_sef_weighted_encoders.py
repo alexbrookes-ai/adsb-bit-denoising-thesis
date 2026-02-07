@@ -4,50 +4,16 @@ experiments/exp1_run_sef_weighted_encoders.py
 ----------------------------------------------------------------------
 Exp1 (SEF-only): Edge-weighted SEF GNN encoder sweep (exp_runner.py wrapper)
 
-Sweeps FOUR variants (AoA stage only):
-  1) base_sef                : edge_weighting.mode = "none"
-  2) sef_scalar_weighted     : edge_weighting.mode = "scalar_softmax"
-  3) sef_vector_weighted     : edge_weighting.mode = "vector_sigmoid"
-  4) sef_vector_weighted_attn: edge_weighting.mode = "vector_sigmoid" + encoder.readout="attn"
+UPDATED (2026-02-06):
+1) ALWAYS uses STANDARD TRAINER
+2) ALWAYS forces RMSE reconstruction loss
+3) Adds ATTN-style runs (base + *_attn when present)
+4) NEW: Auto-generate "example bit plots" per run (PNG) and print their paths
+   - Searches <out_dir> for likely eval bit artifacts (*.npz)
+   - Plots any arrays with shape (T,32) or (N,T,32) or (T,*) where *==32
+   - Saves into: <out_dir>/tmp_bit_plots/
+   - Enabled by default; disable with --no_bit_plots
 
-This wrapper:
-- ALWAYS uses experiments/exp_runner.py (subprocess per run).
-- Round-robin training is DEFAULT ON (disable with --no_round_robin).
-- Forces ABSOLUTE data dirs and runner cwd=REPO_ROOT.
-- Forces output under <out_root>/<run_name>.
-- Forces RMSE reconstruction loss everywhere:
-    loss.recon_type = "rmse"
-- Forces evaluation metric to RMSE everywhere (stratified per BER).
-- Avoids terminal overflow:
-    streams runner stdout/stderr to <out_dir>/runner_stdout.log
-    prints an optional TTY dashboard periodically.
-- Supports early stopping (off by default for backwards compatibility).
-
-NOTE:
-- This sweep assumes your SEF config uses gnn_wording.mode="sign_exp_frac_padded".
-  This wrapper also forces that setting to avoid accidental drift.
-- Edge-weighting requires models/gnn_blocks.py to include EdgeWeighting + message override logic.
-
-Example (smoke):
-  rm -rf results/exp1_sef_wt_smoke && \
-  TF_XLA_FLAGS="--tf_xla_auto_jit=0" TF_ENABLE_XLA=0 \
-  python3 experiments/exp1_run_sef_weighted_encoders.py \
-    --out_root results/exp1_sef_wt_smoke \
-    --noise_dir data/Train_Validation \
-    --clean_dir data/datasets/lla_u32_v1 \
-    --epochs 1 --batch_size 32 --max_train_windows 64 \
-    --eval_n_per_ber 2 --repeats 1 --gpus 0 --clean_results --refresh_s 5
-
-Example (early stopping on):
-  rm -rf results/exp1_sef_wt_es && \
-  TF_XLA_FLAGS="--tf_xla_auto_jit=0" TF_ENABLE_XLA=0 \
-  python3 experiments/exp1_run_sef_weighted_encoders.py \
-    --out_root results/exp1_sef_wt_es \
-    --noise_dir data/Train_Validation \
-    --clean_dir data/datasets/lla_u32_v1 \
-    --epochs 5000 --early_stop --early_patience 20 --early_min_delta 1e-4 \
-    --batch_size 32 --max_train_windows 256 \
-    --eval_n_per_ber 20 --repeats 5 --gpus 0 --clean_results
 ----------------------------------------------------------------------
 """
 
@@ -83,15 +49,25 @@ try:
 except Exception:
     pd = None
 
+# Matplotlib (headless)
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except Exception as e:
+    raise RuntimeError("matplotlib is required for example bit plots") from e
+
 # Reuse stable YAML helpers from exp1_run.py (do not run exp1_run.py itself)
-from experiments.exp1_run import load_yaml, ensure_dirs
+from experiments.exp1_run import load_yaml, ensure_dirs  # type: ignore
 
 CFG_DIR_DEFAULT = os.path.join(EXP_DIR, "configs")
 
-# Base SEF config used for all four variants
+# Base SEF configs (attn is optional; wrapper auto-detects if file exists)
 BASE_SEF_CONFIG = "exp1_gnn_sef_base.yaml"
+BASE_SEF_ATTN_CONFIG = "exp1_gnn_sef_base_attn.yaml"
 
-FORCED_CLEAN_DIR_REL = os.path.join("data", "datasets", "lla_u32_v1")
+# Current dataset layout
+FORCED_CLEAN_DIR_REL = os.path.join("data", "Clean")
 FORCED_NOISE_DIR_REL = os.path.join("data", "Train_Validation")
 
 
@@ -167,33 +143,6 @@ def _to_int(x: Any, default: int = 0) -> int:
         return default
 
 
-def _canonical_clean_dir(clean_dir: str) -> str:
-    """
-    Allow clean_dir to be dataset root or clean_csv.
-    If dataset root is provided and clean_csv exists, use it for pairing.
-    """
-    if not clean_dir:
-        return clean_dir
-    cd = os.path.abspath(clean_dir)
-    try:
-        if os.path.isdir(cd) and os.path.basename(os.path.normpath(cd)) == "lla_u32_v1":
-            maybe = os.path.join(cd, "clean_csv")
-            if os.path.isdir(maybe):
-                return maybe
-    except Exception:
-        pass
-    return cd
-
-
-def _dataset_root_from_clean_dir(clean_dir: str) -> str:
-    if not clean_dir:
-        return clean_dir
-    cd = os.path.abspath(clean_dir)
-    if os.path.basename(os.path.normpath(cd)) == "clean_csv":
-        return os.path.abspath(os.path.join(cd, ".."))
-    return cd
-
-
 def _forced_dirs_abs_or_fallback() -> Tuple[str, str]:
     forced_clean = os.path.abspath(os.path.join(REPO_ROOT, FORCED_CLEAN_DIR_REL))
     forced_noise = os.path.abspath(os.path.join(REPO_ROOT, FORCED_NOISE_DIR_REL))
@@ -259,6 +208,33 @@ def _apply_rmse_eval_flags(ov: Dict[str, Any], eval_n_per_ber: int) -> None:
     ov["eval_mode"] = "rmse"
     ov["metric_mode"] = "rmse"
     ov["force_rmse"] = True
+
+
+def _force_standard_trainer(ov: Dict[str, Any]) -> None:
+    """
+    ALWAYS standard trainer, NO RR, NO HM (all known mirrors).
+    """
+    ov.setdefault("training", {})
+
+    # Trainer selection
+    ov["training"]["trainer"] = "standard"
+    ov["training"]["trainer_type"] = "standard"
+    ov["training"]["train_loop"] = "standard"
+    ov["training"]["mode"] = "standard"
+
+    # Disable RR (all known mirrors)
+    ov["training"]["round_robin"] = {"enabled": False}
+    ov["training"].pop("round_robin_enabled", None)
+    ov.pop("round_robin", None)
+    ov.pop("train_curriculum", None)
+    ov.pop("curriculum", None)
+
+    # Disable HM (known mirrors)
+    ov.pop("hard_mining", None)
+    ov["training"]["hard_mining"] = False
+    ov["training"]["hard_mining_enabled"] = False
+    ov["training"]["use_hard_mining"] = False
+    ov["training"]["hm_enabled"] = False
 
 
 def _parse_eval_per_ber_rmse(eval_per_ber_csv: str) -> Tuple[List[Dict[str, Any]], float]:
@@ -363,12 +339,170 @@ def _read_effective_config_field(out_dir: str, path: List[str]) -> Any:
         return None
 
 
+# ----------------------------------------------------------------------
+# Bit plot helpers (NEW)
+# ----------------------------------------------------------------------
+def _is_bit_tensor(arr: np.ndarray) -> bool:
+    if not isinstance(arr, np.ndarray):
+        return False
+    if arr.ndim == 2 and arr.shape[1] == 32:
+        return True
+    if arr.ndim == 3 and arr.shape[-1] == 32:
+        return True
+    return False
+
+
+def _as_Tx32(arr: np.ndarray) -> Optional[np.ndarray]:
+    """
+    Accepts:
+      (T,32) -> (T,32)
+      (N,T,32) -> first sample => (T,32)
+      (T,N,32) -> first node? not supported here
+    """
+    if not isinstance(arr, np.ndarray):
+        return None
+    if arr.ndim == 2 and arr.shape[1] == 32:
+        return arr
+    if arr.ndim == 3 and arr.shape[-1] == 32:
+        # assume (N,T,32)
+        return arr[0]
+    return None
+
+
+def _save_bitview_png(*, tx32: np.ndarray, out_png: str, title: str) -> None:
+    """
+    Bit-view:
+      x-axis: time (T)
+      y-axis: bits (31 at top -> 0 at bottom)
+    """
+    ensure_dirs(os.path.dirname(out_png))
+
+    # Convert to (bits, time) and flip rows so bit 31 is at top.
+    img = tx32.T  # (32,T)
+    img = img[::-1, :]  # bit 31 at top
+
+    plt.figure(figsize=(12, 4))
+    plt.imshow(img, aspect="auto", interpolation="nearest")
+    plt.title(title)
+    plt.xlabel("time")
+    plt.ylabel("bit (31→0)")
+    plt.tight_layout()
+    plt.savefig(out_png, dpi=150)
+    plt.close()
+
+
+def _pick_npz_candidates(out_dir: str) -> List[str]:
+    """
+    Prefer likely eval artifacts first.
+    """
+    names = []
+    try:
+        for fn in os.listdir(out_dir):
+            if fn.endswith(".npz"):
+                names.append(fn)
+    except Exception:
+        return []
+
+    # rank
+    def _rank(fn: str) -> int:
+        f = fn.lower()
+        if "eval_bits" in f:
+            return 0
+        if "eval" in f and "bit" in f:
+            return 1
+        if "bits" in f:
+            return 2
+        return 9
+
+    names = sorted(names, key=_rank)
+    return [os.path.join(out_dir, n) for n in names]
+
+
+def _make_example_bit_plots(out_dir: str, *, max_npz: int = 2, max_arrays: int = 6) -> List[str]:
+    """
+    Generates a few PNGs under <out_dir>/tmp_bit_plots and returns created paths.
+    """
+    created: List[str] = []
+    cand = _pick_npz_candidates(out_dir)
+    if not cand:
+        return created
+
+    plot_dir = os.path.join(out_dir, "tmp_bit_plots")
+    ensure_dirs(plot_dir)
+
+    used_npz = 0
+    used_arrays = 0
+
+    for npz_path in cand:
+        if used_npz >= int(max_npz) or used_arrays >= int(max_arrays):
+            break
+        try:
+            data = np.load(npz_path, allow_pickle=False)
+        except Exception:
+            continue
+
+        keys = list(data.keys())
+        if not keys:
+            continue
+
+        # prioritize nice keys
+        def _k_rank(k: str) -> int:
+            kk = k.lower()
+            if "noisy" in kk:
+                return 0
+            if "clean" in kk or "target" in kk:
+                return 1
+            if "pred" in kk:
+                return 2
+            if "prob" in kk or "p_" in kk:
+                return 3
+            return 9
+
+        keys = sorted(keys, key=_k_rank)
+
+        any_plotted = False
+        for k in keys:
+            if used_arrays >= int(max_arrays):
+                break
+            try:
+                arr = data[k]
+            except Exception:
+                continue
+            if not isinstance(arr, np.ndarray):
+                continue
+            tx32 = _as_Tx32(arr)
+            if tx32 is None:
+                continue
+
+            # Make file name stable and short
+            base = os.path.basename(npz_path).replace(".npz", "")
+            safe_k = "".join([c if (c.isalnum() or c in ("_", "-")) else "_" for c in str(k)])[:60]
+            out_png = os.path.join(plot_dir, f"{base}__{safe_k}.png")
+
+            title = f"{os.path.basename(npz_path)} :: {k}  (T={tx32.shape[0]})"
+            try:
+                _save_bitview_png(tx32=tx32, out_png=out_png, title=title)
+                created.append(out_png)
+                used_arrays += 1
+                any_plotted = True
+            except Exception:
+                continue
+
+        if any_plotted:
+            used_npz += 1
+
+    return created
+
+
+# ----------------------------------------------------------------------
+# Override builder
+# ----------------------------------------------------------------------
 def _build_override_dict(
     *,
     run_name: str,
     out_root_abs: str,
     out_dir_abs: str,
-    clean_dir_abs_dataset_root: str,
+    clean_dir_abs: str,
     noise_dir_abs: str,
     seed: int,
     epochs: int,
@@ -376,7 +510,6 @@ def _build_override_dict(
     max_train_windows: Optional[int],
     bers: List[int],
     eval_n_per_ber: int,
-    rr_enabled: bool,
     early_stop_enabled: bool,
     early_monitor: str,
     early_mode: str,
@@ -393,56 +526,43 @@ def _build_override_dict(
     ov["seed"] = int(seed)
 
     # ---------------- Loss: FORCE RMSE everywhere ----------------
-    ov["loss"] = {"recon_type": "rmse"}
+    ov["loss"] = {
+        "recon_type": "rmse",
+        "loss_type": "rmse",
+        "name": "rmse",
+        "metric": "rmse",
+        "objective": "rmse",
+    }
+    ov["recon_type"] = "rmse"
+    ov["loss_type"] = "rmse"
 
     # ---------------- Paths: FORCE absolute dirs + output locations ----------------
     ov["paths"] = {
         "out_root": str(out_root_abs),
         "output_dir": str(out_dir_abs),
-        "clean_dir": str(clean_dir_abs_dataset_root),
+        "clean_dir": str(clean_dir_abs),
         "noise_dir": str(noise_dir_abs),
     }
-
-    # top-level mirrors
     ov["output_dir"] = str(out_dir_abs)
-    ov["clean_dir"] = str(clean_dir_abs_dataset_root)
+    ov["clean_dir"] = str(clean_dir_abs)
     ov["noise_dir"] = str(noise_dir_abs)
     ov["train_noise_dir"] = str(noise_dir_abs)
 
-    ov["data"] = {"clean_dir": str(clean_dir_abs_dataset_root), "noise_dir": str(noise_dir_abs), "train_noise_dir": str(noise_dir_abs)}
+    ov["data"] = {
+        "clean_dir": str(clean_dir_abs),
+        "noise_dir": str(noise_dir_abs),
+        "train_noise_dir": str(noise_dir_abs),
+    }
 
-    # ---------------- Disable curriculum / LR plateau ----------------
-    ov["train_curriculum"] = {"enabled": False, "per_epoch": False}
-    ov["curriculum"] = {"enabled": False, "per_epoch": False}
+    # ---------------- Disable LR plateau ----------------
     ov["lr_plateau"] = {"enabled": False}
-
-    # ---------------- Early stopping (default OFF) ----------------
-    if not bool(early_stop_enabled):
-        ov["early_stop"] = {"enabled": False}
-    else:
-        ov["early_stop"] = {
-            "enabled": True,
-            "monitor": str(early_monitor),
-            "mode": str(early_mode),
-            "patience": int(early_patience),
-            "min_delta": float(early_min_delta),
-            "restore_best_weights": bool(early_restore_best),
-            "start_epoch": int(early_start_epoch),
-        }
 
     # ---------------- Training controls ----------------
     tr: Dict[str, Any] = {
         "epochs": int(epochs),
         "batch_size": int(batch_size),
         "train_bers": [int(b) for b in bers],
-        "mode": "round_robin" if rr_enabled else "standard",
-        "round_robin": {
-            "enabled": bool(rr_enabled),
-            "yield_named_inputs": True,
-            "input_name_x": "x_in",
-            "input_name_adj": "adj_in",
-        },
-        "balance_ber": False if rr_enabled else True,
+        "balance_ber": True,
     }
     if max_train_windows is not None:
         tr["max_train_windows"] = int(max_train_windows)
@@ -476,11 +596,30 @@ def _build_override_dict(
 
         if bool(use_attn_readout):
             ov["encoder"]["readout"] = "attn"
-            # Keep defaults unless overridden by YAML:
             ov["encoder"].setdefault("readout_attn", {})
             if isinstance(ov["encoder"]["readout_attn"], dict):
                 ov["encoder"]["readout_attn"].setdefault("attn_dim", 64)
                 ov["encoder"]["readout_attn"].setdefault("dropout", 0.0)
+
+    # ---------------- Early stopping ----------------
+    if not bool(early_stop_enabled):
+        ov["early_stop"] = {"enabled": False}
+    else:
+        monitor = str(early_monitor).strip()
+        if monitor == "val_loss":
+            monitor = "val_reconstruction_loss"
+        ov["early_stop"] = {
+            "enabled": True,
+            "monitor": monitor,
+            "mode": str(early_mode),
+            "patience": int(early_patience),
+            "min_delta": float(early_min_delta),
+            "restore_best_weights": bool(early_restore_best),
+            "start_epoch": int(early_start_epoch),
+        }
+
+    # ---------------- Force STANDARD TRAINER (critical requirement) ----------------
+    _force_standard_trainer(ov)
 
     return ov
 
@@ -530,8 +669,6 @@ def _spawn_job(
     batch_size: int,
     max_train_windows: Optional[int],
     eval_n_per_ber: int,
-    rr_enabled: bool,
-    early_stop_enabled: bool,
 ) -> ActiveJob:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
@@ -559,16 +696,8 @@ def _spawn_job(
         str(int(batch_size)),
     ]
 
-    # Backward-compatible default: force ES off unless explicitly enabled
-    if not bool(early_stop_enabled):
-        cmd += ["--no_early_stop"]
-
     if max_train_windows is not None:
         cmd += ["--max_train_windows", str(int(max_train_windows))]
-
-    # RR: default ON
-    if rr_enabled:
-        cmd += ["--round_robin"]
 
     p = subprocess.Popen(
         cmd,
@@ -585,7 +714,7 @@ def _spawn_job(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Exp1 SEF edge-weighted encoder sweep (FORCED exp_runner.py, RR default).")
+    ap = argparse.ArgumentParser(description="Exp1 SEF edge-weighted encoder sweep (FORCED exp_runner.py).")
 
     ap.add_argument("--configs_dir", default=CFG_DIR_DEFAULT, help="Configs directory (default: experiments/configs)")
     ap.add_argument("--runner", default=os.path.join("experiments", "exp_runner.py"), help="Path to exp_runner.py")
@@ -595,7 +724,7 @@ def main() -> None:
 
     # Data dirs
     ap.add_argument("--noise_dir", default=None, help="Noise dir (e.g., data/Train_Validation)")
-    ap.add_argument("--clean_dir", default=None, help="Clean dataset root OR clean_csv (e.g., data/datasets/lla_u32_v1)")
+    ap.add_argument("--clean_dir", default=None, help="Clean dir root (e.g., data/Clean)")
 
     # Training params
     ap.add_argument("--epochs", type=int, default=30)
@@ -606,16 +735,13 @@ def main() -> None:
     ap.add_argument("--eval_n_per_ber", type=int, default=100)
     ap.add_argument("--train_bers", type=str, default="10,20,30,40")
 
-    # RR default ON
-    ap.add_argument("--no_round_robin", action="store_true", help="Disable round-robin training (default: ON).")
-
     # Repeats / seed base
     ap.add_argument("--repeats", type=int, default=1)
     ap.add_argument("--seed_base", type=int, default=1337)
 
     # Early stopping (default OFF)
     ap.add_argument("--early_stop", action="store_true", help="Enable early stopping (default: OFF).")
-    ap.add_argument("--early_monitor", type=str, default="val_loss", help="EarlyStopping monitor (default: val_loss).")
+    ap.add_argument("--early_monitor", type=str, default="val_reconstruction_loss", help="EarlyStopping monitor.")
     ap.add_argument("--early_mode", type=str, default="min", choices=["min", "max", "auto"])
     ap.add_argument("--early_patience", type=int, default=20)
     ap.add_argument("--early_min_delta", type=float, default=1e-4)
@@ -625,12 +751,20 @@ def main() -> None:
     rb.add_argument("--no_early_restore_best", action="store_true", help="Do not restore best weights.")
     ap.add_argument("--early_start_epoch", type=int, default=0)
 
+    # Bit plots (NEW) - ON by default
+    ap.add_argument("--no_bit_plots", action="store_true", help="Disable example bit plot generation.")
+    ap.add_argument("--bit_plots_max_npz", type=int, default=2, help="Max NPZ files to scan for bit arrays per run.")
+    ap.add_argument("--bit_plots_max_arrays", type=int, default=6, help="Max arrays to plot per run.")
+
     # Multi-GPU scheduling
     ap.add_argument("--gpus", type=str, default="0", help="Comma-separated GPU ids (as seen by nvidia-smi).")
     ap.add_argument("--refresh_s", type=int, default=120, help="TTY dashboard refresh seconds.")
     ap.add_argument("--tail_lines", type=int, default=40, help="Tail lines shown per running job.")
     ap.add_argument("--dry_run", action="store_true", help="Write overrides + print plan, but do not execute.")
     ap.add_argument("--clean_results", action="store_true", help="rm -rf <out_root>/<run_name> before running jobs.")
+
+    # Optional: skip attn config if present (default: include if exists)
+    ap.add_argument("--no_attn_configs", action="store_true", help="Do not include *_attn base config even if present.")
 
     args = ap.parse_args()
 
@@ -643,31 +777,16 @@ def main() -> None:
     if not os.path.isfile(runner_py):
         raise FileNotFoundError(f"--runner not found: {runner_py}")
 
-    base_yaml = os.path.join(configs_dir, "base.yaml")
-    if not os.path.isfile(base_yaml):
-        raise FileNotFoundError(f"base.yaml not found in configs_dir: {base_yaml}")
-
     ensure_dirs(out_root_abs)
 
     bers = [int(x.strip()) for x in str(args.train_bers).split(",") if x.strip()]
     if not bers:
         raise ValueError(f"Invalid --train_bers: {args.train_bers}")
 
-    rr_enabled = not bool(args.no_round_robin)
-
-    # Data dirs: force ABSOLUTE, prefer CLI; else forced fallback
+    # Data dirs: prefer CLI; else forced fallback
     fallback_clean, fallback_noise = _forced_dirs_abs_or_fallback()
     noise_dir_abs = os.path.abspath(args.noise_dir) if args.noise_dir else os.path.abspath(fallback_noise)
     clean_dir_abs = os.path.abspath(args.clean_dir) if args.clean_dir else os.path.abspath(fallback_clean)
-
-    clean_dir_for_pairing = _canonical_clean_dir(clean_dir_abs)
-    clean_dir_dataset_root_abs = _dataset_root_from_clean_dir(clean_dir_abs)
-
-    if not os.path.isdir(noise_dir_abs) or not os.path.isdir(clean_dir_for_pairing):
-        print("[WARN] You did not pass --noise_dir and/or --clean_dir, or they don't exist.")
-        print(f"       noise_dir_abs={noise_dir_abs} exists={os.path.isdir(noise_dir_abs)}")
-        print(f"       clean_dir_abs={clean_dir_abs} exists={os.path.isdir(clean_dir_abs)}")
-        print(f"       clean_dir_for_pairing={clean_dir_for_pairing} exists={os.path.isdir(clean_dir_for_pairing)}")
 
     # Early stopping effective params
     early_stop_enabled = bool(args.early_stop)
@@ -677,73 +796,81 @@ def main() -> None:
         if bool(args.early_restore_best):
             early_restore_best = True
 
-    # Base SEF config path
+    # Config list (base + optional attn)
+    cfgs: List[Tuple[str, str]] = []
     base_sef_cfg_path = os.path.join(configs_dir, BASE_SEF_CONFIG)
     if not os.path.isfile(base_sef_cfg_path):
         raise FileNotFoundError(f"Missing base SEF config: {base_sef_cfg_path}")
+    cfgs.append((BASE_SEF_CONFIG, base_sef_cfg_path))
+
+    if not bool(args.no_attn_configs):
+        attn_path = os.path.join(configs_dir, BASE_SEF_ATTN_CONFIG)
+        if os.path.isfile(attn_path):
+            cfgs.append((BASE_SEF_ATTN_CONFIG, attn_path))
 
     # ------------------------------------------------------------------
     # Plan jobs
     # ------------------------------------------------------------------
     jobs: List[Job] = []
-    for v in SEF_VARIANTS:
-        for rep in range(max(1, int(args.repeats))):
-            seed = int(args.seed_base) + int(rep)
+    for cfg_name, cfg_path in cfgs:
+        cfg_tag = cfg_name.replace(".yaml", "")
+        for v in SEF_VARIANTS:
+            for rep in range(max(1, int(args.repeats))):
+                seed = int(args.seed_base) + int(rep)
 
-            run_name = f"{v.tag}_rep{rep}" if int(args.repeats) > 1 else v.tag
-            if str(args.run_prefix).strip():
-                run_name = f"{str(args.run_prefix).strip()}_{run_name}"
+                run_name = f"{cfg_tag}__{v.tag}_rep{rep}" if int(args.repeats) > 1 else f"{cfg_tag}__{v.tag}"
+                if str(args.run_prefix).strip():
+                    run_name = f"{str(args.run_prefix).strip()}_{run_name}"
 
-            out_dir = os.path.abspath(os.path.join(out_root_abs, run_name))
+                out_dir = os.path.abspath(os.path.join(out_root_abs, run_name))
 
-            if bool(args.clean_results) and os.path.isdir(out_dir):
-                print(f"[CLEAN] rm -rf {out_dir}")
-                try:
-                    subprocess.run(["rm", "-rf", out_dir], check=False)
-                except Exception:
-                    pass
+                if bool(args.clean_results) and os.path.isdir(out_dir):
+                    print(f"[CLEAN] rm -rf {out_dir}")
+                    try:
+                        subprocess.run(["rm", "-rf", out_dir], check=False)
+                    except Exception:
+                        pass
 
-            ensure_dirs(out_dir)
+                ensure_dirs(out_dir)
 
-            ov = _build_override_dict(
-                run_name=run_name,
-                out_root_abs=out_root_abs,
-                out_dir_abs=out_dir,
-                clean_dir_abs_dataset_root=clean_dir_dataset_root_abs,
-                noise_dir_abs=noise_dir_abs,
-                seed=seed,
-                epochs=int(args.epochs),
-                batch_size=int(args.batch_size),
-                max_train_windows=int(args.max_train_windows) if args.max_train_windows is not None else None,
-                bers=bers,
-                eval_n_per_ber=int(args.eval_n_per_ber),
-                rr_enabled=bool(rr_enabled),
-                early_stop_enabled=bool(early_stop_enabled),
-                early_monitor=str(args.early_monitor),
-                early_mode=str(args.early_mode),
-                early_patience=int(args.early_patience),
-                early_min_delta=float(args.early_min_delta),
-                early_restore_best=bool(early_restore_best),
-                early_start_epoch=int(args.early_start_epoch),
-                edge_mode=v.edge_mode,
-                use_attn_readout=bool(v.use_attn_readout),
-            )
-
-            override_path = os.path.join(out_dir, "config_override.json")
-            with open(override_path, "w", encoding="utf-8") as f:
-                json.dump(ov, f, indent=2, sort_keys=True)
-
-            jobs.append(
-                Job(
+                ov = _build_override_dict(
                     run_name=run_name,
-                    config_name=BASE_SEF_CONFIG,
-                    config_path=base_sef_cfg_path,
-                    out_dir=out_dir,
-                    override_path=override_path,
+                    out_root_abs=out_root_abs,
+                    out_dir_abs=out_dir,
+                    clean_dir_abs=clean_dir_abs,
+                    noise_dir_abs=noise_dir_abs,
                     seed=seed,
-                    variant_tag=v.tag,
+                    epochs=int(args.epochs),
+                    batch_size=int(args.batch_size),
+                    max_train_windows=int(args.max_train_windows) if args.max_train_windows is not None else None,
+                    bers=bers,
+                    eval_n_per_ber=int(args.eval_n_per_ber),
+                    early_stop_enabled=bool(early_stop_enabled),
+                    early_monitor=str(args.early_monitor),
+                    early_mode=str(args.early_mode),
+                    early_patience=int(args.early_patience),
+                    early_min_delta=float(args.early_min_delta),
+                    early_restore_best=bool(early_restore_best),
+                    early_start_epoch=int(args.early_start_epoch),
+                    edge_mode=v.edge_mode,
+                    use_attn_readout=bool(v.use_attn_readout),
                 )
-            )
+
+                override_path = os.path.join(out_dir, "config_override.json")
+                with open(override_path, "w", encoding="utf-8") as f:
+                    json.dump(ov, f, indent=2, sort_keys=True)
+
+                jobs.append(
+                    Job(
+                        run_name=run_name,
+                        config_name=cfg_name,
+                        config_path=cfg_path,
+                        out_dir=out_dir,
+                        override_path=override_path,
+                        seed=seed,
+                        variant_tag=v.tag,
+                    )
+                )
 
     total_jobs = len(jobs)
     if total_jobs == 0:
@@ -754,17 +881,21 @@ def main() -> None:
     if not gpu_ids:
         gpu_ids = ["0"]
 
+    bit_plots_enabled = not bool(args.no_bit_plots)
+
     # ------------------------------------------------------------------
     # Print plan summary
     # ------------------------------------------------------------------
     print("=" * 90)
-    print("SEF EDGE-WEIGHTED ENCODER SWEEP (FORCED exp_runner.py + RR default + PER-BER EVAL)")
+    print("SEF EDGE-WEIGHTED ENCODER SWEEP (FORCED: STANDARD trainer + RMSE)")
     print("=" * 90)
     print(f"Runner: {runner_py}")
-    print(f"Base config: {base_sef_cfg_path}")
+    print("Configs:")
+    for cn, cp in cfgs:
+        print(f"  - {cn}  ({cp})")
     print("Variants:")
     for v in SEF_VARIANTS:
-        print(f"  - {v.tag:>24}  edge_mode={v.edge_mode:<14}  attn_readout={int(bool(v.use_attn_readout))}")
+        print(f"  - {v.tag:>24}  edge_mode={v.edge_mode:<14}  readout_attn={int(bool(v.use_attn_readout))}")
     print()
     print(f"Epoch cap: {int(args.epochs)} | Batch: {int(args.batch_size)} | Max windows: {int(args.max_train_windows)}")
     print(f"Eval n/BER: {int(args.eval_n_per_ber)} | train_bers={bers}")
@@ -772,11 +903,13 @@ def main() -> None:
     print()
     print(f"out_root: {out_root_abs}")
     print(f"FORCED noise_dir: {noise_dir_abs}")
-    print(f"FORCED clean_dir (dataset root): {clean_dir_dataset_root_abs}")
-    print(f"FORCED clean_dir (pairing):      {clean_dir_for_pairing}")
+    print(f"FORCED clean_dir: {clean_dir_abs}")
     print()
-    print(f"RR default: {'ON' if rr_enabled else 'OFF'}")
-    print("Loss: rmse")
+    print("TRAINER: standard (forced; RR+HM disabled)")
+    print("LOSS: rmse (forced)")
+    print(f"Example bit plots: {'ON' if bit_plots_enabled else 'OFF'}")
+    if bit_plots_enabled:
+        print(f"  bit_plots_max_npz={int(args.bit_plots_max_npz)} bit_plots_max_arrays={int(args.bit_plots_max_arrays)}")
     if early_stop_enabled:
         print("Early stopping: ON")
         print(
@@ -785,7 +918,7 @@ def main() -> None:
             f"restore_best={int(bool(early_restore_best))} start_epoch={int(args.early_start_epoch)}"
         )
     else:
-        print("Early stopping: OFF (passes --no_early_stop)")
+        print("Early stopping: OFF")
     print()
     print(f"GPUs: {gpu_ids} (parallel slots={len(gpu_ids)})")
     print(f"Total runs planned: {total_jobs}")
@@ -795,7 +928,7 @@ def main() -> None:
     if bool(args.dry_run):
         print("[DRY RUN] Overrides written. Jobs planned:")
         for j in jobs:
-            print(f"  - {j.run_name:>28}  variant={j.variant_tag:<24} seed={j.seed:<6}")
+            print(f"  - {j.run_name:>40}  cfg={j.config_name:<26} variant={j.variant_tag:<24} seed={j.seed:<6}")
         return
 
     # ------------------------------------------------------------------
@@ -869,10 +1002,24 @@ def main() -> None:
 
         active_recon = _read_effective_config_field(job.out_dir, ["loss", "recon_type"])
         active_eval_mode = _read_effective_config_field(job.out_dir, ["evaluation", "eval_mode"])
+        active_trainer = _read_effective_config_field(job.out_dir, ["training", "trainer"])
         active_rr = _read_effective_config_field(job.out_dir, ["training", "round_robin", "enabled"])
-        active_es = _read_effective_config_field(job.out_dir, ["early_stop", "enabled"])
+        active_hm = _read_effective_config_field(job.out_dir, ["training", "hard_mining"])
+
         active_edge_mode = _read_effective_config_field(job.out_dir, ["encoder", "edge_weighting", "mode"])
         active_readout = _read_effective_config_field(job.out_dir, ["encoder", "readout"])
+
+        # NEW: example bit plots
+        bit_pngs: List[str] = []
+        if bit_plots_enabled and rc == 0:
+            try:
+                bit_pngs = _make_example_bit_plots(
+                    job.out_dir,
+                    max_npz=int(args.bit_plots_max_npz),
+                    max_arrays=int(args.bit_plots_max_arrays),
+                )
+            except Exception:
+                bit_pngs = []
 
         mrow: Dict[str, Any] = {
             "timestamp": _now_iso(),
@@ -889,14 +1036,14 @@ def main() -> None:
             "active_recon_type": str(active_recon or ""),
             "requested_eval_mode": "rmse",
             "active_eval_mode": str(active_eval_mode or ""),
-            "requested_round_robin": bool(rr_enabled),
-            "active_round_robin": bool(active_rr) if active_rr is not None else "",
-            "requested_early_stop": bool(early_stop_enabled),
-            "active_early_stop": bool(active_es) if active_es is not None else "",
-            "requested_edge_mode": "",  # filled from override file already
+            "trainer_forced": "standard",
+            "active_trainer": str(active_trainer or ""),
+            "active_round_robin": ("" if active_rr is None else str(bool(active_rr))),
+            "active_hard_mining": ("" if active_hm is None else str(bool(active_hm))),
             "active_edge_mode": str(active_edge_mode or ""),
             "active_readout": str(active_readout or ""),
             "overall_rmse_mean_across_bers": float(overall_rmse) if math.isfinite(overall_rmse) else float("nan"),
+            "example_bit_plots": ";".join(bit_pngs),
         }
         mrow["status"] = "ok" if (rc == 0 and ber_rows) else ("run_failed" if rc != 0 else "missing_eval")
         run_manifest.append(mrow)
@@ -920,6 +1067,15 @@ def main() -> None:
 
         completed += 1
 
+        # Print the example bit plots right when the run ends (what you asked for)
+        if bit_plots_enabled and rc == 0:
+            if bit_pngs:
+                print(f"[BITPLOTS] {job.run_name}:")
+                for p in bit_pngs[:10]:
+                    print(f"  {p}")
+            else:
+                print(f"[BITPLOTS] {job.run_name}: no (T,32) arrays found in out_dir npz artifacts")
+
     while pending or active:
         for gid in gpu_ids:
             if gid in active:
@@ -936,8 +1092,6 @@ def main() -> None:
                 batch_size=int(args.batch_size),
                 max_train_windows=int(args.max_train_windows) if args.max_train_windows is not None else None,
                 eval_n_per_ber=int(args.eval_n_per_ber),
-                rr_enabled=bool(rr_enabled),
-                early_stop_enabled=bool(early_stop_enabled),
             )
             active[gid] = aj
 
@@ -1004,7 +1158,7 @@ def main() -> None:
             with open(per_ber_csv, "w", newline="", encoding="utf-8") as f:
                 w = csv.DictWriter(f, fieldnames=keys)
                 w.writeheader()
-                for r in sorted(per_ber_rows_all, key=lambda x: (x["variant"], x["run_name"], x["ber"])):
+                for r in sorted(per_ber_rows_all, key=lambda x: (x["config"], x["variant"], x["run_name"], x["ber"])):
                     w.writerow(r)
     except Exception as e:
         print(f"[WARN] Failed writing {per_ber_csv}: {e}")
@@ -1014,7 +1168,7 @@ def main() -> None:
             mf = pd.DataFrame(run_manifest)
             if "overall_rmse_mean_across_bers" in mf.columns:
                 mf["overall_rmse_mean_across_bers"] = pd.to_numeric(mf["overall_rmse_mean_across_bers"], errors="coerce")
-                og = mf.groupby(["variant"], dropna=False)["overall_rmse_mean_across_bers"].agg(
+                og = mf.groupby(["config", "variant"], dropna=False)["overall_rmse_mean_across_bers"].agg(
                     n="count", mean="mean", std="std", min="min", max="max"
                 ).reset_index()
                 og.to_csv(overall_csv, index=False)
@@ -1035,26 +1189,30 @@ def main() -> None:
     print()
 
     ok_loss = 0
+    ok_tr = 0
+    ok_rr_off = 0
+    ok_hm_off = 0
     ok_eval = 0
-    ok_rr = 0
-    ok_es = 0
     for r in run_manifest:
         if str(r.get("active_recon_type", "")).strip().lower() == "rmse":
             ok_loss += 1
+        if str(r.get("active_trainer", "")).strip().lower() == "standard":
+            ok_tr += 1
+        if str(r.get("active_round_robin", "")).strip().lower() in ("false", "0", ""):
+            ok_rr_off += 1
+        if str(r.get("active_hard_mining", "")).strip().lower() in ("false", "0", ""):
+            ok_hm_off += 1
         if str(r.get("active_eval_mode", "")).strip().lower() == "rmse":
             ok_eval += 1
-        if bool(r.get("active_round_robin", False)) is True:
-            ok_rr += 1
-        if bool(r.get("requested_early_stop", False)) == bool(r.get("active_early_stop", False)):
-            ok_es += 1
 
     print("=" * 90)
     print("=== Verification (via effective_config.json) ===")
     print("=" * 90)
     print(f"✓ loss.recon_type == rmse          : {ok_loss}/{len(run_manifest)} runs")
+    print(f"✓ trainer == standard             : {ok_tr}/{len(run_manifest)} runs")
+    print(f"✓ round_robin disabled            : {ok_rr_off}/{len(run_manifest)} runs")
+    print(f"✓ hard_mining disabled            : {ok_hm_off}/{len(run_manifest)} runs")
     print(f"✓ eval_mode indicates rmse         : {ok_eval}/{len(run_manifest)} runs")
-    print(f"✓ round_robin enabled              : {ok_rr}/{len(run_manifest)} runs")
-    print(f"✓ early_stop matches request       : {ok_es}/{len(run_manifest)} runs")
     print("=" * 90)
 
 

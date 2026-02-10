@@ -216,6 +216,55 @@ def _activation_layer(act: str, name: str):
     return layers.LeakyReLU(alpha=0.2, name=name)
 
 
+# -----------------------------------------------------------------------------
+# Relative-time encoding (NEW)
+# -----------------------------------------------------------------------------
+def _append_rel_time_encoding(node_feats_btnf, adj_btnn, *, node_emb_dim: int, cfg: Dict[str, Any], name_prefix: str):
+    """
+    Optionally append a relative-time feature to node features and project back to node_emb_dim.
+
+    node_feats_btnf: (B, T-1, N, F)
+    adj_btnn:        (B, T-1, N, N)
+
+    Config (all optional):
+      encoder.time_encoding.mode: "none" | "scalar"
+      encoder.time_encoding.project_back: bool (default True)
+    """
+    te_cfg = _get_nested(cfg, "encoder.time_encoding", {}) or {}
+    mode = str(te_cfg.get("mode", "none")).lower().strip()
+    if mode in ("", "none", "off", "false", "0"):
+        return node_feats_btnf
+
+    if mode != "scalar":
+        raise ValueError(f"{name_prefix}: encoder.time_encoding.mode '{mode}' not supported (use 'scalar' or 'none').")
+
+    B = ops.shape(adj_btnn)[0]
+    Tm1 = ops.shape(adj_btnn)[1]          # T-1
+    N = ops.shape(adj_btnn)[-1]
+
+    # Relative time in [0,1], stable at small T.
+    t = ops.cast(ops.arange(Tm1), "float32")  # (Tm1,)
+    denom = ops.cast(ops.maximum(Tm1 - 1, 1), "float32")
+    rt = t / denom  # (Tm1,)
+
+    # Broadcast to (B, Tm1, N, 1)
+    rt = ops.reshape(rt, (1, Tm1, 1, 1))
+    rt = ops.tile(rt, (B, 1, N, 1))
+
+    h = layers.Concatenate(axis=-1, name=f"{name_prefix}_time_concat")([node_feats_btnf, rt])
+
+    project_back = bool(te_cfg.get("project_back", True))
+    if project_back:
+        h = layers.Dense(int(node_emb_dim), activation=None, name=f"{name_prefix}_time_proj")(h)
+        act_name = _get_nested(cfg, "encoder.gnn_activation", "leaky_relu")
+        h = _activation_layer(act_name, name=f"{name_prefix}_time_act")(h)
+        use_ln = bool(_get_nested(cfg, "encoder.gnn_layer_norm", True))
+        if use_ln:
+            h = layers.LayerNormalization(epsilon=1e-5, name=f"{name_prefix}_time_ln")(h)
+
+    return h
+
+
 def bits_to_word_nodes(bits_bt32, mode: str = "four_8bit_words", bit_order: str = "msb_first"):
     """
     Convert per-timestep 32-bit tensor into word-nodes.
@@ -244,7 +293,6 @@ def bits_to_word_nodes(bits_bt32, mode: str = "four_8bit_words", bit_order: str 
         sign = x[..., 0:1]  # (B,T,1) in {0,1}
         ones8 = ops.ones_like(x[..., 0:8])  # (B,T,8)
         sign8 = ones8 * sign  # sign=1 -> all ones, sign=0 -> all zeros
-
 
         exp8 = x[..., 1:9]
 
@@ -389,6 +437,15 @@ def build_gnn_branch(
             node_feats = layers.Add(name=f"{name_prefix}_x_plus_id")([node_feats, id_emb])
 
         node_feats = _activation_layer(act_name, name=f"{name_prefix}_x_act")(node_feats)
+
+    # ---- Optional relative-time encoding (NEW; default OFF) ----
+    node_feats = _append_rel_time_encoding(
+        node_feats,
+        A,
+        node_emb_dim=node_emb_dim,
+        cfg=cfg,
+        name_prefix=name_prefix,
+    )
 
     # ---- One-step message passing using inter-layer adjacency ----
     # A is edges i(t-1) -> j(t) with shape (B,T-1,N,N).

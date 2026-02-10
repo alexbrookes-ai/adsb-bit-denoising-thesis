@@ -1,0 +1,94 @@
+# exp1_gnn_temporal32_base.yaml
+# --------------------------------------------------------------------
+# Base config for Temporal32 encoder experiments.
+
+seed: 1337
+
+# Make identity explicit (stops "unknown" in logs)
+model_type: vae
+
+paths:
+  noise_dir: data/Train_Validation
+  clean_dir: data/Clean
+  out_root: results/exp1_temporal32_gnn
+
+data:
+  train_bers: [10, 20, 30, 40]
+  eval_bers:  [10, 20, 30, 40]
+
+  # Center-only semantics (wrapper also forces these)
+  target_mode: center
+  predict_center: true
+  predict_window: false
+
+# --------------------------------------------------------------------
+# Model wiring
+# --------------------------------------------------------------------
+encoder:
+  # Provide both (some codepaths use type, others use name)
+  type: temporal_gnn_bit32
+  name: temporal_gnn_bit32
+
+  hidden: 128
+  dropout: 0.0
+
+  temporal_graph:
+    enabled: true
+    topology: chain
+    dilations: [1, 2, 4, 8]
+    window_radius: 128
+    rel_time_encoding:
+      enabled: true
+      mode: rel_dt
+      dim: 16
+      dropout: 0.0
+
+  edge_weighting:
+    mode: vector_sigmoid
+    hidden: 64
+    dropout: 0.0
+
+  readout: mean
+
+decoder:
+  type: mlp
+  name: mlp
+  hidden: [256, 256]
+  dropout: 0.0
+
+loss:
+  recon_type: rmse
+
+training:
+  trainer: standard
+  trainer_type: standard
+  train_loop: standard
+  mode: standard
+
+  epochs: 30
+  batch_size: 32
+
+  # IMPORTANT: make callbacks monitor unambiguous (prevents val_total_loss fallback)
+  monitor: val_reconstruction_loss
+
+  # Explicitly off (wrapper forces off too)
+  round_robin:
+    enabled: false
+  hard_mining: false
+  hard_mining_enabled: false
+  use_hard_mining: false
+
+# Keep early stop config present even if wrapper overrides it
+early_stop:
+  enabled: true
+  monitor: val_reconstruction_loss
+  mode: min
+  patience: 10
+  min_delta: 0.0
+  restore_best_weights: true
+
+evaluation:
+  use_stratified: true
+  n_per_ber: 100
+  eval_mode: rmse
+  metric_mode: rmse

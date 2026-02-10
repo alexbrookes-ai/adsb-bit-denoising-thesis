@@ -790,7 +790,21 @@ def main():
 
     _debug_print_identity(config, out_dir)
     _print_training_mode_summary(config)
-    print(f"[RUNNER] callbacks monitor metric: {_resolve_monitor_metric(config)}")
+    # ------------------------------------------------------------------
+    # Callbacks monitor: resolve ONCE, print it, and persist into config
+    # so CallbackFactory sees the same truth.
+    # ------------------------------------------------------------------
+    _cb_monitor = _resolve_monitor_metric(config)
+    print(f"[RUNNER] callbacks monitor metric: {_cb_monitor}")
+
+    # Persist into config for builders/callbacks.py (single source of truth)
+    if isinstance(config, dict):
+        tr = config.get("training")
+        if not isinstance(tr, dict):
+            tr = {}
+            config["training"] = tr
+        tr["monitor"] = _cb_monitor
+
 
     # 5) Discover and prepare data
     file_discovery = FileDiscovery(

@@ -2,55 +2,76 @@
 """
 experiments/builders/callbacks.py
 ----------------------------------------------------------------------
+
 Training callbacks. (DROP-IN)
 
 Fixes:
-- Monitor the correct validation metric produced by your VAE training loop.
-  Your logs show: val_total_loss / val_reconstruction_loss / val_kl_loss
-  (NOT val_loss), so callbacks were silently no-op'ing.
-
-Behavior:
-- Default monitor: val_total_loss (mode="min")
-- Fallback: val_reconstruction_loss, then val_kl_loss, then val_loss
-- Still weights-only checkpoints to avoid "unbuilt model" save issues.
+- Honor monitor settings coming from exp_runner / wrappers (training.* and callbacks.*)
+- If recon_type is RMSE, default monitor becomes val_reconstruction_loss (repo policy)
+- Avoid silent fallback to val_total_loss when runner intended val_reconstruction_loss
 """
 
 import os
 from keras.callbacks import EarlyStopping, ReduceLROnPlateau, ModelCheckpoint
 
 
+def _get(cfg: dict, *keys, default=None):
+    cur = cfg
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            return default
+        cur = cur[k]
+    return cur
+
+
 class CallbackFactory:
     """Creates training callbacks."""
 
     @staticmethod
-    def _pick_monitor(config: dict) -> tuple[str, str]:
+    def _infer_default_monitor(config: dict) -> str:
+        # Policy: RMSE recon -> monitor recon loss, else monitor total loss for VAE.
+        recon = _get(config, "loss", "recon_type", default=None)
+        if isinstance(recon, str) and recon.lower() == "rmse":
+            return "val_reconstruction_loss"
+        return "val_total_loss"
+
+    @staticmethod
+    def _resolve_monitor(config: dict) -> tuple[str, str]:
         """
-        Choose a monitor metric that matches your logged keys.
         Returns (monitor_name, mode).
 
-        Priority:
-          1) config callbacks.monitor if provided
-          2) val_total_loss (your runner prints this)
-          3) val_reconstruction_loss
-          4) val_kl_loss
-          5) val_loss (legacy)
+        Precedence (highest -> lowest):
+          1) training.early_stop_monitor / training.ckpt_monitor (if present)
+          2) training.monitor
+          3) callbacks.monitor
+          4) default inferred from loss.recon_type (rmse -> val_reconstruction_loss)
         """
-        cb_cfg = config.get("callbacks", {}) or {}
-        user_mon = cb_cfg.get("monitor", None)
-        user_mode = cb_cfg.get("mode", None)
+        tr_cfg = _get(config, "training", default={}) or {}
+        cb_cfg = _get(config, "callbacks", default={}) or {}
 
-        if user_mon:
-            mon = str(user_mon)
-            mode = str(user_mode or ("max" if "acc" in mon.lower() else "min")).lower()
-            if mode not in ("min", "max"):
-                mode = "min"
-            return mon, mode
+        # Prefer explicit training monitors (your wrappers tend to set these)
+        mon = (
+            tr_cfg.get("early_stop_monitor")
+            or tr_cfg.get("ckpt_monitor")
+            or tr_cfg.get("monitor")
+            or cb_cfg.get("monitor")
+        )
 
-        # Your training prints total_loss/reconstruction_loss/kl_loss and their val_*
-        for mon in ("val_total_loss", "val_reconstruction_loss", "val_kl_loss", "val_loss"):
-            return mon, "min"
+        if not mon:
+            mon = CallbackFactory._infer_default_monitor(config)
 
-        return "val_total_loss", "min"
+        mon = str(mon)
+
+        # Mode: explicit callbacks.mode if present, else infer from name
+        mode = cb_cfg.get("mode", None)
+        if mode:
+            mode = str(mode).lower()
+        else:
+            mode = "max" if "acc" in mon.lower() else "min"
+        if mode not in ("min", "max"):
+            mode = "min"
+
+        return mon, mode
 
     @staticmethod
     def make_callbacks(out_dir: str, config: dict):
@@ -66,7 +87,7 @@ class CallbackFactory:
         callbacks = []
         best_weights_path = None
 
-        monitor, mode = CallbackFactory._pick_monitor(config)
+        monitor, mode = CallbackFactory._resolve_monitor(config)
 
         # Checkpoint (weights-only to avoid unbuilt model issues)
         if bool(ckpt_cfg.get("enabled", True)):
@@ -92,7 +113,7 @@ class CallbackFactory:
                     monitor=monitor,
                     patience=int(es_cfg.get("patience", 8)),
                     mode=mode,
-                    restore_best_weights=False,  # Load manually from checkpoint
+                    restore_best_weights=False,  # load manually from checkpoint
                     verbose=1,
                 )
             )
@@ -110,9 +131,11 @@ class CallbackFactory:
                 )
             )
 
-        print(f"[CALLBACKS] monitor={monitor} mode={mode} "
-              f"(ckpt={ckpt_cfg.get('enabled', True)}, "
-              f"early_stop={es_cfg.get('enabled', True)}, "
-              f"lr_plateau={lp_cfg.get('enabled', True)})")
+        print(
+            f"[CALLBACKS] monitor={monitor} mode={mode} "
+            f"(ckpt={ckpt_cfg.get('enabled', True)}, "
+            f"early_stop={es_cfg.get('enabled', True)}, "
+            f"lr_plateau={lp_cfg.get('enabled', True)})"
+        )
 
         return callbacks, best_weights_path

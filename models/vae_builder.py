@@ -189,8 +189,29 @@ def build_vae(config: Dict[str, Any]) -> "VAE":
     enc_inputs = build_encoder_inputs(config)
     enc_seq, _ = build_encoder(config, enc_inputs)
 
-    # Guardrail: if this is supposed to be GNN-ish, ensure adjacency input exists
-    if _looks_like_gnn(model_type, config) and not _has_adjacency_input(enc_inputs):
+    def _is_temporal_encoder(config: Dict[str, Any]) -> bool:
+        """
+        Temporal encoders intentionally build topology internally (masked attention),
+        so they will NOT have an explicit adj_in.
+        """
+        enc = config.get("encoder", {})
+        if isinstance(enc, dict):
+            et = str(enc.get("type", "")).lower()
+            if et.startswith("temporal") or "temporal" in et:
+                return True
+            # If someone uses a nonstandard name, allow explicit opt-out:
+            tg = enc.get("temporal_graph", None)
+            if isinstance(tg, dict) and tg:
+                return True
+        return False
+
+
+    # Guardrail: adjacency only required for explicit graph-input variants
+    looks_gnn = _looks_like_gnn(model_type, config)
+    has_adj = _has_adjacency_input(enc_inputs)
+    is_temporal = _is_temporal_encoder(config)
+
+    if looks_gnn and (not has_adj) and (not is_temporal):
         print(
             "[WARN] build_vae(): model looks like a GNN but no adjacency input was created.\n"
             f"       model_type={model_type}\n"
@@ -198,6 +219,15 @@ def build_vae(config: Dict[str, Any]) -> "VAE":
             "       This often means encoder_factory.build_encoder_inputs() is not adding adj_in,\n"
             "       so your 'gnn' models may be functionally identical to CNN models."
         )
+    elif looks_gnn and (not has_adj) and is_temporal:
+        # Optional: leave a breadcrumb so greps show intent.
+        et = str((config.get("encoder", {}) or {}).get("type", ""))
+        print(
+            "[INFO] build_vae(): temporal encoder uses INTERNAL topology mask (no adj_in expected).\n"
+            f"       encoder.type={et}\n"
+            f"       enc_inputs={_input_names(enc_inputs)}"
+        )
+
 
     # ---------------------------
     # VAE latent head

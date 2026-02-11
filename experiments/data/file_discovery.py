@@ -5,7 +5,7 @@ experiments/data/file_discovery.py
 
 BER-aware file discovery and pairing logic.
 
-DROP-IN (updated 2026-02-02)
+DROP-IN (updated 2026-02-10)
 
 What this drop-in guarantees
 ----------------------------
@@ -39,13 +39,12 @@ What this drop-in guarantees
    - plus compatibility aliases used by older trainers:
        get_all_noise_files(), list_noise_files(), discover_noise_files(), all_noise_files()
 
-Fixes vs 2026-01-21
+Fixes vs 2026-02-02
 -------------------
-- BER parsing is now CASE-INSENSITIVE (handles 'ber20', 'BER20', 'Ber20', etc.).
-- NPZ mode detection no longer requires BER token in filename (detects any .npz in noise_dir).
-- Extension matching is case-insensitive (handles '.NPZ', '.CSV.GZ', etc.).
-- get_train_data() / split selection reads val_fraction + split_salt dynamically from config
-  at call-time (not only the __init__ defaults), preventing mismatch if config is adjusted.
+- train_files_per_ber semantics improved:
+    * training.train_files_per_ber <= 0 now means "ALL files in that BER bucket" (after train/val split),
+      rather than selecting 0 files (which was useless and caused "1 file per BER" unless overridden).
+- Logs now include the effective train_files_per_ber value.
 
 Config keys supported (all optional)
 ------------------------------------
@@ -55,7 +54,7 @@ training:
   ber_levels: list[int] | None        # (also supports train_bers)
   train_bers: list[int] | None
   train_noise_type: str | None
-  train_files_per_ber: int (default 1)
+  train_files_per_ber: int (default 1; <=0 => ALL)
   train_windows_per_file: int | None
   train_windows_per_ber: int | None
   max_train_windows: int | None
@@ -373,9 +372,26 @@ class FileDiscovery:
         return paths[idx]
 
     def _stable_pick_k(self, paths: List[str], k: int, seed: int, ber: int, tag: str) -> List[str]:
-        if k <= 0:
+        """
+        Stable deterministic selection of k files from 'paths'.
+
+        Semantics:
+          - k <= 0  => ALL paths (after split + optional noise_type filter)
+          - k >= len(paths) => ALL paths
+          - else => pick k stable-hashed by (seed, ber, tag, basename)
+        """
+        if paths is None:
             return []
-        if len(paths) <= k:
+        paths = list(paths)
+
+        try:
+            k_int = int(k)
+        except Exception:
+            k_int = 1
+
+        if k_int <= 0:
+            return list(paths)
+        if len(paths) <= k_int:
             return list(paths)
 
         scored = []
@@ -384,7 +400,7 @@ class FileDiscovery:
             key = int.from_bytes(h[:8], "big")
             scored.append((key, p))
         scored.sort(key=lambda t: t[0])
-        return [p for (_, p) in scored[:k]]
+        return [p for (_, p) in scored[:k_int]]
 
     @staticmethod
     def _rng_from_tokens(*tokens: Any):
@@ -395,7 +411,7 @@ class FileDiscovery:
         seed = int.from_bytes(h[:8], "big") & 0xFFFFFFFFFFFFFFFF
         return np.random.default_rng(seed)
 
-    # ----------------------------- runtime split (NEW) -----------------------------
+    # ----------------------------- runtime split -----------------------------
 
     def _split_key(
         self,
@@ -730,7 +746,13 @@ class FileDiscovery:
         # -------------------------
         train_bers = self._infer_train_bers()
         train_noise_type = tr_cfg.get("train_noise_type", None)
-        files_per_ber = int(tr_cfg.get("train_files_per_ber", 1))
+
+        # NOTE: <=0 means ALL files in bucket (after split)
+        raw_fpb = tr_cfg.get("train_files_per_ber", 1)
+        try:
+            files_per_ber = int(raw_fpb)
+        except Exception:
+            files_per_ber = 1
 
         windows_per_file = tr_cfg.get("train_windows_per_file", None)
         try:
@@ -776,6 +798,8 @@ class FileDiscovery:
                 f"No BER buckets available for TRAINING after runtime split in {self.noise_dir} "
                 f"(noise_type={train_noise_type})"
             )
+
+        print(f"[DISCOVERY] training.train_files_per_ber={files_per_ber} (<=0 means ALL files per BER bucket)")
 
         chosen_pairs: List[Tuple[str, str, int]] = []
         for b in bers:

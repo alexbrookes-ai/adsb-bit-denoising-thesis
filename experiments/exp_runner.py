@@ -7,6 +7,11 @@ Main experiment runner - orchestrates training and evaluation.
 Refactored from exp1_run.py (2026-01-11) into modular components.
 
 DROP-IN (updated 2026-02-02; + hard-mining trainer support; + RMSE recon default + RMSE-aware monitor override)
+PATCHED (2026-02-13): Added _export_eval_bits_npz to save bit-level predictions for visualization
+PATCHED (2026-02-13): Robust eval-bit export:
+  - Handles named input style {"x_in": ...} (per warmup log)
+  - Extracts reconstruction/probabilities from VAE outputs that may be tensor/tuple/list/dict
+  - Supports recon shapes (B,W,32) OR (B,32)
 
 What this drop-in fixes / adds:
 - Forces reconstruction loss to RMSE when loss.recon_type is unspecified (repo policy).
@@ -25,6 +30,7 @@ What this drop-in fixes / adds:
     * Config injection: training.hard_mining.*
     * Trainer selection branch: curriculum -> hard_mining -> round_robin -> standard
     * Guardrail if both hard_mining and round_robin are enabled (hard_mining wins)
+- Exports eval_bits.npz when requested via config or CLI flags
 """
 
 from __future__ import annotations
@@ -100,7 +106,12 @@ def parse_args():
     ap.add_argument("--hm_k_candidates", type=int, default=None, help="Override training.hard_mining.k_candidates")
     ap.add_argument("--hm_n_selected", type=int, default=None, help="Override training.hard_mining.n_selected")
     ap.add_argument("--hm_hard_frac", type=float, default=None, help="Override training.hard_mining.hard_frac")
-    ap.add_argument("--hm_score_loss", type=str, default=None, help="Override training.hard_mining.score_loss ('mse'|'huber')")
+    ap.add_argument(
+        "--hm_score_loss",
+        type=str,
+        default=None,
+        help="Override training.hard_mining.score_loss ('mse'|'huber')",
+    )
     ap.add_argument("--hm_huber_delta", type=float, default=None, help="Override training.hard_mining.huber_delta")
     ap.add_argument("--hm_warmup_steps", type=int, default=None, help="Override training.hard_mining.warmup_steps")
     ap.add_argument("--hm_ignore_top_frac", type=float, default=None, help="Override training.hard_mining.ignore_top_frac")
@@ -283,7 +294,7 @@ def _resolve_monitor_metric(config: dict) -> str:
 
     monitor = monitor.strip()
 
-    # Backward compat: repo doesn’t emit val_loss; use val_total_loss.
+    # Backward compat: repo doesn't emit val_loss; use val_total_loss.
     if monitor == "val_loss":
         monitor = "val_total_loss"
 
@@ -732,6 +743,538 @@ def _print_training_mode_summary(config: dict) -> None:
     print(f"  training.balance_ber={tr_cfg.get('balance_ber', None) if isinstance(tr_cfg, dict) else None}")
 
 
+def _extract_reconstruction_from_model_output(out, expect_last_dim: int = 32):
+    """
+    Robustly extract the reconstruction/probabilities tensor from arbitrary VAE outputs.
+
+    Supports:
+      - Tensor: return directly
+      - (tuple/list): try common positions, then scan for a tensor with last-dim=expect_last_dim
+      - dict: try common keys, then scan values for tensor with last-dim=expect_last_dim
+    """
+    import tensorflow as tf
+
+    def _is_tensor(x):
+        return tf.is_tensor(x)
+
+    def _shape_last_dim(x):
+        try:
+            s = x.shape
+            if s is None or len(s) == 0:
+                return None
+            return s[-1]
+        except Exception:
+            return None
+
+    # Tensor direct
+    if _is_tensor(out):
+        return out
+
+    # Dict outputs
+    if isinstance(out, dict):
+        # common key names across custom VAEs / Keras models
+        key_priority = [
+            "reconstruction", "recon", "x_recon", "x_hat", "xhat",
+            "y_pred", "pred", "decoded", "decoder_output", "output",
+            "probs", "p", "p_bits", "bit_probs",
+        ]
+        for k in key_priority:
+            if k in out and _is_tensor(out[k]):
+                return out[k]
+
+        # scan values for plausible tensor
+        candidates = []
+        for k, v in out.items():
+            if _is_tensor(v):
+                ld = _shape_last_dim(v)
+                score = 2 if ld == expect_last_dim else 1
+                candidates.append((score, ld, k, v))
+        if candidates:
+            candidates.sort(key=lambda t: (t[0], t[1] == expect_last_dim), reverse=True)
+            return candidates[0][3]
+
+    # Tuple/list outputs
+    if isinstance(out, (tuple, list)):
+        # common patterns: (recon, z_mean, z_log_var) or (recon, kl) etc.
+        for idx in [0, 1]:
+            if idx < len(out) and _is_tensor(out[idx]):
+                return out[idx]
+
+        candidates = []
+        for i, v in enumerate(out):
+            if _is_tensor(v):
+                ld = _shape_last_dim(v)
+                score = 2 if ld == expect_last_dim else 1
+                candidates.append((score, ld, i, v))
+        if candidates:
+            candidates.sort(key=lambda t: (t[0], t[1] == expect_last_dim), reverse=True)
+            return candidates[0][3]
+
+    dbg = {"type": type(out).__name__}
+    if isinstance(out, dict):
+        dbg["keys"] = list(out.keys())
+        dbg["tensor_keys"] = [k for k, v in out.items() if hasattr(v, "shape")]
+    elif isinstance(out, (tuple, list)):
+        dbg["len"] = len(out)
+        dbg["elem_types"] = [type(x).__name__ for x in out]
+        dbg["elem_shapes"] = [getattr(x, "shape", None) for x in out]
+    raise RuntimeError(f"Could not extract reconstruction from model outputs: {dbg}")
+
+
+def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> None:
+    """
+    Export an example evaluation pair (noisy/clean) and model predictions as bit arrays.
+
+    Writes: <out_dir>/eval_bits.npz with:
+      - noisy_bits : (T,32) uint8
+      - clean_bits : (T,32) uint8
+      - pred_bits  : (T,32) uint8
+      - pred_probs : (T,32) float32   (NaNs filled)
+      - meta_*     : strings/ints for debugging
+    """
+    import os
+    import re
+    import csv
+    import glob
+    import gzip
+    import numpy as np
+    import tensorflow as tf
+
+    print("[EVAL_BITS] Exporting bit-level predictions to NPZ...")
+
+    # -------------------- helpers --------------------
+    def _get_paths_from_config() -> tuple[str, str]:
+        noise_dir = ""
+        clean_dir = ""
+        if isinstance(config, dict):
+            paths = config.get("paths", {}) or {}
+            if isinstance(paths, dict):
+                noise_dir = str(paths.get("noise_dir", "") or "")
+                clean_dir = str(paths.get("clean_dir", "") or "")
+            # fallbacks (some code mirrors at top-level)
+            noise_dir = noise_dir or str(config.get("noise_dir", "") or "")
+            clean_dir = clean_dir or str(config.get("clean_dir", "") or "")
+
+        # file_discovery fallbacks
+        noise_dir = noise_dir or getattr(file_discovery, "noise_dir", "") or ""
+        clean_dir = clean_dir or getattr(file_discovery, "clean_dir", "") or ""
+
+        def _abs(p: str) -> str:
+            if not p:
+                return p
+            return p if os.path.isabs(p) else os.path.abspath(os.path.join(REPO_ROOT, p))
+
+        return _abs(noise_dir), _abs(clean_dir)
+
+    def _read_eval_csv_rows(csv_path: str) -> list[dict]:
+        rows = []
+        try:
+            with open(csv_path, "r", encoding="utf-8", errors="ignore", newline="") as f:
+                r = csv.DictReader(f)
+                for row in r:
+                    rows.append(dict(row))
+        except Exception:
+            return []
+        return rows
+
+    def _first_present(row: dict, keys: list[str]) -> str:
+        for k in keys:
+            v = row.get(k, "")
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    def _resolve_existing_path(p: str, *, noise_dir: str, clean_dir: str) -> str:
+        """
+        Resolve p if it's absolute, relative, or basename.
+        Try: as-is, join noise_dir, join clean_dir, join REPO_ROOT, recursive search.
+        """
+        if not p:
+            return ""
+
+        if os.path.isabs(p) and os.path.exists(p):
+            return p
+
+        candidates = [
+            p,
+            os.path.join(noise_dir, p) if noise_dir else "",
+            os.path.join(clean_dir, p) if clean_dir else "",
+            os.path.join(out_dir, p),
+            os.path.join(REPO_ROOT, p),
+        ]
+        for c in candidates:
+            if c and os.path.exists(c):
+                return os.path.abspath(c)
+
+        base = os.path.basename(p)
+        if base:
+            for root in (noise_dir, clean_dir):
+                if root and os.path.isdir(root):
+                    hit = glob.glob(os.path.join(root, "**", base), recursive=True)
+                    if hit:
+                        return os.path.abspath(hit[0])
+
+        return ""
+
+    def _find_matching_clean(noisy_npz_path: str, clean_dir: str) -> str:
+        """
+        Infer clean file by stem-matching in clean_dir.
+
+        Handles noisy names like:
+        ..._<time>_<noiseType>_BER20.npz
+        where clean names are typically:
+        ..._<time>.csv_clean.gz (no noiseType, no BER)
+        """
+        import os, re, glob
+
+        if not clean_dir or not os.path.isdir(clean_dir):
+            return ""
+
+        noisy_base = os.path.splitext(os.path.basename(noisy_npz_path))[0]
+
+        stem1 = re.sub(r"_BER\d+$", "", noisy_base)
+        stem2 = re.sub(r"_(burst|mixed|uniform)$", "", stem1)
+
+        stems = []
+        for s in (stem1, stem2):
+            if s and s not in stems:
+                stems.append(s)
+
+        exts = [".csv_clean.gz", ".csv.gz", ".csv", ".npz"]
+
+        for s in stems:
+            for ext in exts:
+                p = os.path.join(clean_dir, f"{s}{ext}")
+                if os.path.exists(p):
+                    return os.path.abspath(p)
+
+        for s in stems:
+            for ext in exts:
+                pat = os.path.join(clean_dir, "**", f"{s}*{ext}")
+                hits = glob.glob(pat, recursive=True)
+                if hits:
+                    hits.sort()
+                    return os.path.abspath(hits[0])
+
+        return ""
+
+    def _unpack_u32_to_Tx32(u32: np.ndarray) -> np.ndarray:
+        u = np.asarray(u32, dtype=np.uint32).reshape(-1)
+        shifts = np.arange(32, dtype=np.uint32)[None, :]
+        bits = ((u[:, None] >> shifts) & np.uint32(1)).astype(np.uint8)
+        return bits  # (T,32) bit0..bit31
+
+    def _as_Tx32_bits(arr: np.ndarray) -> np.ndarray | None:
+        """
+        Accept representations and return (T,32):
+          - (T,32) or (32,T)
+          - (N,T,32) or (N,32,T) -> first sample
+          - (T,) uint32 -> unpack
+          - (T,) float32/float64 -> view as uint32 then unpack
+        """
+        if not isinstance(arr, np.ndarray):
+            return None
+
+        if arr.ndim == 3:
+            if arr.shape[-1] == 32:
+                return _as_Tx32_bits(arr[0])
+            if arr.shape[1] == 32:
+                return _as_Tx32_bits(arr[0].T)
+            return None
+
+        if arr.ndim == 2:
+            if arr.shape[1] == 32:
+                return arr.astype(np.uint8, copy=False) if arr.dtype != np.uint8 else arr
+            if arr.shape[0] == 32:
+                return arr.T.astype(np.uint8, copy=False) if arr.dtype != np.uint8 else arr.T
+            return None
+
+        if arr.ndim == 1:
+            if arr.dtype in (np.uint32, np.int32):
+                return _unpack_u32_to_Tx32(arr.astype(np.uint32, copy=False))
+            if arr.dtype == np.float32:
+                return _unpack_u32_to_Tx32(arr.view(np.uint32))
+            if arr.dtype == np.float64:
+                return _unpack_u32_to_Tx32(arr.astype(np.float32).view(np.uint32))
+            return None
+
+        return None
+
+    def _load_bits_from_npz(npz_path: str) -> np.ndarray | None:
+        data = np.load(npz_path, allow_pickle=False)
+        keys_priority = [
+            "noisy_bits", "clean_bits", "pred_bits",
+            "bits", "x_bits", "y_bits",
+            "u32", "x_u32", "y_u32",
+            "noisy", "clean", "x", "y",
+            "traj", "trajectory",
+        ]
+        for k in keys_priority:
+            if k in data:
+                tx32 = _as_Tx32_bits(data[k])
+                if tx32 is not None:
+                    return tx32
+        for k in data.files:
+            tx32 = _as_Tx32_bits(data[k])
+            if tx32 is not None:
+                return tx32
+        return None
+
+    def _load_bits_from_csv(csv_path: str) -> np.ndarray | None:
+        """
+        Load a 1-col float trajectory from csv(/gz), convert to float32->u32->bits.
+        We take the first numeric column.
+        """
+        def _read_text(p: str) -> str:
+            if p.endswith(".gz"):
+                with gzip.open(p, "rt", encoding="utf-8", errors="ignore") as f:
+                    return f.read()
+            with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                return f.read()
+
+        try:
+            txt = _read_text(csv_path)
+        except Exception:
+            return None
+
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        if not lines:
+            return None
+
+        has_header = any(c.isalpha() for c in lines[0])
+        start = 1 if has_header else 0
+
+        vals = []
+        for ln in lines[start:]:
+            parts = [p.strip() for p in ln.split(",")]
+            picked = None
+            for p in parts:
+                try:
+                    picked = float(p)
+                    break
+                except Exception:
+                    continue
+            if picked is None:
+                continue
+            vals.append(picked)
+
+        if not vals:
+            return None
+
+        f32 = np.asarray(vals, dtype=np.float32)
+        u32 = f32.view(np.uint32)
+        return _unpack_u32_to_Tx32(u32)
+
+    def _infer_window_and_stride() -> tuple[int, int]:
+        W = None
+        try:
+            ish = getattr(vae, "input_shape", None)
+            if isinstance(ish, (list, tuple)) and len(ish) >= 3:
+                W = ish[1]
+        except Exception:
+            W = None
+        if not isinstance(W, int) or W <= 0:
+            W = 33  # your printed build says [33,32]
+
+        stride = 1
+        if isinstance(config, dict):
+            for path in (("data", "stride"), ("training", "stride"), ("superwindow", "stride")):
+                cur = config
+                ok = True
+                for k in path:
+                    if not isinstance(cur, dict) or k not in cur:
+                        ok = False
+                        break
+                    cur = cur[k]
+                if ok:
+                    try:
+                        stride = int(cur)
+                        break
+                    except Exception:
+                        pass
+        stride = max(1, int(stride))
+        return int(W), int(stride)
+
+    def _call_model_and_get_probs(x_in: tf.Tensor) -> tf.Tensor:
+        """
+        Call VAE with named-input fallback and extract reconstruction/probs robustly.
+        """
+        try:
+            out = vae({"x_in": x_in}, training=False)
+        except Exception:
+            out = vae(x_in, training=False)
+
+        recon = _extract_reconstruction_from_model_output(out, expect_last_dim=32)
+        return recon
+
+    def _predict_full_traj_probs(noisy_bits_Tx32: np.ndarray) -> np.ndarray:
+        """
+        Sliding-window inference; stitch center predictions back to (T,32).
+        Supports recon shapes:
+          - (B,W,32): use center index
+          - (B,32): treat as already "center"
+        """
+        W, stride = _infer_window_and_stride()
+        T = int(noisy_bits_Tx32.shape[0])
+        C = int(W // 2)
+
+        x = noisy_bits_Tx32.astype(np.float32, copy=False)
+
+        # Small case: pad to W and run once
+        if T < W:
+            pad = W - T
+            xpad = np.pad(x, ((0, pad), (0, 0)), mode="edge")
+            x_in = tf.convert_to_tensor(xpad[None, :, :], dtype=tf.float32)
+
+            recon = _call_model_and_get_probs(x_in)  # could be (1,W,32) or (1,32)
+            rb = recon.numpy()
+
+            if rb.ndim == 3:
+                # (1,W,32)
+                return rb[0, :T, :].astype(np.float32)
+            if rb.ndim == 2:
+                # (1,32) -> broadcast across time (best-effort)
+                return np.repeat(rb[0:1, :], repeats=T, axis=0).astype(np.float32)
+
+            raise RuntimeError(f"Unexpected recon shape in T<W export: {getattr(recon, 'shape', None)}")
+
+        n_win = 1 + (T - W) // stride
+
+        # stride trick view for windows: (n_win, W, 32)
+        s0, s1 = x.strides
+        win_view = np.lib.stride_tricks.as_strided(
+            x,
+            shape=(n_win, W, 32),
+            strides=(s0 * stride, s0, s1),
+            writeable=False,
+        )
+
+        pred_probs = np.full((T, 32), np.nan, dtype=np.float32)
+
+        bs = 64
+        for i0 in range(0, n_win, bs):
+            xb = win_view[i0:i0 + bs]
+            x_in = tf.convert_to_tensor(xb, dtype=tf.float32)
+
+            recon = _call_model_and_get_probs(x_in)
+            rb = recon.numpy()
+
+            bsz = rb.shape[0]
+            idx = (np.arange(i0, i0 + bsz) * stride + C).astype(np.int64)
+            valid = (idx >= 0) & (idx < T)
+            idx = idx[valid]
+            if idx.size == 0:
+                continue
+
+            # Align rb to idx count (handle last short batch / filtering)
+            if rb.ndim == 3:
+                # (B,W,32) -> pick center step (clamp if needed)
+                center = min(C, rb.shape[1] - 1)
+                rb2 = rb[valid, center, :]  # (n_valid,32)
+                pred_probs[idx, :] = rb2[: idx.shape[0], :]
+            elif rb.ndim == 2:
+                # (B,32) -> already center
+                rb2 = rb[valid, :]
+                pred_probs[idx, :] = rb2[: idx.shape[0], :]
+            else:
+                raise RuntimeError(f"Unexpected recon batch shape during export: {rb.shape}")
+
+        # Fill NaNs by copying noisy bits as probabilities {0,1}
+        nan_mask = ~np.isfinite(pred_probs)
+        if np.any(nan_mask):
+            pred_probs[nan_mask] = x[nan_mask]
+
+        return pred_probs.astype(np.float32)
+
+    # -------------------- locate example noisy/clean --------------------
+    noise_dir, clean_dir = _get_paths_from_config()
+
+    eval_csv = os.path.join(out_dir, "eval_per_file.csv")
+    if not os.path.exists(eval_csv):
+        print("[EVAL_BITS][WARN] No eval_per_file.csv found, skipping NPZ export")
+        return
+
+    rows = _read_eval_csv_rows(eval_csv)
+    if not rows:
+        print("[EVAL_BITS][WARN] eval_per_file.csv had no rows, skipping NPZ export")
+        return
+
+    noisy_path = ""
+    for r in rows:
+        noisy_hint = _first_present(r, ["file", "noisy_file", "noisy_path", "noisy", "noisy_fpath", "path"])
+        noisy_path = _resolve_existing_path(noisy_hint, noise_dir=noise_dir, clean_dir=clean_dir)
+        if noisy_path:
+            break
+
+    if not noisy_path:
+        print("[EVAL_BITS][WARN] Could not resolve any noisy eval file path from eval_per_file.csv")
+        print(f"[EVAL_BITS][DEBUG] First-row keys: {list(rows[0].keys())[:40]}")
+        print(f"[EVAL_BITS][DEBUG] noise_dir={noise_dir}")
+        return
+
+    # clean path: prefer explicit columns, else infer by stem match
+    clean_hint = _first_present(rows[0], ["clean_file", "clean_path", "clean", "target_file", "target_path"])
+    clean_path = _resolve_existing_path(clean_hint, noise_dir=noise_dir, clean_dir=clean_dir) if clean_hint else ""
+    if not clean_path:
+        clean_path = _find_matching_clean(noisy_path, clean_dir)
+
+    if not clean_path:
+        print("[EVAL_BITS][WARN] Could not resolve matching clean file for noisy:")
+        print(f"  noisy={noisy_path}")
+        print(f"[EVAL_BITS][DEBUG] clean_dir={clean_dir}")
+        return
+
+    print(f"[EVAL_BITS] Example noisy: {os.path.basename(noisy_path)}")
+    print(f"[EVAL_BITS] Example clean: {os.path.basename(clean_path)}")
+
+    # -------------------- load bits --------------------
+    noisy_bits = _load_bits_from_npz(noisy_path)
+    if noisy_bits is None:
+        print("[EVAL_BITS][WARN] Failed to load noisy bits from npz")
+        return
+
+    if clean_path.endswith(".npz"):
+        clean_bits = _load_bits_from_npz(clean_path)
+    else:
+        clean_bits = _load_bits_from_csv(clean_path)
+
+    if clean_bits is None:
+        print("[EVAL_BITS][WARN] Failed to load clean bits from clean file")
+        return
+
+    T = min(int(noisy_bits.shape[0]), int(clean_bits.shape[0]))
+    noisy_bits = noisy_bits[:T, :]
+    clean_bits = clean_bits[:T, :]
+
+    # -------------------- predict (windowed -> full traj) --------------------
+    try:
+        pred_probs = _predict_full_traj_probs(noisy_bits)[:T, :]
+        pred_bits = (pred_probs > 0.5).astype(np.uint8)
+    except Exception as e:
+        print(f"[EVAL_BITS][WARN] Sliding-window prediction failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return
+
+    # -------------------- save --------------------
+    npz_path = os.path.join(out_dir, "eval_bits.npz")
+    W, stride = _infer_window_and_stride()
+    np.savez(
+        npz_path,
+        noisy_bits=noisy_bits.astype(np.uint8),
+        clean_bits=clean_bits.astype(np.uint8),
+        pred_bits=pred_bits.astype(np.uint8),
+        pred_probs=pred_probs.astype(np.float32),
+        meta_noisy_file=str(noisy_path),
+        meta_clean_file=str(clean_path),
+        meta_window=int(W),
+        meta_stride=int(stride),
+        meta_center=int(W // 2),
+    )
+    print(f"[EVAL_BITS] Saved: {npz_path}")
+    print(f"[EVAL_BITS] Shape: (T={T}, 32)  window={W} stride={stride}")
+
+
 def main():
     """Main experiment pipeline."""
     # 1) Setup environment (GPU, threads, etc.)
@@ -790,6 +1333,7 @@ def main():
 
     _debug_print_identity(config, out_dir)
     _print_training_mode_summary(config)
+
     # ------------------------------------------------------------------
     # Callbacks monitor: resolve ONCE, print it, and persist into config
     # so CallbackFactory sees the same truth.
@@ -804,7 +1348,6 @@ def main():
             tr = {}
             config["training"] = tr
         tr["monitor"] = _cb_monitor
-
 
     # 5) Discover and prepare data
     file_discovery = FileDiscovery(
@@ -848,6 +1391,11 @@ def main():
             use_single_file=args.eval_use_single_file
         )
         evaluator.evaluate()
+
+        # Export eval bits if requested (config or CLI)
+        ev_cfg = config.get("evaluation", {}) or {}
+        if bool(args.eval_save_bits_npz) or ev_cfg.get("save_bits_npz") or ev_cfg.get("dump_eval_bits") or ev_cfg.get("write_eval_bits_npz"):
+            _export_eval_bits_npz(vae, file_discovery, config, out_dir)
 
         # Post-eval guardrail: ensure eval CSV exists
         eval_per_ber = os.path.join(out_dir, "eval_per_ber.csv")
@@ -935,7 +1483,7 @@ def main():
     if getattr(trainer, "best_weights_path", None):
         print(f"[INFO] trainer.best_weights_path={trainer.best_weights_path}")
 
-    # Reload best weights if available (contamination guardrail is preserved by out_dir scoping)
+    # Reload best weights if available
     if getattr(trainer, "best_weights_path", None) and os.path.exists(trainer.best_weights_path):
         print(f"\n[INFO] Reloading best weights from {trainer.best_weights_path}")
         try:
@@ -960,6 +1508,11 @@ def main():
         use_single_file=args.eval_use_single_file
     )
     evaluator.evaluate()
+
+    # Export eval bits if requested (config or CLI)
+    ev_cfg = config.get("evaluation", {}) or {}
+    if bool(args.eval_save_bits_npz) or ev_cfg.get("save_bits_npz") or ev_cfg.get("dump_eval_bits") or ev_cfg.get("write_eval_bits_npz"):
+        _export_eval_bits_npz(vae, file_discovery, config, out_dir)
 
     # Post-eval guardrail: ensure eval CSV exists
     eval_per_ber = os.path.join(out_dir, "eval_per_ber.csv")

@@ -1,10 +1,17 @@
 # exp1_gnn_temporal32_base_attn.yaml
 # --------------------------------------------------------------------
 # Same as base, but uses attention readout.
+# PATCH (2026-02-15): Force receptive field/window length to 129.
 
 seed: 1337
 
 model_type: vae
+
+# -----------------------------
+# Force window length (T)
+# -----------------------------
+receptive_field: 129
+input_shape: [129, 32]   # back-compat / global hint
 
 paths:
   noise_dir: data/Train_Validation
@@ -22,14 +29,24 @@ encoder:
   type: temporal_gnn_bit32
   name: temporal_gnn_bit32
 
+  # Highest-priority signal for encoder_factory.build_encoder_inputs()
+  input_shape: [129, 32]
+
   hidden: 128
   dropout: 0.0
 
   temporal_graph:
     enabled: true
-    topology: chain
+
+    # Use chain_dilated so dilations actually matter in encoder_factory.py
+    topology: chain_dilated
     dilations: [1, 2, 4, 8]
-    window_radius: 128
+
+    # These are consistent with T=129 (center=64). Only used for some topologies,
+    # but harmless to keep here for clarity/future changes.
+    center_index: 64
+    window_radius: 64
+
     rel_time_encoding:
       enabled: true
       mode: rel_dt

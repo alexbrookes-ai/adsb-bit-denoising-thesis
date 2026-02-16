@@ -9,8 +9,13 @@
 # ----------------------------------------------------------------------
 
 seed: 1337
-receptive_field: 33
-input_shape: [33, 32]
+
+# ---------------------------
+# Window / input geometry
+# ---------------------------
+receptive_field: 129
+input_shape: [129, 32]
+
 latent_dim: 16
 beta: 1.0
 batch_size: 32
@@ -24,7 +29,7 @@ align_timelines_tminus1: true       # kept for model code; runner leaves this al
 # If packing is enabled, these control the superwindow layout
 attn_superwindow:
   num_windows: 4
-  stride: 33                        # usually = base_T (= receptive_field)
+  stride: 129                       # usually = base_T (= receptive_field)
   label_mode: center                # runner doesn't use directly; kept for model-side logic
   pad_mode: drop                    # runner doesn't use directly; kept for model-side logic
 
@@ -35,7 +40,7 @@ paths:
 
 data:
   # NOTE: runner auto-canonicalizes this to <clean_dir>/clean_csv if it exists
-  clean_dir: data/datasets/lla_u32_v1
+  clean_dir: data/Clean
 
   # USED FOR TRAINING / EVAL
   train_noise_dir: data/Train_Validation
@@ -69,7 +74,10 @@ optimizer:
 # Callbacks (runner reads early_stop + lr_plateau)
 early_stop:
   enabled: true
+  monitor: val_reconstruction_loss
   patience: 10
+  min_delta: 0.0
+  restore_best_weights: true
 
 lr_plateau:
   enabled: true
@@ -82,24 +90,3 @@ checkpoints:
 
 train_curriculum:
   enabled: false
-
-training:
-  trainer: hard_mining
-  hard_mining:
-    k_candidates: 256
-    n_selected: 64
-    hard_frac: 0.75
-    warmup_steps: 50
-    score_loss: huber
-    huber_delta: 1.0
-    ignore_top_frac: 0.00
-    turns_before_reload: 1
-    turns_per_epoch: 4
-
-early_stop:
-  enabled: true
-  monitor: val_loss
-  patience: 10
-  min_delta: 0.0
-  restore_best_weights: true
-

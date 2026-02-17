@@ -6,31 +6,33 @@ Main experiment runner - orchestrates training and evaluation.
 
 Refactored from exp1_run.py (2026-01-11) into modular components.
 
-DROP-IN (updated 2026-02-02; + hard-mining trainer support; + RMSE recon default + RMSE-aware monitor override)
-PATCHED (2026-02-13): Added _export_eval_bits_npz to save bit-level predictions for visualization
-PATCHED (2026-02-13): Robust eval-bit export:
-  - Handles named input style {"x_in": ...} (per warmup log)
-  - Extracts reconstruction/probabilities from VAE outputs that may be tensor/tuple/list/dict
-  - Supports recon shapes (B,W,32) OR (B,32)
+DROP-IN (updated 2026-02-16; rev C)
 
-What this drop-in fixes / adds:
-- Forces reconstruction loss to RMSE when loss.recon_type is unspecified (repo policy).
-- Early stopping + checkpoint monitoring defaults to reconstruction loss (RMSE)
-  when the experiment is configured for RMSE reconstruction.
-    * Default monitor becomes: "val_reconstruction_loss"
-    * Backward compat: maps "val_loss" -> "val_total_loss" (still)
-    * If user explicitly sets a monitor via CLI (--early_stop_monitor), it is respected.
-- Additionally: if recon is RMSE and config pins monitor to val_total_loss (legacy default),
-  automatically flips config monitor(s) to val_reconstruction_loss UNLESS CLI monitor override is present.
-- Resolved monitor is mirrored into BOTH:
-    - early_stop.monitor
-    - training.monitor
-- Adds HardMiningTrainer wiring:
-    * CLI flags: --hard_mining and hm_* overrides
-    * Config injection: training.hard_mining.*
-    * Trainer selection branch: curriculum -> hard_mining -> round_robin -> standard
-    * Guardrail if both hard_mining and round_robin are enabled (hard_mining wins)
-- Exports eval_bits.npz when requested via config or CLI flags
+Keeps (your listed behavior):
+- RMSE recon default when loss.recon_type unspecified (repo policy).
+- RMSE-aware monitor resolution + legacy monitor flips (val_total_loss -> val_reconstruction_loss).
+- Monitor mirrored into BOTH training.monitor and early_stop.monitor.
+- HardMiningTrainer wiring + guardrail (HM wins over RR).
+- Robust eval_bits.npz export (named input support, robust output extraction, shape handling).
+
+REV C CHANGES:
+1) Round-robin is ENABLED BY DEFAULT (repo policy).
+   - New flag: --no_round_robin disables it.
+   - Existing flag: --round_robin still works (explicit enable).
+
+2) Adds file-count caps to avoid memcg OOM by limiting how many files are discovered/loaded:
+   - New CLI flags:
+       --train_files_per_ber (default: None; if set, caps per BER)
+       --val_files_per_ber   (default: None; if set, caps per BER)
+     Injected into multiple alias keys across config.training and config.data to avoid schema drift.
+
+3) Injects base/override config paths into merged config so encoder_factory can print them:
+   - config["_base_config_path"] = args.config
+   - config["_override_path"]    = args.config_override (if provided)
+
+4) Slightly stronger guardrails/prints around training mode and caps.
+
+----------------------------------------------------------------------
 """
 
 from __future__ import annotations
@@ -65,11 +67,30 @@ def parse_args():
     ap.add_argument("--batch_size", type=int, default=None, help="Override batch size")
     ap.add_argument("--max_train_windows", type=int, default=None, help="Cap training windows (memory safety)")
 
-    # Round-robin training
+    # File caps (memory safety)
+    ap.add_argument(
+        "--train_files_per_ber",
+        type=int,
+        default=None,
+        help="Cap number of training files per BER (memory safety).",
+    )
+    ap.add_argument(
+        "--val_files_per_ber",
+        type=int,
+        default=None,
+        help="Cap number of validation files per BER (memory safety).",
+    )
+
+    # Round-robin training (DEFAULT ON)
     ap.add_argument(
         "--round_robin",
         action="store_true",
-        help="Enable round-robin training (trajectory streams by BER).",
+        help="Enable round-robin training (default: enabled unless --no_round_robin).",
+    )
+    ap.add_argument(
+        "--no_round_robin",
+        action="store_true",
+        help="Disable round-robin training (round-robin is default ON).",
     )
     ap.add_argument(
         "--rr_batches_per_turn",
@@ -248,11 +269,6 @@ def _default_monitor_for_config(config: dict) -> str:
     Policy:
     - If recon is RMSE, prefer monitoring val_reconstruction_loss
     - Otherwise monitor val_total_loss
-
-    (This assumes the repo logs:
-      - val_reconstruction_loss
-      - val_total_loss
-    which matches your printed training logs.)
     """
     recon = _infer_recon_type(config)
     if recon == "rmse":
@@ -294,7 +310,6 @@ def _resolve_monitor_metric(config: dict) -> str:
 
     monitor = monitor.strip()
 
-    # Backward compat: repo doesn't emit val_loss; use val_total_loss.
     if monitor == "val_loss":
         monitor = "val_total_loss"
 
@@ -313,7 +328,6 @@ def _rmse_monitor_override_if_legacy_total_loss(config: dict, args) -> None:
         return
 
     if getattr(args, "early_stop_monitor", None) is not None:
-        # Explicit CLI override wins; do nothing.
         return
 
     if _infer_recon_type(config) != "rmse":
@@ -347,6 +361,48 @@ def _rmse_monitor_override_if_legacy_total_loss(config: dict, args) -> None:
     config["early_stop"] = es
 
 
+def _inject_file_caps_into_config(config: dict, args) -> None:
+    """
+    Mirror file caps into multiple alias keys across config.training and config.data
+    to avoid schema drift / silent fallbacks.
+
+    Conventions used in your repo over time:
+      training.train_files_per_ber / training.val_files_per_ber
+      data.train_files_per_ber / data.val_files_per_ber
+      data.train_files_cap / data.val_files_cap (legacy-ish)
+    """
+    if not isinstance(config, dict):
+        return
+
+    tr = config.setdefault("training", {})
+    if not isinstance(tr, dict):
+        tr = {}
+        config["training"] = tr
+
+    data = config.setdefault("data", {})
+    if not isinstance(data, dict):
+        data = {}
+        config["data"] = data
+
+    tcap = getattr(args, "train_files_per_ber", None)
+    vcap = getattr(args, "val_files_per_ber", None)
+
+    if tcap is not None:
+        tcap = int(tcap)
+        tr["train_files_per_ber"] = tcap
+        data["train_files_per_ber"] = tcap
+        data["train_files_cap"] = tcap
+
+    if vcap is not None:
+        vcap = int(vcap)
+        tr["val_files_per_ber"] = vcap
+        data["val_files_per_ber"] = vcap
+        data["val_files_cap"] = vcap
+
+    if (tcap is not None) or (vcap is not None):
+        print(f"[CAPS] file caps: train_files_per_ber={tcap}  val_files_per_ber={vcap}")
+
+
 def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
     """Ensure CLI overrides are visible to modules that read config directly."""
     if not isinstance(config, dict):
@@ -363,42 +419,54 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
 
         # Round-robin injection
         rr = tr_cfg.setdefault("round_robin", {})
-        if isinstance(rr, dict):
-            if bool(getattr(args, "round_robin", False)):
-                rr["enabled"] = True
-            if args.rr_batches_per_turn is not None:
-                rr["batches_per_turn"] = int(args.rr_batches_per_turn)
-            if args.rr_steps_per_epoch is not None:
-                rr["steps_per_epoch"] = int(args.rr_steps_per_epoch)
-            if args.rr_force_rotate_steps is not None:
-                rr["force_rotate_steps"] = int(args.rr_force_rotate_steps)
-            if bool(getattr(args, "rr_shuffle_within_pair", False)):
-                rr["shuffle_within_pair"] = True
+        if not isinstance(rr, dict):
+            rr = {}
+            tr_cfg["round_robin"] = rr
+
+        # DEFAULT ON policy:
+        # - If --no_round_robin passed: disable
+        # - Else enable by default, OR if --round_robin explicitly passed: enable
+        if bool(getattr(args, "no_round_robin", False)):
+            rr["enabled"] = False
+        else:
+            rr["enabled"] = True
+
+        if args.rr_batches_per_turn is not None:
+            rr["batches_per_turn"] = int(args.rr_batches_per_turn)
+        if args.rr_steps_per_epoch is not None:
+            rr["steps_per_epoch"] = int(args.rr_steps_per_epoch)
+        if args.rr_force_rotate_steps is not None:
+            rr["force_rotate_steps"] = int(args.rr_force_rotate_steps)
+        if bool(getattr(args, "rr_shuffle_within_pair", False)):
+            rr["shuffle_within_pair"] = True
 
         # Hard-mining injection
         hm = tr_cfg.setdefault("hard_mining", {})
-        if isinstance(hm, dict):
-            if bool(getattr(args, "hard_mining", False)):
-                hm["enabled"] = True
+        if not isinstance(hm, dict):
+            hm = {}
+            tr_cfg["hard_mining"] = hm
 
-            if args.hm_k_candidates is not None:
-                hm["k_candidates"] = int(args.hm_k_candidates)
-            if args.hm_n_selected is not None:
-                hm["n_selected"] = int(args.hm_n_selected)
-            if args.hm_hard_frac is not None:
-                hm["hard_frac"] = float(args.hm_hard_frac)
-            if args.hm_score_loss is not None:
-                hm["score_loss"] = str(args.hm_score_loss).strip()
-            if args.hm_huber_delta is not None:
-                hm["huber_delta"] = float(args.hm_huber_delta)
-            if args.hm_warmup_steps is not None:
-                hm["warmup_steps"] = int(args.hm_warmup_steps)
-            if args.hm_ignore_top_frac is not None:
-                hm["ignore_top_frac"] = float(args.hm_ignore_top_frac)
-            if args.hm_turns_before_reload is not None:
-                hm["turns_before_reload"] = int(args.hm_turns_before_reload)
-            if args.hm_turns_per_epoch is not None:
-                hm["turns_per_epoch"] = int(args.hm_turns_per_epoch)
+        if bool(getattr(args, "hard_mining", False)):
+            hm["enabled"] = True
+
+        if args.hm_k_candidates is not None:
+            hm["k_candidates"] = int(args.hm_k_candidates)
+        if args.hm_n_selected is not None:
+            hm["n_selected"] = int(args.hm_n_selected)
+        if args.hm_hard_frac is not None:
+            hm["hard_frac"] = float(args.hm_hard_frac)
+        if args.hm_score_loss is not None:
+            hm["score_loss"] = str(args.hm_score_loss).strip()
+        if args.hm_huber_delta is not None:
+            hm["huber_delta"] = float(args.hm_huber_delta)
+        if args.hm_warmup_steps is not None:
+            hm["warmup_steps"] = int(args.hm_warmup_steps)
+        if args.hm_ignore_top_frac is not None:
+            hm["ignore_top_frac"] = float(args.hm_ignore_top_frac)
+        if args.hm_turns_before_reload is not None:
+            hm["turns_before_reload"] = int(args.hm_turns_before_reload)
+        if args.hm_turns_per_epoch is not None:
+            hm["turns_per_epoch"] = int(args.hm_turns_per_epoch)
 
     # Early stopping (DEFAULT ON unless --no_early_stop)
     es_cfg = config.setdefault("early_stop", {})
@@ -566,7 +634,6 @@ def _find_best_weights_path(out_dir: str) -> Optional[str]:
 def _has_any_rr_knobs(rr_cfg: dict) -> bool:
     if not isinstance(rr_cfg, dict):
         return False
-    # knobs that imply RR was intended even if enabled wasn't set
     for k in ("batches_per_turn", "steps_per_epoch", "force_rotate_steps", "shuffle_within_pair", "ber_order"):
         if k in rr_cfg and rr_cfg.get(k) is not None:
             return True
@@ -595,8 +662,12 @@ def _has_any_hm_knobs(hm_cfg: dict) -> bool:
 
 def _finalize_round_robin_enablement(config: dict, args) -> bool:
     """
-    Make RR harder to accidentally leave "off" when the user clearly intended it.
-    Also force balance_ber=False when RR is enabled.
+    Round-robin DEFAULT ON policy.
+
+    Rules:
+    - If --no_round_robin: disable RR.
+    - Else RR is enabled by default.
+    - If RR enabled, force training.balance_ber=False (RR controls streaming).
     """
     tr_cfg = config.get("training", {}) or {}
     if not isinstance(tr_cfg, dict):
@@ -607,30 +678,17 @@ def _finalize_round_robin_enablement(config: dict, args) -> bool:
         rr_cfg = {}
         tr_cfg["round_robin"] = rr_cfg
 
-    cli_rr = bool(getattr(args, "round_robin", False))
-    cli_rr_knob = any(
-        getattr(args, nm, None) is not None
-        for nm in ("rr_batches_per_turn", "rr_steps_per_epoch", "rr_force_rotate_steps")
-    ) or bool(getattr(args, "rr_shuffle_within_pair", False))
+    if bool(getattr(args, "no_round_robin", False)):
+        rr_cfg["enabled"] = False
+    else:
+        rr_cfg["enabled"] = True
 
     cfg_rr_enabled = bool(rr_cfg.get("enabled", False))
     cfg_rr_knobs = _has_any_rr_knobs(rr_cfg)
 
-    # If any RR knob is set but enabled wasn't explicitly true, auto-enable with warning.
-    if (cli_rr_knob or cfg_rr_knobs) and (not cfg_rr_enabled) and (not cli_rr):
-        rr_cfg["enabled"] = True
-        cfg_rr_enabled = True
-        print(
-            "[RR][WARN] training.round_robin had RR knobs set but enabled was not true. "
-            "Auto-enabling round-robin to match intent."
-        )
+    if cfg_rr_knobs and (not cfg_rr_enabled):
+        print("[RR][WARN] RR knobs set but RR disabled (--no_round_robin). Knobs will be ignored.")
 
-    # CLI flag always wins
-    if cli_rr and not cfg_rr_enabled:
-        rr_cfg["enabled"] = True
-        cfg_rr_enabled = True
-
-    # If RR enabled, force balance_ber off (RR controls sampling/streaming)
     if cfg_rr_enabled:
         if tr_cfg.get("balance_ber", None) is not False:
             if "balance_ber" in tr_cfg:
@@ -742,15 +800,21 @@ def _print_training_mode_summary(config: dict) -> None:
     print(f"  training.max_train_windows={tr_cfg.get('max_train_windows', None) if isinstance(tr_cfg, dict) else None}")
     print(f"  training.balance_ber={tr_cfg.get('balance_ber', None) if isinstance(tr_cfg, dict) else None}")
 
+    data_cfg = config.get("data", {}) or {}
+    if isinstance(data_cfg, dict):
+        tfpb = data_cfg.get("train_files_per_ber", data_cfg.get("train_files_cap", None))
+        vfpb = data_cfg.get("val_files_per_ber", data_cfg.get("val_files_cap", None))
+        if tfpb is not None or vfpb is not None:
+            print(f"  caps.train_files_per_ber={tfpb}  caps.val_files_per_ber={vfpb}")
 
+
+# -----------------------------
+# EVAL BITS EXPORT HELPERS
+# (unchanged from your version)
+# -----------------------------
 def _extract_reconstruction_from_model_output(out, expect_last_dim: int = 32):
     """
     Robustly extract the reconstruction/probabilities tensor from arbitrary VAE outputs.
-
-    Supports:
-      - Tensor: return directly
-      - (tuple/list): try common positions, then scan for a tensor with last-dim=expect_last_dim
-      - dict: try common keys, then scan values for tensor with last-dim=expect_last_dim
     """
     import tensorflow as tf
 
@@ -766,13 +830,10 @@ def _extract_reconstruction_from_model_output(out, expect_last_dim: int = 32):
         except Exception:
             return None
 
-    # Tensor direct
     if _is_tensor(out):
         return out
 
-    # Dict outputs
     if isinstance(out, dict):
-        # common key names across custom VAEs / Keras models
         key_priority = [
             "reconstruction", "recon", "x_recon", "x_hat", "xhat",
             "y_pred", "pred", "decoded", "decoder_output", "output",
@@ -782,7 +843,6 @@ def _extract_reconstruction_from_model_output(out, expect_last_dim: int = 32):
             if k in out and _is_tensor(out[k]):
                 return out[k]
 
-        # scan values for plausible tensor
         candidates = []
         for k, v in out.items():
             if _is_tensor(v):
@@ -793,9 +853,7 @@ def _extract_reconstruction_from_model_output(out, expect_last_dim: int = 32):
             candidates.sort(key=lambda t: (t[0], t[1] == expect_last_dim), reverse=True)
             return candidates[0][3]
 
-    # Tuple/list outputs
     if isinstance(out, (tuple, list)):
-        # common patterns: (recon, z_mean, z_log_var) or (recon, kl) etc.
         for idx in [0, 1]:
             if idx < len(out) and _is_tensor(out[idx]):
                 return out[idx]
@@ -842,7 +900,6 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
 
     print("[EVAL_BITS] Exporting bit-level predictions to NPZ...")
 
-    # -------------------- helpers --------------------
     def _get_paths_from_config() -> tuple[str, str]:
         noise_dir = ""
         clean_dir = ""
@@ -851,11 +908,9 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
             if isinstance(paths, dict):
                 noise_dir = str(paths.get("noise_dir", "") or "")
                 clean_dir = str(paths.get("clean_dir", "") or "")
-            # fallbacks (some code mirrors at top-level)
             noise_dir = noise_dir or str(config.get("noise_dir", "") or "")
             clean_dir = clean_dir or str(config.get("clean_dir", "") or "")
 
-        # file_discovery fallbacks
         noise_dir = noise_dir or getattr(file_discovery, "noise_dir", "") or ""
         clean_dir = clean_dir or getattr(file_discovery, "clean_dir", "") or ""
 
@@ -885,10 +940,6 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         return ""
 
     def _resolve_existing_path(p: str, *, noise_dir: str, clean_dir: str) -> str:
-        """
-        Resolve p if it's absolute, relative, or basename.
-        Try: as-is, join noise_dir, join clean_dir, join REPO_ROOT, recursive search.
-        """
         if not p:
             return ""
 
@@ -917,21 +968,10 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         return ""
 
     def _find_matching_clean(noisy_npz_path: str, clean_dir: str) -> str:
-        """
-        Infer clean file by stem-matching in clean_dir.
-
-        Handles noisy names like:
-        ..._<time>_<noiseType>_BER20.npz
-        where clean names are typically:
-        ..._<time>.csv_clean.gz (no noiseType, no BER)
-        """
-        import os, re, glob
-
         if not clean_dir or not os.path.isdir(clean_dir):
             return ""
 
         noisy_base = os.path.splitext(os.path.basename(noisy_npz_path))[0]
-
         stem1 = re.sub(r"_BER\d+$", "", noisy_base)
         stem2 = re.sub(r"_(burst|mixed|uniform)$", "", stem1)
 
@@ -962,16 +1002,9 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         u = np.asarray(u32, dtype=np.uint32).reshape(-1)
         shifts = np.arange(32, dtype=np.uint32)[None, :]
         bits = ((u[:, None] >> shifts) & np.uint32(1)).astype(np.uint8)
-        return bits  # (T,32) bit0..bit31
+        return bits
 
     def _as_Tx32_bits(arr: np.ndarray) -> np.ndarray | None:
-        """
-        Accept representations and return (T,32):
-          - (T,32) or (32,T)
-          - (N,T,32) or (N,32,T) -> first sample
-          - (T,) uint32 -> unpack
-          - (T,) float32/float64 -> view as uint32 then unpack
-        """
         if not isinstance(arr, np.ndarray):
             return None
 
@@ -1021,10 +1054,6 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         return None
 
     def _load_bits_from_csv(csv_path: str) -> np.ndarray | None:
-        """
-        Load a 1-col float trajectory from csv(/gz), convert to float32->u32->bits.
-        We take the first numeric column.
-        """
         def _read_text(p: str) -> str:
             if p.endswith(".gz"):
                 with gzip.open(p, "rt", encoding="utf-8", errors="ignore") as f:
@@ -1074,7 +1103,7 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         except Exception:
             W = None
         if not isinstance(W, int) or W <= 0:
-            W = 33  # your printed build says [33,32]
+            W = 33
 
         stride = 1
         if isinstance(config, dict):
@@ -1096,9 +1125,6 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         return int(W), int(stride)
 
     def _call_model_and_get_probs(x_in: tf.Tensor) -> tf.Tensor:
-        """
-        Call VAE with named-input fallback and extract reconstruction/probs robustly.
-        """
         try:
             out = vae({"x_in": x_in}, training=False)
         except Exception:
@@ -1108,39 +1134,28 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         return recon
 
     def _predict_full_traj_probs(noisy_bits_Tx32: np.ndarray) -> np.ndarray:
-        """
-        Sliding-window inference; stitch center predictions back to (T,32).
-        Supports recon shapes:
-          - (B,W,32): use center index
-          - (B,32): treat as already "center"
-        """
         W, stride = _infer_window_and_stride()
         T = int(noisy_bits_Tx32.shape[0])
         C = int(W // 2)
 
         x = noisy_bits_Tx32.astype(np.float32, copy=False)
 
-        # Small case: pad to W and run once
         if T < W:
             pad = W - T
             xpad = np.pad(x, ((0, pad), (0, 0)), mode="edge")
             x_in = tf.convert_to_tensor(xpad[None, :, :], dtype=tf.float32)
 
-            recon = _call_model_and_get_probs(x_in)  # could be (1,W,32) or (1,32)
+            recon = _call_model_and_get_probs(x_in)
             rb = recon.numpy()
 
             if rb.ndim == 3:
-                # (1,W,32)
                 return rb[0, :T, :].astype(np.float32)
             if rb.ndim == 2:
-                # (1,32) -> broadcast across time (best-effort)
                 return np.repeat(rb[0:1, :], repeats=T, axis=0).astype(np.float32)
 
             raise RuntimeError(f"Unexpected recon shape in T<W export: {getattr(recon, 'shape', None)}")
 
         n_win = 1 + (T - W) // stride
-
-        # stride trick view for windows: (n_win, W, 32)
         s0, s1 = x.strides
         win_view = np.lib.stride_tricks.as_strided(
             x,
@@ -1166,27 +1181,22 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
             if idx.size == 0:
                 continue
 
-            # Align rb to idx count (handle last short batch / filtering)
             if rb.ndim == 3:
-                # (B,W,32) -> pick center step (clamp if needed)
                 center = min(C, rb.shape[1] - 1)
-                rb2 = rb[valid, center, :]  # (n_valid,32)
+                rb2 = rb[valid, center, :]
                 pred_probs[idx, :] = rb2[: idx.shape[0], :]
             elif rb.ndim == 2:
-                # (B,32) -> already center
                 rb2 = rb[valid, :]
                 pred_probs[idx, :] = rb2[: idx.shape[0], :]
             else:
                 raise RuntimeError(f"Unexpected recon batch shape during export: {rb.shape}")
 
-        # Fill NaNs by copying noisy bits as probabilities {0,1}
         nan_mask = ~np.isfinite(pred_probs)
         if np.any(nan_mask):
             pred_probs[nan_mask] = x[nan_mask]
 
         return pred_probs.astype(np.float32)
 
-    # -------------------- locate example noisy/clean --------------------
     noise_dir, clean_dir = _get_paths_from_config()
 
     eval_csv = os.path.join(out_dir, "eval_per_file.csv")
@@ -1212,7 +1222,6 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         print(f"[EVAL_BITS][DEBUG] noise_dir={noise_dir}")
         return
 
-    # clean path: prefer explicit columns, else infer by stem match
     clean_hint = _first_present(rows[0], ["clean_file", "clean_path", "clean", "target_file", "target_path"])
     clean_path = _resolve_existing_path(clean_hint, noise_dir=noise_dir, clean_dir=clean_dir) if clean_hint else ""
     if not clean_path:
@@ -1227,7 +1236,6 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
     print(f"[EVAL_BITS] Example noisy: {os.path.basename(noisy_path)}")
     print(f"[EVAL_BITS] Example clean: {os.path.basename(clean_path)}")
 
-    # -------------------- load bits --------------------
     noisy_bits = _load_bits_from_npz(noisy_path)
     if noisy_bits is None:
         print("[EVAL_BITS][WARN] Failed to load noisy bits from npz")
@@ -1246,25 +1254,23 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
     noisy_bits = noisy_bits[:T, :]
     clean_bits = clean_bits[:T, :]
 
-    # -------------------- predict (windowed -> full traj) --------------------
     try:
         pred_probs = _predict_full_traj_probs(noisy_bits)[:T, :]
-        pred_bits = (pred_probs > 0.5).astype(np.uint8)
+        pred_bits = (pred_probs > 0.5).astype("uint8")
     except Exception as e:
         print(f"[EVAL_BITS][WARN] Sliding-window prediction failed: {e}")
         import traceback
         traceback.print_exc()
         return
 
-    # -------------------- save --------------------
     npz_path = os.path.join(out_dir, "eval_bits.npz")
     W, stride = _infer_window_and_stride()
     np.savez(
         npz_path,
-        noisy_bits=noisy_bits.astype(np.uint8),
-        clean_bits=clean_bits.astype(np.uint8),
-        pred_bits=pred_bits.astype(np.uint8),
-        pred_probs=pred_probs.astype(np.float32),
+        noisy_bits=noisy_bits.astype("uint8"),
+        clean_bits=clean_bits.astype("uint8"),
+        pred_bits=pred_bits.astype("uint8"),
+        pred_probs=pred_probs.astype("float32"),
         meta_noisy_file=str(noisy_path),
         meta_clean_file=str(clean_path),
         meta_window=int(W),
@@ -1297,14 +1303,20 @@ def main():
     config_mgr.apply_overrides(args)
     config = config_mgr.config
 
-    # ------------------------------------------------------------------
-    # Recon loss policy: if unspecified, default to RMSE
-    # (do this BEFORE CLI injection so monitor policy sees rmse)
-    # ------------------------------------------------------------------
+    # Inject base/override paths for downstream debug printing (encoder_factory, etc.)
+    if isinstance(config, dict):
+        config["_base_config_path"] = str(args.config)
+        if args.config_override:
+            config["_override_path"] = str(args.config_override)
+
+    # Recon loss policy: default RMSE if unspecified
     _set_default_recon_rmse_if_unspecified(config)
 
     # Ensure CLI overrides are written into config dict for downstream modules
     _inject_cli_training_overrides_into_config(config, args)
+
+    # File caps (mem safety)
+    _inject_file_caps_into_config(config, args)
 
     # Normalize encoder/decoder type fields to prevent silent fallback
     _normalize_encoder_decoder_types(config)
@@ -1312,7 +1324,7 @@ def main():
     # Finalize HM enablement + force balance_ber=False when HM is on
     _finalize_hard_mining_enablement(config, args)
 
-    # Finalize RR enablement + force balance_ber=False when RR is on
+    # Finalize RR enablement + force balance_ber=False when RR is on (DEFAULT ON)
     _finalize_round_robin_enablement(config, args)
 
     # 4) Setup paths and output directory
@@ -1334,14 +1346,10 @@ def main():
     _debug_print_identity(config, out_dir)
     _print_training_mode_summary(config)
 
-    # ------------------------------------------------------------------
-    # Callbacks monitor: resolve ONCE, print it, and persist into config
-    # so CallbackFactory sees the same truth.
-    # ------------------------------------------------------------------
+    # Resolve and persist callback monitor
     _cb_monitor = _resolve_monitor_metric(config)
     print(f"[RUNNER] callbacks monitor metric: {_cb_monitor}")
 
-    # Persist into config for builders/callbacks.py (single source of truth)
     if isinstance(config, dict):
         tr = config.get("training")
         if not isinstance(tr, dict):
@@ -1377,8 +1385,7 @@ def main():
             except Exception as e:
                 print(f"[WARN] Failed to load weights from {wpath}: {e}")
         else:
-            print("[WARN] No checkpoint weights found. "
-                  "Evaluation will run with current model weights (likely random).")
+            print("[WARN] No checkpoint weights found. Evaluation will run with current model weights (likely random).")
             ckpt_dir = os.path.join(out_dir, "ckpt")
             if os.path.isdir(ckpt_dir):
                 _print_dir_tree(ckpt_dir, max_files=60)
@@ -1392,12 +1399,10 @@ def main():
         )
         evaluator.evaluate()
 
-        # Export eval bits if requested (config or CLI)
         ev_cfg = config.get("evaluation", {}) or {}
         if bool(args.eval_save_bits_npz) or ev_cfg.get("save_bits_npz") or ev_cfg.get("dump_eval_bits") or ev_cfg.get("write_eval_bits_npz"):
             _export_eval_bits_npz(vae, file_discovery, config, out_dir)
 
-        # Post-eval guardrail: ensure eval CSV exists
         eval_per_ber = os.path.join(out_dir, "eval_per_ber.csv")
         eval_per_file = os.path.join(out_dir, "eval_per_file.csv")
         if not os.path.exists(eval_per_ber):
@@ -1405,12 +1410,11 @@ def main():
             _print_dir_tree(out_dir)
         else:
             print(f"[OK] Found eval_per_ber.csv: {eval_per_ber}")
-
         if not os.path.exists(eval_per_file):
             print(f"[WARN] Missing expected artifact: {eval_per_file}")
 
         print(f"\n{'=' * 70}")
-        print(f"[DONE] Eval-only complete!")
+        print("[DONE] Eval-only complete!")
         print(f"Results saved to: {out_dir}")
         print(f"{'=' * 70}\n")
         return
@@ -1430,13 +1434,12 @@ def main():
     use_hard_mining = bool(hm_cfg.get("enabled", False))
 
     if use_hard_mining and use_round_robin:
-        print("[WARN] Both hard_mining and round_robin are enabled. "
-              "Using hard_mining trainer and ignoring round_robin trainer selection.")
+        print("[WARN] Both hard_mining and round_robin are enabled. Using hard_mining trainer and ignoring round_robin trainer selection.")
 
     # Default balance_ber behavior:
-    # - curriculum: usually unbalanced by design (handled inside curriculum trainer)
-    # - HM: forced False (handled by _finalize_hard_mining_enablement)
-    # - RR: forced False (handled by _finalize_round_robin_enablement)
+    # - curriculum: usually unbalanced by design
+    # - HM: forced False
+    # - RR: forced False
     # - standard: default True
     tr_cfg = config.setdefault("training", {})
     if isinstance(tr_cfg, dict) and ("balance_ber" not in tr_cfg):
@@ -1466,7 +1469,6 @@ def main():
             out_dir=out_dir
         )
     else:
-        # StandardTrainer uses a *prebuilt* training bundle (may select few files if train_files_per_ber is low).
         train_data = file_discovery.get_train_data(
             balance_by_ber=bool((config.get("training", {}) or {}).get("balance_ber", True))
         )
@@ -1479,7 +1481,6 @@ def main():
 
     trainer.train()
 
-    # Guardrail: show what trainer believes best_weights_path is
     if getattr(trainer, "best_weights_path", None):
         print(f"[INFO] trainer.best_weights_path={trainer.best_weights_path}")
 
@@ -1509,7 +1510,6 @@ def main():
     )
     evaluator.evaluate()
 
-    # Export eval bits if requested (config or CLI)
     ev_cfg = config.get("evaluation", {}) or {}
     if bool(args.eval_save_bits_npz) or ev_cfg.get("save_bits_npz") or ev_cfg.get("dump_eval_bits") or ev_cfg.get("write_eval_bits_npz"):
         _export_eval_bits_npz(vae, file_discovery, config, out_dir)
@@ -1531,7 +1531,7 @@ def main():
         print(f"[WARN] Missing ckpt dir: {ckpt_dir} (callbacks may be disabled or not writing)")
 
     print(f"\n{'=' * 70}")
-    print(f"[DONE] Experiment complete!")
+    print("[DONE] Experiment complete!")
     print(f"Results saved to: {out_dir}")
     print(f"{'=' * 70}\n")
 

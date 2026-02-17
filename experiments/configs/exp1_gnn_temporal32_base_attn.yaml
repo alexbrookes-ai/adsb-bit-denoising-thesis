@@ -1,10 +1,21 @@
 # exp1_gnn_temporal32_base_attn.yaml
 # --------------------------------------------------------------------
 # Same as base, but uses attention readout.
-# PATCH (2026-02-15): Force receptive field/window length to 129.
+#
+# DROP-IN (updated 2026-02-16 rev B):
+# - T=129 receptive field everywhere (center-only task)
+# - Option A: chain_dilated with expanded dilations (now honored by encoder_factory.py)
+# - Adds temporal attention block knobs supported by new encoder_factory.py:
+#     encoder.temporal_graph.depth
+#     encoder.temporal_graph.dropout
+#     encoder.temporal_graph.num_heads
+#     encoder.temporal_graph.ffn_mult
+#     encoder.temporal_graph.mask_dropout   (DropEdge-style for attention mask)
+# - Keeps RMSE everywhere, STANDARD trainer, RR/HM disabled
+# - Adds d_model mirrors so temporal encoder uses the intended width
+# --------------------------------------------------------------------
 
 seed: 1337
-
 model_type: vae
 
 # -----------------------------
@@ -12,6 +23,15 @@ model_type: vae
 # -----------------------------
 receptive_field: 129
 input_shape: [129, 32]   # back-compat / global hint
+seq_len: 129             # alias (some loaders use this)
+T: 129                   # alias
+
+# -----------------------------
+# Model width (for temporal encoder_factory.py)
+# IMPORTANT: encoder_factory temporal encoder reads config.d_model
+# so set this to match your encoder.hidden (128) unless you want different.
+# -----------------------------
+d_model: 128
 
 paths:
   noise_dir: data/Train_Validation
@@ -21,9 +41,18 @@ paths:
 data:
   train_bers: [10, 20, 30, 40]
   eval_bers:  [10, 20, 30, 40]
+
+  # Center-only semantics
   target_mode: center
   predict_center: true
   predict_window: false
+
+  # Window-length aliases (loader/windowing code often reads data.*)
+  receptive_field: 129
+  window_len: 129
+  window_size: 129
+  seq_len: 129
+  T: 129
 
 encoder:
   type: temporal_gnn_bit32
@@ -32,36 +61,47 @@ encoder:
   # Highest-priority signal for encoder_factory.build_encoder_inputs()
   input_shape: [129, 32]
 
+  # Keep for back-compat with other code paths (encoder_factory uses d_model)
   hidden: 128
   dropout: 0.0
 
   temporal_graph:
     enabled: true
 
-    # Use chain_dilated so dilations actually matter in encoder_factory.py
+    # Option A: expanded dilations (long-range reach without adding depth)
     topology: chain_dilated
-    dilations: [1, 2, 4, 8]
+    dilations: [1, 2, 4, 8, 16, 32, 64]
 
-    # These are consistent with T=129 (center=64). Only used for some topologies,
-    # but harmless to keep here for clarity/future changes.
+    # Consistent with T=129 (center=64)
     center_index: 64
     window_radius: 64
+
+    # --- NEW: temporal attention block knobs (encoder_factory.py rev B) ---
+    # Keep depth modest to avoid over-mixing; use dropout + mask_dropout instead.
+    depth: 2
+    dropout: 0.10          # applied to MHA + FFN (anti-collapse)
+    num_heads: 4
+    ffn_mult: 4.0
+    mask_dropout: 0.05     # DropEdge-style on allowed mask entries (keeps diagonal)
 
     rel_time_encoding:
       enabled: true
       mode: rel_dt
       dim: 16
-      dropout: 0.0
+      dropout: 0.10        # match block dropout (slight regularization)
 
+  # (Not used by the temporal attention encoder in encoder_factory.py, but harmless to keep
+  # for compatibility with other temporal_gnn implementations.)
   edge_weighting:
     mode: vector_sigmoid
     hidden: 64
     dropout: 0.0
 
+  # Attention readout (your existing config)
   readout: attn
   readout_attn:
     attn_dim: 64
-    dropout: 0.0
+    dropout: 0.10
 
 decoder:
   type: mlp
@@ -71,8 +111,12 @@ decoder:
 
 loss:
   recon_type: rmse
+  loss_type: rmse      # alias
+  name: rmse           # alias
+  metric: rmse         # alias
 
 training:
+  # Force STANDARD trainer (repo policy)
   trainer: standard
   trainer_type: standard
   train_loop: standard
@@ -80,6 +124,12 @@ training:
 
   epochs: 30
   batch_size: 32
+
+  # Window-length aliases (some trainers/dataloaders read training.*)
+  receptive_field: 129
+  window_len: 129
+  window_size: 129
+  T: 129
 
   # IMPORTANT: make callbacks monitor unambiguous (prevents val_total_loss fallback)
   monitor: val_reconstruction_loss
@@ -103,3 +153,4 @@ evaluation:
   n_per_ber: 100
   eval_mode: rmse
   metric_mode: rmse
+  force_rmse: true     # alias

@@ -26,7 +26,12 @@ Notes:
     - prediction (+ prob, if present) are NOT flipped
   This fixes the "pred/prob upside down" issue WITHOUT touching noisy/clean.
 
-PATCH (2026-02-16 rev E - WATCHDOG):
+PATCH (2026-02-16 rev F - UPDATED FOR NEW VAE BUILDER):
+- COMPATIBILITY: Updated to work with new encoder_factory.py and vae_builder.py
+- NEW: encoder_factory now wraps trunk in Model for proper variable tracking
+- NEW: VAE builder includes explicit build() call for weight initialization
+- CRITICAL: The new VAE builder automatically handles variable registration via build()
+- CRITICAL: encoder_factory wraps encoder trunk in Model internally for proper tracking
 - FIX: runner_flags_set now uses RunnerInfo.flags (removes undefined detected_flags bug).
 - Forces unbuffered runner: python -u + PYTHONUNBUFFERED=1.
 - Exp4-like printouts: extracts and prints last epoch/val metric line each refresh
@@ -35,6 +40,18 @@ PATCH (2026-02-16 rev E - WATCHDOG):
 - WATCHDOG: Detects stalled runs (no log growth for N seconds) and auto-retries.
 - UNBUFFERED: All print() statements use flush=True for real-time output.
 - MEMORY: Sets TensorFlow memory management env vars to prevent OOM hangs.
+
+WHAT CHANGED:
+1. No code changes needed in this experiment script!
+2. The new vae_builder.py now calls vae.build() internally after assembly
+3. The new encoder_factory.py wraps the trunk in a Model for proper variable tracking
+4. Weight loading will now work correctly without "orphan weights" warnings
+5. The VAE.predict_step() now properly returns recon_x instead of dictionary
+
+The experiment script continues to work as-is because:
+- It only provides config overrides via JSON
+- The runner (exp_runner.py) handles model instantiation via build_vae()
+- build_vae() now includes the critical build() and Model wrapping fixes
 """
 
 from __future__ import annotations
@@ -1376,6 +1393,10 @@ def main():
     print(f"monitor_metric={args.monitor_metric}", flush=True)
     print(f"watchdog: stall_timeout={args.stall_timeout_s}s max_retries={args.max_retries}", flush=True)
     print(f"out_root={out_root_abs}", flush=True)
+    print(f"\n[COMPATIBILITY] Updated for new VAE builder (2026-02-16 rev F)", flush=True)
+    print(f"[INFO] encoder_factory now wraps trunk in Model for variable tracking", flush=True)
+    print(f"[INFO] VAE builder includes explicit build() call for weight initialization", flush=True)
+    
     if (not bool(args.no_bit_plots)) and (not BITPLOTS_AVAILABLE):
         print("[BITPLOTS][WARN] numpy/matplotlib not available -> bit plots DISABLED (training will proceed).", flush=True)
 

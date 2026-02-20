@@ -40,34 +40,51 @@ class VAE(Model):
         return [self.total_loss_tracker, self.recon_loss_tracker, self.kl_loss_tracker]
 
     def build(self, input_shape):
-        """Forces variable registration via a concrete dummy pass."""
+        """Forces variable registration via a concrete dummy pass (x_in + optional adj_in)."""
         if self._built_once:
             return
 
-        # 1. Extract shape for the dummy pass
+        # 1) Determine encoder input signature (names)
+        try:
+            enc_inputs = getattr(self.encoder, "inputs", None)  # list of KerasTensors if Functional
+            enc_names = [getattr(t, "name", "") for t in (enc_inputs or [])]
+        except Exception:
+            enc_inputs, enc_names = None, []
+
+        expects_adj = any("adj_in" in (n or "") for n in enc_names)
+
+        # 2) Extract x_in shape for dummy pass
         if isinstance(input_shape, dict):
             core_shape = input_shape.get("x_in", input_shape.get("x", None))
-            if core_shape is None: 
+            if core_shape is None:
                 core_shape = list(input_shape.values())[0]
         else:
-            core_shape = input_shape
+            core_shape = input_shape  # typically (None, T, F)
 
-        # 2. Convert (None, T, D) to (1, T, D) for concrete tensor creation
-        # We replace None/Strings with 1 to create a valid initialization batch
-        static_shape = [
-            s if (s is not None and not isinstance(s, str)) else 1 
-            for s in core_shape
-        ]
-        
-        # 3. Dummy pass to initialize all sub-layer weights (GNN, Attention, etc.)
+        # 3) Convert (None, T, F) to concrete (B, T, F)
+        static_shape = [s if (s is not None and not isinstance(s, str)) else 1 for s in core_shape]
+        if len(static_shape) != 3:
+            raise ValueError(f"[VAE.build] Expected input shape (B,T,F), got {static_shape}")
+
+        B, T, F = static_shape[0], static_shape[1], static_shape[2]
+
+        # 4) Dummy pass to initialize all sub-layer weights
         try:
-            dummy_tensor = tf.zeros(static_shape)
-            _ = self.call(dummy_tensor, training=False)
+            dummy_x = tf.zeros((B, T, F), dtype=tf.float32)
+
+            if expects_adj:
+                # Must match encoder_factory: adj_in shape = (T-1, 4, 4)
+                dummy_adj = tf.zeros((B, max(0, T - 1), 4, 4), dtype=tf.float32)
+                _ = self.call({"x_in": dummy_x, "adj_in": dummy_adj}, training=False)
+            else:
+                _ = self.call({"x_in": dummy_x}, training=False)
+
         except Exception as e:
-            print(f"[VAE.build] Warning: Dummy pass failed (this is often okay): {e}")
+            print(f"[VAE.build] Warning: Dummy pass failed (this may be okay): {e}")
 
         self._built_once = True
         super().build(input_shape)
+
 
     def call(self, inputs, training: bool = False):
         x_in = _as_named_inputs(inputs)

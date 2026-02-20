@@ -1,25 +1,38 @@
 """
 TF dataset construction.
 
-DROP-IN (updated 2026-01-18)
+DROP-IN (updated 2026-02-17)  [REV: deterministic tf.data options + deterministic shuffle controls]
 
-Updates / Guardrails:
-- Keeps the exact same public API:
+Keeps the exact same public API:
     * load_pair(noise_path, clean_path) -> dict(X, Y, meta, input_shape)
     * make_tf_dataset(X, Y, A, batch_size, shuffle) -> tf.data.Dataset
-- Normalizes loader return formats robustly and ensures X/Y are numpy arrays.
-- Adds lightweight shape validation (helps catch silent loader issues early).
-- Ensures dtypes are TensorFlow-friendly (defaults to float32 if float-like).
-- Uses a deterministic shuffle seed if config['seed'] present, while still
-  reshuffling each iteration (TF uses seed + counter internally).
-- Avoids huge shuffle buffers (caps at 4096 by default).
+
+What changed (to address nondeterminism / "random remainder bits" suspicion):
+- Adds config-driven tf.data determinism controls:
+    dataset:
+      deterministic: bool                  # default False
+      reshuffle_each_iteration: bool       # default True (unless deterministic=True and not set -> defaults False)
+      shuffle_seed: int | None             # default uses config['seed']
+      shuffle_buffer: int                 # default 4096
+      prefetch: int | 'AUTOTUNE'           # default AUTOTUNE
+      drop_remainder: bool                # default False (keeps all samples)
+- When dataset.deterministic=True:
+    * Applies tf.data.Options().experimental_deterministic = True
+    * Defaults reshuffle_each_iteration=False (unless user explicitly sets it)
+    * Uses a fixed shuffle seed (still respects 'shuffle' argument)
+- Adds lightweight, explicit debug prints for dataset knobs (one-line).
+- Keeps dtype casting rules: float-like -> float32, ints/bools preserved (bitfields).
+
+Notes:
+- This makes feeding and ordering deterministic; it does not by itself make GPU math deterministic.
+  Deterministic GPU ops should be enabled in environment setup (TF_DETERMINISTIC_OPS / enable_op_determinism).
 """
 
 from __future__ import annotations
 
 import numpy as np
 import tensorflow as tf
-from typing import Optional
+from typing import Optional, Any
 
 
 class DatasetBuilder:
@@ -33,14 +46,58 @@ class DatasetBuilder:
 
         # Optional dataset knobs (safe defaults)
         ds_cfg = (self.config.get("dataset", {}) or {})
+        if not isinstance(ds_cfg, dict):
+            ds_cfg = {}
+
         self.shuffle_buffer = int(ds_cfg.get("shuffle_buffer", 4096))
-        self.prefetch = ds_cfg.get("prefetch", tf.data.AUTOTUNE)
+
+        # Prefetch: allow int, None, or 'AUTOTUNE'
+        pf = ds_cfg.get("prefetch", tf.data.AUTOTUNE)
+        if isinstance(pf, str) and pf.strip().lower() == "autotune":
+            pf = tf.data.AUTOTUNE
+        self.prefetch = pf
+
+        # Determinism knobs
+        self.deterministic = bool(ds_cfg.get("deterministic", False))
+
+        # reshuffle_each_iteration default:
+        #   - if explicitly provided, honor it
+        #   - else if deterministic=True => default False (stable epoch ordering)
+        #   - else default True (good mixing)
+        if "reshuffle_each_iteration" in ds_cfg:
+            self.reshuffle_each_iteration = bool(ds_cfg.get("reshuffle_each_iteration", True))
+        else:
+            self.reshuffle_each_iteration = (not self.deterministic)
+
+        # Drop remainder (off by default)
+        self.drop_remainder = bool(ds_cfg.get("drop_remainder", False))
 
         # Use config seed if available for deterministic dataset shuffles
         try:
-            self.seed = int(self.config.get("seed", 1337))
+            base_seed = int(self.config.get("seed", 1337))
         except Exception:
-            self.seed = 1337
+            base_seed = 1337
+
+        # Optional override for shuffle seed
+        ss = ds_cfg.get("shuffle_seed", None)
+        if ss is None:
+            self.seed = base_seed
+        else:
+            try:
+                self.seed = int(ss)
+            except Exception:
+                self.seed = base_seed
+
+        # One-line debug (kept short)
+        print(
+            "[DATASET] "
+            f"deterministic={self.deterministic} "
+            f"shuffle_buffer={self.shuffle_buffer} "
+            f"seed={self.seed} "
+            f"reshuffle_each_iteration={self.reshuffle_each_iteration} "
+            f"drop_remainder={self.drop_remainder} "
+            f"prefetch={'AUTOTUNE' if self.prefetch is tf.data.AUTOTUNE else self.prefetch}"
+        )
 
     def load_pair(self, noise_path: str, clean_path: str) -> dict:
         """
@@ -141,6 +198,21 @@ class DatasetBuilder:
             return arr.astype(np.float32, copy=False)
         return arr
 
+    def _apply_tfdata_options(self, ds: tf.data.Dataset) -> tf.data.Dataset:
+        """
+        Apply tf.data.Options determinism controls if enabled.
+        """
+        if not self.deterministic:
+            return ds
+        try:
+            opts = tf.data.Options()
+            # TF uses this flag name; on older TF it may still exist. Best-effort.
+            opts.experimental_deterministic = True
+            ds = ds.with_options(opts)
+        except Exception as e:
+            print(f"[DATASET][WARN] Could not set tf.data deterministic options: {e}")
+        return ds
+
     def make_tf_dataset(
         self,
         X: np.ndarray,
@@ -167,9 +239,21 @@ class DatasetBuilder:
         else:
             ds = tf.data.Dataset.from_tensor_slices((X, Y))
 
+        # Apply deterministic ordering at the pipeline level (when enabled)
+        ds = self._apply_tfdata_options(ds)
+
         if shuffle and len(X) > 0:
             buf = min(int(len(X)), int(self.shuffle_buffer))
-            # seed provides run-level determinism; reshuffle_each_iteration keeps epochs mixed
-            ds = ds.shuffle(buf, seed=self.seed, reshuffle_each_iteration=True)
+            # seed provides run-level determinism; reshuffle_each_iteration controls epoch ordering
+            ds = ds.shuffle(
+                buffer_size=buf,
+                seed=int(self.seed),
+                reshuffle_each_iteration=bool(self.reshuffle_each_iteration),
+            )
 
-        return ds.batch(int(batch_size)).prefetch(self.prefetch)
+        ds = ds.batch(int(batch_size), drop_remainder=bool(self.drop_remainder))
+
+        # Prefetch last
+        if self.prefetch is None:
+            return ds
+        return ds.prefetch(self.prefetch)

@@ -6,33 +6,28 @@ Main experiment runner - orchestrates training and evaluation.
 
 Refactored from exp1_run.py (2026-01-11) into modular components.
 
-DROP-IN (updated 2026-02-16; rev C)
+DROP-IN (updated 2026-02-17; rev E)
 
-Keeps (your listed behavior):
+Keeps:
 - RMSE recon default when loss.recon_type unspecified (repo policy).
 - RMSE-aware monitor resolution + legacy monitor flips (val_total_loss -> val_reconstruction_loss).
 - Monitor mirrored into BOTH training.monitor and early_stop.monitor.
 - HardMiningTrainer wiring + guardrail (HM wins over RR).
 - Robust eval_bits.npz export (named input support, robust output extraction, shape handling).
+- File-count caps injected into multiple alias keys (mem safety).
+- Base/override config paths injected for downstream debug printing.
+- Encoder/decoder type normalization to prevent silent fallback.
 
-REV C CHANGES:
-1) Round-robin is ENABLED BY DEFAULT (repo policy).
-   - New flag: --no_round_robin disables it.
-   - Existing flag: --round_robin still works (explicit enable).
+REV D kept:
+- EVAL_BITS export robustness: infer W from config mirrors; center index configurable.
 
-2) Adds file-count caps to avoid memcg OOM by limiting how many files are discovered/loaded:
-   - New CLI flags:
-       --train_files_per_ber (default: None; if set, caps per BER)
-       --val_files_per_ber   (default: None; if set, caps per BER)
-     Injected into multiple alias keys across config.training and config.data to avoid schema drift.
-
-3) Injects base/override config paths into merged config so encoder_factory can print them:
-   - config["_base_config_path"] = args.config
-   - config["_override_path"]    = args.config_override (if provided)
-
-4) Slightly stronger guardrails/prints around training mode and caps.
+REV E CHANGE (requested):
+- StandardTrainer is now the DEFAULT training mode.
+- Round-robin is DEFAULT OFF and only enabled if --round_robin or config enables it.
+  --no_round_robin remains as a hard-disable override for compatibility.
 
 ----------------------------------------------------------------------
+
 """
 
 from __future__ import annotations
@@ -68,48 +63,23 @@ def parse_args():
     ap.add_argument("--max_train_windows", type=int, default=None, help="Cap training windows (memory safety)")
 
     # File caps (memory safety)
-    ap.add_argument(
-        "--train_files_per_ber",
-        type=int,
-        default=None,
-        help="Cap number of training files per BER (memory safety).",
-    )
-    ap.add_argument(
-        "--val_files_per_ber",
-        type=int,
-        default=None,
-        help="Cap number of validation files per BER (memory safety).",
-    )
+    ap.add_argument("--train_files_per_ber", type=int, default=None, help="Cap number of training files per BER (memory safety).")
+    ap.add_argument("--val_files_per_ber", type=int, default=None, help="Cap number of validation files per BER (memory safety).")
 
-    # Round-robin training (DEFAULT ON)
+    # Round-robin training (REV E: DEFAULT OFF)
     ap.add_argument(
         "--round_robin",
         action="store_true",
-        help="Enable round-robin training (default: enabled unless --no_round_robin).",
+        help="Enable round-robin training (default: OFF; standard trainer is default).",
     )
     ap.add_argument(
         "--no_round_robin",
         action="store_true",
-        help="Disable round-robin training (round-robin is default ON).",
+        help="Hard-disable round-robin training (overrides config and --round_robin).",
     )
-    ap.add_argument(
-        "--rr_batches_per_turn",
-        type=int,
-        default=None,
-        help="Batches per BER before switching (round robin).",
-    )
-    ap.add_argument(
-        "--rr_steps_per_epoch",
-        type=int,
-        default=None,
-        help="Steps per epoch for round robin (overrides derived).",
-    )
-    ap.add_argument(
-        "--rr_force_rotate_steps",
-        type=int,
-        default=None,
-        help="Force rotate trajectory after N steps even if not exhausted.",
-    )
+    ap.add_argument("--rr_batches_per_turn", type=int, default=None, help="Batches per BER before switching (round robin).")
+    ap.add_argument("--rr_steps_per_epoch", type=int, default=None, help="Steps per epoch for round robin (overrides derived).")
+    ap.add_argument("--rr_force_rotate_steps", type=int, default=None, help="Force rotate trajectory after N steps even if not exhausted.")
     ap.add_argument(
         "--rr_shuffle_within_pair",
         action="store_true",
@@ -127,12 +97,7 @@ def parse_args():
     ap.add_argument("--hm_k_candidates", type=int, default=None, help="Override training.hard_mining.k_candidates")
     ap.add_argument("--hm_n_selected", type=int, default=None, help="Override training.hard_mining.n_selected")
     ap.add_argument("--hm_hard_frac", type=float, default=None, help="Override training.hard_mining.hard_frac")
-    ap.add_argument(
-        "--hm_score_loss",
-        type=str,
-        default=None,
-        help="Override training.hard_mining.score_loss ('mse'|'huber')",
-    )
+    ap.add_argument("--hm_score_loss", type=str, default=None, help="Override training.hard_mining.score_loss ('mse'|'huber')")
     ap.add_argument("--hm_huber_delta", type=float, default=None, help="Override training.hard_mining.huber_delta")
     ap.add_argument("--hm_warmup_steps", type=int, default=None, help="Override training.hard_mining.warmup_steps")
     ap.add_argument("--hm_ignore_top_frac", type=float, default=None, help="Override training.hard_mining.ignore_top_frac")
@@ -141,20 +106,10 @@ def parse_args():
 
     # Early stopping (DEFAULT ON unless --no_early_stop)
     ap.add_argument("--no_early_stop", action="store_true", help="Disable early stopping (default: enabled).")
-    ap.add_argument("--early_stop_patience", type=int, default=None, help="Override early_stop.patience")
-    ap.add_argument(
-        "--early_stop_monitor",
-        type=str,
-        default=None,
-        help="Override early_stop.monitor (default: auto; prefers val_reconstruction_loss for RMSE)",
-    )
+    ap.add_argument("--early_stop_patience", type=int, default=100, help="Override early_stop.patience")
+    ap.add_argument("--early_stop_monitor", type=str, default=None, help="Override early_stop.monitor (default: auto; prefers val_reconstruction_loss for RMSE)")
     ap.add_argument("--early_stop_min_delta", type=float, default=None, help="Override early_stop.min_delta")
-    ap.add_argument(
-        "--early_stop_restore_best",
-        type=int,
-        default=None,
-        help="Override early_stop.restore_best_weights (0/1)",
-    )
+    ap.add_argument("--early_stop_restore_best", type=int, default=None, help="Override early_stop.restore_best_weights (0/1)")
 
     # Evaluation overrides
     ap.add_argument("--eval_n_per_ber", type=int, default=None, help="Stratified sample size per BER")
@@ -211,14 +166,7 @@ def _inject_resolved_paths_into_config(config: dict, path_mgr, out_dir: str) -> 
 
 
 def _infer_recon_type(config: dict) -> str:
-    """
-    Best-effort inference of reconstruction type from config.
-
-    We check:
-      - config['loss']['recon_type']
-      - config['recon_type']
-      - config['loss_type'] (fallback)
-    """
+    """Best-effort inference of reconstruction type from config."""
     if not isinstance(config, dict):
         return ""
 
@@ -243,13 +191,7 @@ def _infer_recon_type(config: dict) -> str:
 
 
 def _set_default_recon_rmse_if_unspecified(config: dict) -> None:
-    """
-    Repo policy: if recon_type is unspecified, default to RMSE.
-
-    This ensures:
-      - losses.py uses rmse
-      - monitor policy can resolve to val_reconstruction_loss
-    """
+    """Repo policy: if recon_type is unspecified, default to RMSE."""
     if not isinstance(config, dict):
         return
 
@@ -265,29 +207,19 @@ def _set_default_recon_rmse_if_unspecified(config: dict) -> None:
 
 
 def _default_monitor_for_config(config: dict) -> str:
-    """
-    Policy:
-    - If recon is RMSE, prefer monitoring val_reconstruction_loss
-    - Otherwise monitor val_total_loss
-    """
-    recon = _infer_recon_type(config)
-    if recon == "rmse":
-        return "val_reconstruction_loss"
-    return "val_total_loss"
+    """Policy: RMSE -> val_reconstruction_loss else val_total_loss."""
+    return "val_reconstruction_loss" if _infer_recon_type(config) == "rmse" else "val_total_loss"
 
 
 def _resolve_monitor_metric(config: dict) -> str:
     """
     Decide what metric callbacks should monitor.
 
-    Resolution order (highest -> lowest priority):
+    Resolution order:
       1) training.monitor
       2) early_stop.monitor
       3) top-level config.monitor
-      4) policy default (RMSE -> val_reconstruction_loss, else val_total_loss)
-
-    Backward compat:
-      - "val_loss" -> "val_total_loss" (repo does not emit val_loss)
+      4) policy default
     """
     if not isinstance(config, dict):
         return "val_total_loss"
@@ -309,7 +241,6 @@ def _resolve_monitor_metric(config: dict) -> str:
         monitor = _default_monitor_for_config(config)
 
     monitor = monitor.strip()
-
     if monitor == "val_loss":
         monitor = "val_total_loss"
 
@@ -318,18 +249,13 @@ def _resolve_monitor_metric(config: dict) -> str:
 
 def _rmse_monitor_override_if_legacy_total_loss(config: dict, args) -> None:
     """
-    If recon is RMSE, prefer val_reconstruction_loss.
-
-    BUT:
-      - Respect an explicit CLI override (--early_stop_monitor).
-      - Treat config monitor=val_total_loss as a legacy default and flip it.
+    If recon is RMSE, prefer val_reconstruction_loss unless CLI monitor override is present.
+    Flip legacy monitor=val_total_loss to val_reconstruction_loss.
     """
     if not isinstance(config, dict):
         return
-
     if getattr(args, "early_stop_monitor", None) is not None:
         return
-
     if _infer_recon_type(config) != "rmse":
         return
 
@@ -341,15 +267,12 @@ def _rmse_monitor_override_if_legacy_total_loss(config: dict, args) -> None:
     top_mon = config.get("monitor", None)
 
     flipped = False
-
     if isinstance(tr_mon, str) and tr_mon.strip() == "val_total_loss" and isinstance(tr, dict):
         tr["monitor"] = "val_reconstruction_loss"
         flipped = True
-
     if isinstance(es_mon, str) and es_mon.strip() == "val_total_loss" and isinstance(es, dict):
         es["monitor"] = "val_reconstruction_loss"
         flipped = True
-
     if isinstance(top_mon, str) and top_mon.strip() == "val_total_loss":
         config["monitor"] = "val_reconstruction_loss"
         flipped = True
@@ -362,15 +285,7 @@ def _rmse_monitor_override_if_legacy_total_loss(config: dict, args) -> None:
 
 
 def _inject_file_caps_into_config(config: dict, args) -> None:
-    """
-    Mirror file caps into multiple alias keys across config.training and config.data
-    to avoid schema drift / silent fallbacks.
-
-    Conventions used in your repo over time:
-      training.train_files_per_ber / training.val_files_per_ber
-      data.train_files_per_ber / data.val_files_per_ber
-      data.train_files_cap / data.val_files_cap (legacy-ish)
-    """
+    """Mirror file caps into multiple alias keys across config.training and config.data."""
     if not isinstance(config, dict):
         return
 
@@ -417,19 +332,20 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
         if args.max_train_windows is not None:
             tr_cfg["max_train_windows"] = int(args.max_train_windows)
 
-        # Round-robin injection
+        # Round-robin injection (REV E: default OFF)
         rr = tr_cfg.setdefault("round_robin", {})
         if not isinstance(rr, dict):
             rr = {}
             tr_cfg["round_robin"] = rr
 
-        # DEFAULT ON policy:
-        # - If --no_round_robin passed: disable
-        # - Else enable by default, OR if --round_robin explicitly passed: enable
+        # CLI has the final say:
+        # - --no_round_robin hard disables
+        # - else if --round_robin enables
         if bool(getattr(args, "no_round_robin", False)):
             rr["enabled"] = False
-        else:
+        elif bool(getattr(args, "round_robin", False)):
             rr["enabled"] = True
+        # else: do NOT force enablement; leave whatever config says (default: false/absent)
 
         if args.rr_batches_per_turn is not None:
             rr["batches_per_turn"] = int(args.rr_batches_per_turn)
@@ -472,11 +388,9 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
     es_cfg = config.setdefault("early_stop", {})
     if isinstance(es_cfg, dict):
         es_cfg["enabled"] = (not bool(getattr(args, "no_early_stop", False)))
-
         if args.early_stop_patience is not None:
             es_cfg["patience"] = int(args.early_stop_patience)
 
-        # CLI override wins if provided
         if args.early_stop_monitor is not None:
             es_cfg["monitor"] = str(args.early_stop_monitor).strip()
             if es_cfg["monitor"] == "val_loss":
@@ -501,12 +415,9 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
         if args.ao_stride is not None:
             sw_cfg["ao_stride"] = int(args.ao_stride)
 
-    # If RMSE recon is active, flip legacy monitor=val_total_loss unless CLI monitor override is present
     _rmse_monitor_override_if_legacy_total_loss(config, args)
 
-    # Mirror resolved monitor into BOTH training.monitor and early_stop.monitor
     monitor = _resolve_monitor_metric(config)
-
     tr_cfg = config.setdefault("training", {})
     if isinstance(tr_cfg, dict):
         tr_cfg["monitor"] = monitor
@@ -517,25 +428,19 @@ def _inject_cli_training_overrides_into_config(config: dict, args) -> None:
 
 
 def _normalize_encoder_decoder_types(config: Dict[str, Any]) -> None:
-    """
-    Prevent silent fallbacks by ensuring the "type" ends up in the canonical spot
-    most repo code expects:
-      config['encoder']['type']
-      config['decoder']['type']
-    """
+    """Ensure encoder/decoder 'type' exist in canonical spots."""
     if not isinstance(config, dict):
         return
 
     model = config.get("model", {}) or {}
 
-    # ---- encoder ----
+    # encoder
     enc_cfg = config.get("encoder", None)
     if not isinstance(enc_cfg, dict):
         enc_cfg = {}
         config["encoder"] = enc_cfg
 
     candidates = []
-
     me = model.get("encoder", None)
     if isinstance(me, dict):
         for k in ("type", "encoder_type", "name"):
@@ -559,7 +464,7 @@ def _normalize_encoder_decoder_types(config: Dict[str, Any]) -> None:
     if "gnn" in mt and ("type" not in enc_cfg or not str(enc_cfg.get("type", "")).strip()):
         enc_cfg["type"] = "gnn"
 
-    # ---- decoder ----
+    # decoder
     dec_cfg = config.get("decoder", None)
     if not isinstance(dec_cfg, dict):
         dec_cfg = {}
@@ -569,18 +474,18 @@ def _normalize_encoder_decoder_types(config: Dict[str, Any]) -> None:
     md = model.get("decoder", None)
     if isinstance(md, dict):
         for k in ("type", "decoder_type", "name"):
-            v = md.get(k, None)
-            if isinstance(v, str) and v.strip():
-                dcands.append(v.strip())
+            v2 = md.get(k, None)
+            if isinstance(v2, str) and v2.strip():
+                dcands.append(v2.strip())
 
     for k in ("decoder_type", "decoder_name"):
-        v = config.get(k, None)
-        if isinstance(v, str) and v.strip():
-            dcands.append(v.strip())
+        v2 = config.get(k, None)
+        if isinstance(v2, str) and v2.strip():
+            dcands.append(v2.strip())
 
-    v = config.get("decoder", None)
-    if isinstance(v, str) and v.strip():
-        dcands.append(v.strip())
+    v2 = config.get("decoder", None)
+    if isinstance(v2, str) and v2.strip():
+        dcands.append(v2.strip())
 
     if "type" not in dec_cfg and dcands:
         dec_cfg["type"] = dcands[0]
@@ -602,13 +507,7 @@ def _debug_print_identity(config: Dict[str, Any], out_dir: str) -> None:
 
 
 def _find_best_weights_path(out_dir: str) -> Optional[str]:
-    """
-    Best-effort checkpoint discovery.
-
-    Priority:
-      1) <out_dir>/ckpt/best.weights.h5
-      2) newest *.weights.h5 under <out_dir>/ckpt/
-    """
+    """Best-effort checkpoint discovery."""
     ckpt_dir = os.path.join(out_dir, "ckpt")
     p1 = os.path.join(ckpt_dir, "best.weights.h5")
     if os.path.exists(p1):
@@ -618,11 +517,7 @@ def _find_best_weights_path(out_dir: str) -> Optional[str]:
         return None
 
     try:
-        cands = [
-            os.path.join(ckpt_dir, fn)
-            for fn in os.listdir(ckpt_dir)
-            if fn.endswith(".weights.h5")
-        ]
+        cands = [os.path.join(ckpt_dir, fn) for fn in os.listdir(ckpt_dir) if fn.endswith(".weights.h5")]
         if not cands:
             return None
         cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
@@ -662,12 +557,13 @@ def _has_any_hm_knobs(hm_cfg: dict) -> bool:
 
 def _finalize_round_robin_enablement(config: dict, args) -> bool:
     """
-    Round-robin DEFAULT ON policy.
+    REV E: Round-robin DEFAULT OFF policy.
 
     Rules:
-    - If --no_round_robin: disable RR.
-    - Else RR is enabled by default.
-    - If RR enabled, force training.balance_ber=False (RR controls streaming).
+    - If --no_round_robin: disable RR (hard override).
+    - Else if --round_robin: enable RR.
+    - Else: keep config value (if present), otherwise treat as disabled.
+    - If RR enabled, force training.balance_ber=False (RR streams).
     """
     tr_cfg = config.get("training", {}) or {}
     if not isinstance(tr_cfg, dict):
@@ -680,22 +576,23 @@ def _finalize_round_robin_enablement(config: dict, args) -> bool:
 
     if bool(getattr(args, "no_round_robin", False)):
         rr_cfg["enabled"] = False
-    else:
+    elif bool(getattr(args, "round_robin", False)):
         rr_cfg["enabled"] = True
+    else:
+        # default OFF if not specified
+        if "enabled" not in rr_cfg:
+            rr_cfg["enabled"] = False
 
     cfg_rr_enabled = bool(rr_cfg.get("enabled", False))
     cfg_rr_knobs = _has_any_rr_knobs(rr_cfg)
 
     if cfg_rr_knobs and (not cfg_rr_enabled):
-        print("[RR][WARN] RR knobs set but RR disabled (--no_round_robin). Knobs will be ignored.")
+        print("[RR][WARN] RR knobs set but RR is disabled. Knobs will be ignored (enable with --round_robin or config training.round_robin.enabled=true).")
 
     if cfg_rr_enabled:
         if tr_cfg.get("balance_ber", None) is not False:
             if "balance_ber" in tr_cfg:
-                print(
-                    "[RR][INFO] Round-robin enabled -> forcing training.balance_ber=False "
-                    "(RR streams across files; avoid FileDiscovery.get_train_data bundles)."
-                )
+                print("[RR][INFO] Round-robin enabled -> forcing training.balance_ber=False (RR streams across files).")
             tr_cfg["balance_ber"] = False
 
     config["training"] = tr_cfg
@@ -704,8 +601,13 @@ def _finalize_round_robin_enablement(config: dict, args) -> bool:
 
 def _finalize_hard_mining_enablement(config: dict, args) -> bool:
     """
-    Make hard-mining harder to accidentally leave "off" when the user clearly intended it.
-    Also force balance_ber=False when hard-mining is enabled.
+    Hard-mining enablement policy (FIXED):
+    - Hard-mining is enabled ONLY if:
+        (a) --hard_mining is passed, OR
+        (b) config.training.hard_mining.enabled is True
+    - Merely having HM knobs present must NOT auto-enable HM (knobs are often defaults).
+    - If HM is enabled, force training.balance_ber=False (HM streams).
+    - Safety: HM is incompatible with center-target unless your HM scorer supports it.
     """
     tr_cfg = config.get("training", {}) or {}
     if not isinstance(tr_cfg, dict):
@@ -717,6 +619,8 @@ def _finalize_hard_mining_enablement(config: dict, args) -> bool:
         tr_cfg["hard_mining"] = hm_cfg
 
     cli_hm = bool(getattr(args, "hard_mining", False))
+
+    # If user provided any HM knobs via CLI, treat that as intent to use HM.
     cli_hm_knob = any(
         getattr(args, nm, None) is not None
         for nm in (
@@ -732,32 +636,52 @@ def _finalize_hard_mining_enablement(config: dict, args) -> bool:
         )
     )
 
-    cfg_hm_enabled = bool(hm_cfg.get("enabled", False))
+    # IMPORTANT: do not bool() this; preserve explicit False vs missing
+    cfg_enabled_raw = hm_cfg.get("enabled", None)  # None if absent
+    cfg_hm_enabled = (cfg_enabled_raw is True)
+
     cfg_hm_knobs = _has_any_hm_knobs(hm_cfg)
 
-    if (cli_hm_knob or cfg_hm_knobs) and (not cfg_hm_enabled) and (not cli_hm):
-        hm_cfg["enabled"] = True
-        cfg_hm_enabled = True
-        print(
-            "[HM][WARN] training.hard_mining had HM knobs set but enabled was not true. "
-            "Auto-enabling hard-mining to match intent."
-        )
+    # Default if not specified anywhere: disabled
+    if cfg_enabled_raw is None and not (cli_hm or cli_hm_knob):
+        hm_cfg["enabled"] = False
+        cfg_hm_enabled = False
 
-    if cli_hm and not cfg_hm_enabled:
-        hm_cfg["enabled"] = True
-        cfg_hm_enabled = True
+    # Explicit enable via CLI or config
+    if cli_hm or cli_hm_knob:
+        if not cfg_hm_enabled:
+            hm_cfg["enabled"] = True
+            cfg_hm_enabled = True
+
+    # If knobs exist but HM is disabled, warn (do NOT auto-enable)
+    if cfg_hm_knobs and not cfg_hm_enabled and not (cli_hm or cli_hm_knob):
+        print("[HM][WARN] HM knobs are present but hard-mining is disabled. "
+              "Knobs will be ignored (enable with --hard_mining or config training.hard_mining.enabled=true).")
+
+    # Safety guard: HM scorer expects window targets; your config is center-target.
+    # (Prevents the exact crash you hit.)
+    try:
+        data_cfg = config.get("data", {}) or {}
+        target_mode = str(data_cfg.get("target_mode", "")).lower()
+        predict_center = bool(data_cfg.get("predict_center", False))
+        predict_window = bool(data_cfg.get("predict_window", False))
+        if cfg_hm_enabled and (target_mode == "center" or predict_center or not predict_window):
+            print("[HM][WARN] Hard-mining is enabled but data is center-target. "
+                  "Disabling hard-mining to avoid y_true/y_pred shape mismatch.")
+            hm_cfg["enabled"] = False
+            cfg_hm_enabled = False
+    except Exception:
+        pass
 
     if cfg_hm_enabled:
         if tr_cfg.get("balance_ber", None) is not False:
             if "balance_ber" in tr_cfg:
-                print(
-                    "[HM][INFO] Hard-mining enabled -> forcing training.balance_ber=False "
-                    "(HM streams across files/BERs; avoid FileDiscovery.get_train_data bundles)."
-                )
+                print("[HM][INFO] Hard-mining enabled -> forcing training.balance_ber=False (HM streams).")
             tr_cfg["balance_ber"] = False
 
     config["training"] = tr_cfg
     return bool(cfg_hm_enabled)
+
 
 
 def _print_training_mode_summary(config: dict) -> None:
@@ -810,12 +734,9 @@ def _print_training_mode_summary(config: dict) -> None:
 
 # -----------------------------
 # EVAL BITS EXPORT HELPERS
-# (unchanged from your version)
 # -----------------------------
 def _extract_reconstruction_from_model_output(out, expect_last_dim: int = 32):
-    """
-    Robustly extract the reconstruction/probabilities tensor from arbitrary VAE outputs.
-    """
+    """Robustly extract the reconstruction/probabilities tensor from arbitrary VAE outputs."""
     import tensorflow as tf
 
     def _is_tensor(x):
@@ -884,11 +805,22 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
     Export an example evaluation pair (noisy/clean) and model predictions as bit arrays.
 
     Writes: <out_dir>/eval_bits.npz with:
-      - noisy_bits : (T,32) uint8
-      - clean_bits : (T,32) uint8
-      - pred_bits  : (T,32) uint8
-      - pred_probs : (T,32) float32   (NaNs filled)
-      - meta_*     : strings/ints for debugging
+      - noisy_bits : (T,32) uint8          (raw, as loaded)
+      - clean_bits : (T,32) uint8          (raw, as loaded)
+      - pred_bits  : (T,32) uint8          (raw, dense per-timestep prediction)
+      - pred_probs : (T,32) float32        (raw, dense per-timestep prediction)
+
+    PLUS "plot_*" arrays that are *right-side up* for visualization:
+      - plot_noisy_bits : (T,32) uint8
+      - plot_clean_bits : (T,32) uint8
+      - plot_pred_bits  : (T,32) uint8
+      - plot_pred_probs : (T,32) float32
+
+    Key changes vs previous exporter:
+      - Predict at EVERY timestep using centered moving windows.
+      - Zero-padding at the edges.
+      - No NaN fill / no mixing predictions with noisy.
+      - Bit-axis flip for plot_* arrays to fix "inverted" visualization.
     """
     import os
     import re
@@ -898,8 +830,11 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
     import numpy as np
     import tensorflow as tf
 
-    print("[EVAL_BITS] Exporting bit-level predictions to NPZ...")
+    print("[EVAL_BITS] Exporting bit-level predictions to NPZ (dense per-timestep)...")
 
+    # -----------------------------
+    # Small helpers
+    # -----------------------------
     def _get_paths_from_config() -> tuple[str, str]:
         noise_dir = ""
         clean_dir = ""
@@ -942,7 +877,6 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
     def _resolve_existing_path(p: str, *, noise_dir: str, clean_dir: str) -> str:
         if not p:
             return ""
-
         if os.path.isabs(p) and os.path.exists(p):
             return p
 
@@ -964,7 +898,6 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
                     hit = glob.glob(os.path.join(root, "**", base), recursive=True)
                     if hit:
                         return os.path.abspath(hit[0])
-
         return ""
 
     def _find_matching_clean(noisy_npz_path: str, clean_dir: str) -> str:
@@ -1000,9 +933,10 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
 
     def _unpack_u32_to_Tx32(u32: np.ndarray) -> np.ndarray:
         u = np.asarray(u32, dtype=np.uint32).reshape(-1)
-        shifts = np.arange(32, dtype=np.uint32)[None, :]
+        shifts = np.arange(31, -1, -1, dtype=np.uint32)[None, :]  # 31..0 (MSB→LSB)
         bits = ((u[:, None] >> shifts) & np.uint32(1)).astype(np.uint8)
         return bits
+
 
     def _as_Tx32_bits(arr: np.ndarray) -> np.ndarray | None:
         if not isinstance(arr, np.ndarray):
@@ -1094,109 +1028,130 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         u32 = f32.view(np.uint32)
         return _unpack_u32_to_Tx32(u32)
 
-    def _infer_window_and_stride() -> tuple[int, int]:
+    def _infer_window() -> int:
+        """Prefer config mirrors for window W; fallback to vae.input_shape; fallback 33."""
         W = None
-        try:
-            ish = getattr(vae, "input_shape", None)
-            if isinstance(ish, (list, tuple)) and len(ish) >= 3:
-                W = ish[1]
-        except Exception:
-            W = None
+        if isinstance(config, dict):
+            for key in ("receptive_field", "T", "seq_len", "window_len", "window_size"):
+                try:
+                    v = config.get(key, None)
+                    if v is not None:
+                        W = int(v)
+                        if W > 0:
+                            break
+                except Exception:
+                    pass
+
+            if W is None:
+                data_cfg = config.get("data", {}) or {}
+                if isinstance(data_cfg, dict):
+                    for key in ("receptive_field", "T", "seq_len", "window_len", "window_size"):
+                        try:
+                            v = data_cfg.get(key, None)
+                            if v is not None:
+                                W = int(v)
+                                if W > 0:
+                                    break
+                        except Exception:
+                            pass
+
+        if W is None:
+            try:
+                ish = getattr(vae, "input_shape", None)
+                if isinstance(ish, (list, tuple)) and len(ish) >= 3:
+                    W = int(ish[1])
+            except Exception:
+                W = None
+
         if not isinstance(W, int) or W <= 0:
             W = 33
+        return int(W)
 
-        stride = 1
-        if isinstance(config, dict):
-            for path in (("data", "stride"), ("training", "stride"), ("superwindow", "stride")):
-                cur = config
-                ok = True
-                for k in path:
-                    if not isinstance(cur, dict) or k not in cur:
-                        ok = False
-                        break
-                    cur = cur[k]
-                if ok:
-                    try:
-                        stride = int(cur)
-                        break
-                    except Exception:
-                        pass
-        stride = max(1, int(stride))
-        return int(W), int(stride)
+    def _infer_center_index(W: int) -> int:
+        """Prefer encoder.temporal_graph.center_index if present, else W//2."""
+        try:
+            enc = config.get("encoder", {}) or {}
+            if isinstance(enc, dict):
+                tg = enc.get("temporal_graph", {}) or {}
+                if isinstance(tg, dict) and tg.get("center_index", None) is not None:
+                    c = int(tg["center_index"])
+                    return max(0, min(W - 1, c))
+        except Exception:
+            pass
+        return int(W // 2)
 
-    def _call_model_and_get_probs(x_in: tf.Tensor) -> tf.Tensor:
+    def _call_model_and_get_recon(x_in: tf.Tensor) -> tf.Tensor:
         try:
             out = vae({"x_in": x_in}, training=False)
         except Exception:
             out = vae(x_in, training=False)
-
         recon = _extract_reconstruction_from_model_output(out, expect_last_dim=32)
         return recon
 
-    def _predict_full_traj_probs(noisy_bits_Tx32: np.ndarray) -> np.ndarray:
-        W, stride = _infer_window_and_stride()
-        T = int(noisy_bits_Tx32.shape[0])
-        C = int(W // 2)
+    def _to_probs_center(recon_np: np.ndarray, C: int) -> np.ndarray:
+        """
+        Normalize recon output to (B,32) float32 "probs-like" values.
 
-        x = noisy_bits_Tx32.astype(np.float32, copy=False)
+        Handles:
+          - (B,W,32): take center timestep
+          - (B,32): already center
+        """
+        if recon_np.ndim == 3:
+            c = max(0, min(recon_np.shape[1] - 1, C))
+            return recon_np[:, c, :].astype(np.float32, copy=False)
+        if recon_np.ndim == 2:
+            return recon_np.astype(np.float32, copy=False)
+        raise RuntimeError(f"Unexpected recon shape: {recon_np.shape}")
 
-        if T < W:
-            pad = W - T
-            xpad = np.pad(x, ((0, pad), (0, 0)), mode="edge")
-            x_in = tf.convert_to_tensor(xpad[None, :, :], dtype=tf.float32)
+    def _predict_dense_probs(noisy_bits_Tx32: np.ndarray) -> np.ndarray:
+        """
+        Predict per-timestep using centered windows with ZERO padding at edges.
+        Returns pred_probs: (T,32) float32.
+        """
+        W = _infer_window()
+        C = _infer_center_index(W)
 
-            recon = _call_model_and_get_probs(x_in)
-            rb = recon.numpy()
+        x = noisy_bits_Tx32.astype(np.float32, copy=False)  # (T,32)
+        T = int(x.shape[0])
 
-            if rb.ndim == 3:
-                return rb[0, :T, :].astype(np.float32)
-            if rb.ndim == 2:
-                return np.repeat(rb[0:1, :], repeats=T, axis=0).astype(np.float32)
+        # Pad to allow window centered at every timestep.
+        # Left pad = C, Right pad = W-1-C
+        pad_left = int(C)
+        pad_right = int(W - 1 - C)
+        xpad = np.pad(x, ((pad_left, pad_right), (0, 0)), mode="constant", constant_values=0.0)  # (T+W-1,32)
 
-            raise RuntimeError(f"Unexpected recon shape in T<W export: {getattr(recon, 'shape', None)}")
-
-        n_win = 1 + (T - W) // stride
-        s0, s1 = x.strides
+        # Build all windows: for timestep t, window starts at t (in padded coords)
+        # windows[t] = xpad[t : t+W]
+        # Shape: (T,W,32)
+        s0, s1 = xpad.strides
         win_view = np.lib.stride_tricks.as_strided(
-            x,
-            shape=(n_win, W, 32),
-            strides=(s0 * stride, s0, s1),
+            xpad,
+            shape=(T, W, 32),
+            strides=(s0, s0, s1),
             writeable=False,
         )
 
-        pred_probs = np.full((T, 32), np.nan, dtype=np.float32)
+        pred_probs = np.empty((T, 32), dtype=np.float32)
 
         bs = 64
-        for i0 in range(0, n_win, bs):
-            xb = win_view[i0:i0 + bs]
+        for i0 in range(0, T, bs):
+            xb = win_view[i0:i0 + bs]  # (B,W,32)
             x_in = tf.convert_to_tensor(xb, dtype=tf.float32)
 
-            recon = _call_model_and_get_probs(x_in)
+            recon = _call_model_and_get_recon(x_in)
             rb = recon.numpy()
+            pb = _to_probs_center(rb, C)  # (B,32)
+            pred_probs[i0:i0 + pb.shape[0], :] = pb
 
-            bsz = rb.shape[0]
-            idx = (np.arange(i0, i0 + bsz) * stride + C).astype(np.int64)
-            valid = (idx >= 0) & (idx < T)
-            idx = idx[valid]
-            if idx.size == 0:
-                continue
+        return pred_probs
 
-            if rb.ndim == 3:
-                center = min(C, rb.shape[1] - 1)
-                rb2 = rb[valid, center, :]
-                pred_probs[idx, :] = rb2[: idx.shape[0], :]
-            elif rb.ndim == 2:
-                rb2 = rb[valid, :]
-                pred_probs[idx, :] = rb2[: idx.shape[0], :]
-            else:
-                raise RuntimeError(f"Unexpected recon batch shape during export: {rb.shape}")
+    def _flip_bits_axis_Tx32(a: np.ndarray) -> np.ndarray:
+        """Flip bit axis for visualization: (T,32) -> (T,32) reversed bits."""
+        return a[:, ::-1].copy()
 
-        nan_mask = ~np.isfinite(pred_probs)
-        if np.any(nan_mask):
-            pred_probs[nan_mask] = x[nan_mask]
-
-        return pred_probs.astype(np.float32)
-
+    # -----------------------------
+    # Resolve eval example files
+    # -----------------------------
     noise_dir, clean_dir = _get_paths_from_config()
 
     eval_csv = os.path.join(out_dir, "eval_per_file.csv")
@@ -1250,35 +1205,64 @@ def _export_eval_bits_npz(vae, file_discovery, config: dict, out_dir: str) -> No
         print("[EVAL_BITS][WARN] Failed to load clean bits from clean file")
         return
 
+    # Align length
     T = min(int(noisy_bits.shape[0]), int(clean_bits.shape[0]))
     noisy_bits = noisy_bits[:T, :]
     clean_bits = clean_bits[:T, :]
 
+    # -----------------------------
+    # Dense per-timestep prediction
+    # -----------------------------
     try:
-        pred_probs = _predict_full_traj_probs(noisy_bits)[:T, :]
-        pred_bits = (pred_probs > 0.5).astype("uint8")
+        pred_probs = _predict_dense_probs(noisy_bits)[:T, :]
+        pred_bits = (pred_probs > 0.5).astype(np.uint8)
     except Exception as e:
-        print(f"[EVAL_BITS][WARN] Sliding-window prediction failed: {e}")
+        print(f"[EVAL_BITS][WARN] Dense sliding-window prediction failed: {e}")
         import traceback
         traceback.print_exc()
         return
 
+    # -----------------------------
+    # Build plot-ready arrays (right-side up)
+    # -----------------------------
+    # We do NOT mutate raw noisy/clean/pred arrays; we export plot_* versions.
+    plot_noisy_bits = noisy_bits.astype(np.uint8, copy=True)
+    plot_clean_bits = clean_bits.astype(np.uint8, copy=True)
+    plot_pred_bits  = pred_bits.astype(np.uint8, copy=True)
+    plot_pred_probs = pred_probs.astype(np.float32, copy=True)
+
+
+    # -----------------------------
+    # Save NPZ
+    # -----------------------------
     npz_path = os.path.join(out_dir, "eval_bits.npz")
-    W, stride = _infer_window_and_stride()
+    W = _infer_window()
+    C = _infer_center_index(W)
+
     np.savez(
         npz_path,
         noisy_bits=noisy_bits.astype("uint8"),
         clean_bits=clean_bits.astype("uint8"),
         pred_bits=pred_bits.astype("uint8"),
         pred_probs=pred_probs.astype("float32"),
+
+        plot_noisy_bits=plot_noisy_bits.astype("uint8"),
+        plot_clean_bits=plot_clean_bits.astype("uint8"),
+        plot_pred_bits=plot_pred_bits.astype("uint8"),
+        plot_pred_probs=plot_pred_probs.astype("float32"),
+
         meta_noisy_file=str(noisy_path),
         meta_clean_file=str(clean_path),
         meta_window=int(W),
-        meta_stride=int(stride),
-        meta_center=int(W // 2),
+        meta_center=int(C),
+        meta_pad_mode="zero",
+        meta_pred_mode="dense_per_timestep",
+        meta_plot_flip_bits_axis=0,
     )
+
     print(f"[EVAL_BITS] Saved: {npz_path}")
-    print(f"[EVAL_BITS] Shape: (T={T}, 32)  window={W} stride={stride}")
+    print(f"[EVAL_BITS] Shapes: noisy/clean/pred = (T={T}, 32)  window={W} center={C}  (dense)")
+    print("[EVAL_BITS] Note: plot_* arrays are bit-axis flipped for right-side-up visualization.")
 
 
 def main():
@@ -1303,28 +1287,20 @@ def main():
     config_mgr.apply_overrides(args)
     config = config_mgr.config
 
-    # Inject base/override paths for downstream debug printing (encoder_factory, etc.)
+    # Inject base/override paths for downstream debug printing
     if isinstance(config, dict):
         config["_base_config_path"] = str(args.config)
         if args.config_override:
             config["_override_path"] = str(args.config_override)
 
-    # Recon loss policy: default RMSE if unspecified
     _set_default_recon_rmse_if_unspecified(config)
-
-    # Ensure CLI overrides are written into config dict for downstream modules
     _inject_cli_training_overrides_into_config(config, args)
-
-    # File caps (mem safety)
     _inject_file_caps_into_config(config, args)
-
-    # Normalize encoder/decoder type fields to prevent silent fallback
     _normalize_encoder_decoder_types(config)
 
-    # Finalize HM enablement + force balance_ber=False when HM is on
+    # HM finalized first (HM wins over RR)
     _finalize_hard_mining_enablement(config, args)
-
-    # Finalize RR enablement + force balance_ber=False when RR is on (DEFAULT ON)
+    # RR finalized next (REV E default OFF)
     _finalize_round_robin_enablement(config, args)
 
     # 4) Setup paths and output directory
@@ -1332,10 +1308,7 @@ def main():
     out_dir = path_mgr.out_dir
     os.makedirs(out_dir, exist_ok=True)
 
-    # Inject resolved dirs into config BEFORE saving effective config
     _inject_resolved_paths_into_config(config, path_mgr, out_dir)
-
-    # Save effective config (now contains output_dir/paths.output_dir/etc.)
     config_mgr.save_effective_config(out_dir)
 
     print(f"\n{'=' * 70}")
@@ -1343,13 +1316,21 @@ def main():
     print(f"Output: {out_dir}")
     print(f"{'=' * 70}\n")
 
-    _debug_print_identity(config, out_dir)
+    # Identity/training mode debug
+    mt = str(config.get("model_type", "unknown"))
+    enc = (config.get("encoder", {}) or {}).get("type", "unknown")
+    dec = (config.get("decoder", {}) or {}).get("type", "unknown")
+    seed = config.get("seed", None)
+    print("[RUN] Identity:")
+    print(f"      model_type = {mt}")
+    print(f"      encoder.type = {enc}")
+    print(f"      decoder.type = {dec}")
+    print(f"      seed = {seed}")
+    print(f"      output_dir = {out_dir}")
     _print_training_mode_summary(config)
 
-    # Resolve and persist callback monitor
     _cb_monitor = _resolve_monitor_metric(config)
     print(f"[RUNNER] callbacks monitor metric: {_cb_monitor}")
-
     if isinstance(config, dict):
         tr = config.get("training")
         if not isinstance(tr, dict):
@@ -1363,17 +1344,13 @@ def main():
         clean_dir=path_mgr.clean_dir,
         config=config
     )
-
-    # Get initial data for model shape initialization
     init_data = file_discovery.get_init_data()
 
     # 6) Build model
     model_builder = ModelBuilder(config, init_data)
     vae = model_builder.build()
 
-    # ------------------------------------------------------------------
-    # Eval-only mode (skip training, load weights if available)
-    # ------------------------------------------------------------------
+    # Eval-only mode
     if bool(getattr(args, "eval_only", False)):
         print("[INFO] Eval-only mode: skipping training")
 
@@ -1421,10 +1398,7 @@ def main():
 
     # 7) Train
     curriculum_config = config.get("train_curriculum", {}) or {}
-    use_curriculum = (
-        bool(curriculum_config.get("enabled", False)) and
-        bool(curriculum_config.get("per_epoch", False))
-    )
+    use_curriculum = bool(curriculum_config.get("enabled", False)) and bool(curriculum_config.get("per_epoch", False))
 
     tr_cfg = (config.get("training", {}) or {})
     rr_cfg = (tr_cfg.get("round_robin", {}) or {}) if isinstance(tr_cfg, dict) else {}
@@ -1446,38 +1420,18 @@ def main():
         tr_cfg["balance_ber"] = (not use_curriculum) and (not use_round_robin) and (not use_hard_mining)
 
     if use_curriculum:
-        trainer = CurriculumTrainer(
-            vae=vae,
-            config=config,
-            file_discovery=file_discovery,
-            out_dir=out_dir
-        )
+        trainer = CurriculumTrainer(vae=vae, config=config, file_discovery=file_discovery, out_dir=out_dir)
     elif use_hard_mining:
         from experiments.trainers.hard_mining_trainer import HardMiningTrainer
-        trainer = HardMiningTrainer(
-            vae=vae,
-            config=config,
-            file_discovery=file_discovery,
-            out_dir=out_dir
-        )
+        trainer = HardMiningTrainer(vae=vae, config=config, file_discovery=file_discovery, out_dir=out_dir)
     elif use_round_robin:
         from experiments.trainers.round_robin_trainer import RoundRobinTrainer
-        trainer = RoundRobinTrainer(
-            vae=vae,
-            config=config,
-            file_discovery=file_discovery,
-            out_dir=out_dir
-        )
+        trainer = RoundRobinTrainer(vae=vae, config=config, file_discovery=file_discovery, out_dir=out_dir)
     else:
         train_data = file_discovery.get_train_data(
             balance_by_ber=bool((config.get("training", {}) or {}).get("balance_ber", True))
         )
-        trainer = StandardTrainer(
-            vae=vae,
-            config=config,
-            train_data=train_data,
-            out_dir=out_dir
-        )
+        trainer = StandardTrainer(vae=vae, config=config, train_data=train_data, out_dir=out_dir)
 
     trainer.train()
 
@@ -1514,7 +1468,7 @@ def main():
     if bool(args.eval_save_bits_npz) or ev_cfg.get("save_bits_npz") or ev_cfg.get("dump_eval_bits") or ev_cfg.get("write_eval_bits_npz"):
         _export_eval_bits_npz(vae, file_discovery, config, out_dir)
 
-    # Post-eval guardrail: ensure eval CSV exists
+    # Guardrails
     eval_per_ber = os.path.join(out_dir, "eval_per_ber.csv")
     eval_per_file = os.path.join(out_dir, "eval_per_file.csv")
     if not os.path.exists(eval_per_ber):

@@ -26,8 +26,6 @@ lr_plateau:
   patience: 1
   min_lr: 1.0e-5
 
-paths:
-  out_root: results/exp1
 
 data:
   clean_dir: data/Clean

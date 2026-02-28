@@ -4,36 +4,57 @@ encoder_factory.py
 ----------------------------------------------------------------------
 Unified encoder input + trunk builder.
 
-DROP-IN (updated 2026-02-19, rev H)
+DROP-IN (updated 2026-02-27, rev J)
 
-REV H (CNN: center_flatten + (k_time,k_bits) kernels):
-- CNN backbone now supports bit-local kernels:
-    * Conv2D kernel_size=(k_time, k_bits)  (default k_bits=3)
-    * Strides remain (s_time, 1) by default (downsample time only; NO bit downsampling)
-- Adds new pooling mode for center-frame denoising:
-    * encoder.pooling: "center_flatten" | "center" | "gap2d"
-    * "center_flatten" = slice center (or small window) along compressed time,
-      average over time window, then FLATTEN (bits x channels), then Dense -> d_model
-      (preserves bit structure; avoids smoothing from bit-mean pooling)
-- Keeps rev G taller / gentler compression:
-    * encoder.cnn_depth
-    * encoder.cnn_strides_time / cnn_strides_time
-    * encoder.cnn_filters (optional)
-- Keeps optional residual connections between conv blocks (rev G)
+REV J (NEW: 2-layer temporal pre-GCN filter before CNN):
+- Adds optional encoder.pre_gnn.* block that applies a small temporal
+  message-passing "filter" BEFORE the CNN trunk.
+- Implements vector-gated message passing over a chain / dilated-chain:
+    gate(t<-nbr) = sigmoid(Dense([h_t, h_nbr]))   (vector gate, per-feature)
+    msg(t<-nbr)  = gate ⊙ Dense(h_nbr)
+    agg          = mean(msgs over neighbors)
+    update       = LN(h + MLP(agg))
+- Projects hidden back to 32 and applies gated residual:
+    x_filtered = x + alpha * Dense(32)(h)
+  where alpha is learnable scalar initialized by pre_gnn.gate_init.
+- CNN trunk remains unchanged and operates on the filtered (B,T,32).
 
-Keeps REV E fix:
-- rel_time_encoding broadcast-safe (expand to (1,T,D))
+Config (YAML) example:
 
-Keeps REV D fixes:
-- Keras 3 compatibility: no tf.keras.backend.learning_phase()
-- TemporalMaskTileDropout uses training flag when provided, else defaults False
-- Supports both python-bool and Tensor training predicates
-- Adds compute_output_shape() for better shape inference
-- temporal d_model prefers encoder.d_model / encoder.hidden before top-level d_model
+encoder:
+  type: cnn
+  name: cnn
+  hidden: 128
+  dropout: 0.10
+  l2: 1.0e-4
+  cnn_depth: 5
+  cnn_kernel_time_per_block: [9, 3, 3, 3, 3]
+  cnn_kernel_bits_per_block: [1, 3, 3, 3, 3]
+  cnn_strides_time: [3, 3, 3, 1, 1]
+  pooling: center_flatten
+  center_pool_width: 3
 
-Notes:
-- Temporal/XCA variants still return a sequence (B,T,D) as before.
-- CNN variants return a pooled vector (B,D). VAE builder already handles rank-2 outputs.
+  pre_gnn:
+    enabled: true
+    type: gcn
+    depth: 2
+    d_model: 128
+    dropout: 0.10
+    gate_init: 0.10
+    topology: chain_dilated
+    dilations: [1, 2, 4, 8, 16, 32]
+    rel_time_encoding:
+      enabled: false
+      dim: 16
+      dropout: 0.0
+
+Keeps REV I behavior:
+- CNN per-block kernel schedules
+- bit-local kernels, time-only strides
+- pooling: gap2d | center | center_flatten
+- optional residual connections, optional 1x1 mix
+- rel_time_encoding broadcast-safe
+- Keras 3 compatibility (no learning_phase), mask dropout layer + output shape helper
 ----------------------------------------------------------------------
 """
 
@@ -213,6 +234,276 @@ def _get_base_config_paths(config: Dict[str, Any]) -> Tuple[Optional[str], Optio
     return base, ovr
 
 
+def _coerce_int_list(v: Any) -> Optional[List[int]]:
+    if v is None:
+        return None
+    if not isinstance(v, (list, tuple)):
+        return None
+    out: List[int] = []
+    for x in v:
+        try:
+            out.append(int(x))
+        except Exception:
+            pass
+    return out if out else None
+
+
+def _sanitize_k_bits(kb: int) -> int:
+    kb = max(1, int(kb))
+    if kb % 2 == 0:
+        kb += 1
+    return min(kb, 31)
+
+
+def _sanitize_k_time(kt: int) -> int:
+    return max(1, int(kt))
+
+
+def _resolve_kernel_schedules(
+    config: Dict[str, Any],
+    *,
+    enc: Dict[str, Any],
+    depth: int,
+    k_time_scalar: int,
+    k_bits_scalar: int,
+) -> Tuple[List[int], List[int], bool]:
+    """
+    Returns (k_time_sched, k_bits_sched, used_schedule).
+
+    Schedule keys (preferred in encoder.* then top-level mirrors):
+      - cnn_kernel_time_per_block
+      - cnn_kernel_bits_per_block
+    """
+    kt_sched = _coerce_int_list(enc.get("cnn_kernel_time_per_block", config.get("cnn_kernel_time_per_block", None)))
+    kb_sched = _coerce_int_list(enc.get("cnn_kernel_bits_per_block", config.get("cnn_kernel_bits_per_block", None)))
+
+    used_schedule = (kt_sched is not None) or (kb_sched is not None)
+
+    if kt_sched is None:
+        kt_sched = [k_time_scalar] * depth
+    if kb_sched is None:
+        kb_sched = [k_bits_scalar] * depth
+
+    if len(kt_sched) < depth:
+        kt_sched = kt_sched + [kt_sched[-1]] * (depth - len(kt_sched))
+    if len(kb_sched) < depth:
+        kb_sched = kb_sched + [kb_sched[-1]] * (depth - len(kb_sched))
+
+    kt_sched = kt_sched[:depth]
+    kb_sched = kb_sched[:depth]
+
+    kt_sched = [_sanitize_k_time(x) for x in kt_sched]
+    kb_sched = [_sanitize_k_bits(x) for x in kb_sched]
+    return kt_sched, kb_sched, used_schedule
+
+
+# -------------------------
+# Pre-GNN (temporal filter) helpers (REV J)
+# -------------------------
+def _get_pre_gnn_cfg(enc: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Reads encoder.pre_gnn.* config.
+    """
+    pg = enc.get("pre_gnn", {}) if isinstance(enc, dict) else {}
+    if not isinstance(pg, dict):
+        pg = {}
+
+    # rel_time_encoding nested
+    rte = pg.get("rel_time_encoding", {}) or {}
+    if not isinstance(rte, dict):
+        rte = {}
+
+    out: Dict[str, Any] = {
+        "enabled": bool(pg.get("enabled", False)),
+        "type": _norm(pg.get("type", "gcn")),  # gcn implemented here
+        "depth": int(pg.get("depth", 2)),
+        "d_model": int(pg.get("d_model", pg.get("hidden", 128))),
+        "dropout": float(pg.get("dropout", 0.10)),
+        "topology": _norm(pg.get("topology", "chain_dilated")),  # chain | chain_dilated
+        "dilations": pg.get("dilations", [1, 2, 4, 8, 16, 32]),
+        "gate_init": float(pg.get("gate_init", 0.10)),  # scalar alpha init
+        "rel_time_enabled": bool(rte.get("enabled", False)),
+        "rel_time_dim": int(rte.get("dim", 16)),
+        "rel_time_dropout": float(rte.get("dropout", 0.0)),
+    }
+
+    out["depth"] = max(1, int(out["depth"]))
+    out["d_model"] = max(8, int(out["d_model"]))
+    out["dropout"] = max(0.0, min(0.9, float(out["dropout"])))
+    out["gate_init"] = max(0.0, min(1.0, float(out["gate_init"])))
+
+    # sanitize dilations
+    try:
+        dils = [int(d) for d in (out["dilations"] or [])]
+        dils = [d for d in dils if d > 0]
+    except Exception:
+        dils = [1]
+    out["dilations"] = dils if dils else [1]
+
+    if out["topology"] not in ("chain", "chain_dilated"):
+        out["topology"] = "chain"
+
+    return out
+
+
+def _shift_time(t, d: int, *, direction: str):
+    """
+    Shift along time axis with ZERO padding (no wrap).
+    t: (B,T,D)
+    direction:
+      - "left":  neighbor at t-d  (past)
+      - "right": neighbor at t+d  (future)
+    """
+    import tensorflow as tf
+
+    d = int(d)
+    if d <= 0:
+        return t
+    B = tf.shape(t)[0]
+    T = tf.shape(t)[1]
+    D = tf.shape(t)[2]
+    z = tf.zeros((B, d, D), dtype=t.dtype)
+
+    if direction == "left":
+        core = t[:, : tf.maximum(0, T - d), :]
+        return tf.concat([z, core], axis=1)
+    else:
+        core = t[:, d:, :]
+        return tf.concat([core, z], axis=1)
+
+
+def _pre_gcn_filter(x_in, *, config: Dict[str, Any], enc: Dict[str, Any], name_prefix: str = "pregcn"):
+    """
+    Temporal message-passing filter (REV J).
+
+    Input:  x_in (B,T,F)  where F is expected 32
+    Output: x_out (B,T,F)
+
+    Uses vector-gated neighbor messages (chain / dilated-chain), depth layers:
+      gate = sigmoid(Dense([h_t, h_nbr]))          (B,T,D)
+      msg  = gate ⊙ Dense(h_nbr)                  (B,T,D)
+      agg  = mean(msg over neighbors)             (B,T,D)
+      h    = LN(h + MLP(agg))                     (B,T,D)
+
+    Then project back to F and apply gated residual:
+      x_out = x_in + alpha * Dense(F)(h)
+    """
+    import tensorflow as tf
+    from tensorflow.keras import layers
+
+    pg = _get_pre_gnn_cfg(enc)
+    if not pg.get("enabled", False):
+        return x_in
+
+    if _norm(pg.get("type", "gcn")) not in ("gcn", "pregcn", "temporal_gcn"):
+        return x_in
+
+    # Shapes
+    T = int(x_in.shape[1]) if x_in.shape[1] is not None else _resolve_input_TF(config)[0]
+    F = int(x_in.shape[2]) if x_in.shape[2] is not None else _resolve_input_TF(config)[1]
+
+    D = int(pg["d_model"])
+    depth = int(pg["depth"])
+    drop = float(pg["dropout"])
+
+    # Learnable scalar gate alpha
+    class ScalarAlpha(layers.Layer):
+        def __init__(self, init_value: float, name: str):
+            super().__init__(name=name)
+            self.init_value = float(init_value)
+
+        def build(self, input_shape):
+            self.alpha = self.add_weight(
+                name="alpha",
+                shape=(),
+                initializer=tf.keras.initializers.Constant(self.init_value),
+                trainable=True,
+            )
+
+        def call(self, x):
+            return self.alpha * x
+
+    # Project to hidden
+    h = layers.Dense(D, name=f"{name_prefix}_in_proj")(x_in)
+
+    # Optional relative-time encoding (helps disambiguate time position)
+    if bool(pg.get("rel_time_enabled", False)):
+        tg = {
+            "center_index": (T - 1) // 2,
+            "rel_time_encoding": {
+                "enabled": True,
+                "dim": int(pg.get("rel_time_dim", 16)),
+                "dropout": float(pg.get("rel_time_dropout", 0.0)),
+            },
+        }
+        h = _apply_rel_time_encoding(h, T=T, tg=tg, name_prefix=f"{name_prefix}_rel_time")
+
+    # Neighbor offsets
+    topo = _norm(pg.get("topology", "chain_dilated"))
+    if topo == "chain":
+        offsets = [1]
+    else:
+        offsets = list(pg.get("dilations", [1]))
+
+    # Stacked MP layers
+    for li in range(depth):
+        msgs = []
+        nbr_count = 0
+
+        for d in offsets:
+            # left (past) and right (future) neighbors with zero padding
+            hL = layers.Lambda(
+                lambda z, dd=int(d): _shift_time(z, dd, direction="left"),
+                name=f"{name_prefix}_lshift_d{d}_l{li}",
+            )(h)
+            hR = layers.Lambda(
+                lambda z, dd=int(d): _shift_time(z, dd, direction="right"),
+                name=f"{name_prefix}_rshift_d{d}_l{li}",
+            )(h)
+
+            # vector gates: sigmoid(Dense([h, hNbr])) -> (B,T,D)
+            gateL = layers.Concatenate(name=f"{name_prefix}_gateL_cat_d{d}_l{li}")([h, hL])
+            gateL = layers.Dense(D, activation="sigmoid", name=f"{name_prefix}_gateL_d{d}_l{li}")(gateL)
+
+            gateR = layers.Concatenate(name=f"{name_prefix}_gateR_cat_d{d}_l{li}")([h, hR])
+            gateR = layers.Dense(D, activation="sigmoid", name=f"{name_prefix}_gateR_d{d}_l{li}")(gateR)
+
+            # message transforms
+            mL = layers.Dense(D, name=f"{name_prefix}_mL_proj_d{d}_l{li}")(hL)
+            mR = layers.Dense(D, name=f"{name_prefix}_mR_proj_d{d}_l{li}")(hR)
+
+            mL = layers.Multiply(name=f"{name_prefix}_mL_gate_d{d}_l{li}")([gateL, mL])
+            mR = layers.Multiply(name=f"{name_prefix}_mR_gate_d{d}_l{li}")([gateR, mR])
+
+            msgs.append(mL)
+            msgs.append(mR)
+            nbr_count += 2
+
+        # aggregate (mean)
+        if len(msgs) == 1:
+            agg = msgs[0]
+        else:
+            agg = layers.Add(name=f"{name_prefix}_agg_add_l{li}")(msgs)
+        agg = layers.Lambda(
+            lambda z, n=float(max(1, nbr_count)): z / n,
+            name=f"{name_prefix}_agg_mean_l{li}",
+        )(agg)
+
+        # update MLP + residual + LN
+        u = layers.Dense(D * 4, activation="gelu", name=f"{name_prefix}_ff1_l{li}")(agg)
+        u = layers.Dropout(drop, name=f"{name_prefix}_ff_drop_l{li}")(u)
+        u = layers.Dense(D, name=f"{name_prefix}_ff2_l{li}")(u)
+        u = layers.Dropout(drop, name=f"{name_prefix}_ff_out_drop_l{li}")(u)
+
+        h = layers.LayerNormalization(name=f"{name_prefix}_ln_l{li}")(layers.Add()([h, u]))
+
+    # Back to bits/features
+    delta = layers.Dense(F, name=f"{name_prefix}_to_bits")(h)
+    delta = ScalarAlpha(float(pg.get("gate_init", 0.10)), name=f"{name_prefix}_alpha")(delta)
+    x_out = layers.Add(name=f"{name_prefix}_residual_add")([x_in, delta])
+    return x_out
+
+
 def _summarize_encoder_spec(config: Dict[str, Any], *, resolved_variant: str, adjacency_enabled: bool) -> str:
     """
     Returns a compact multi-line string describing the encoder specs that
@@ -249,11 +540,18 @@ def _summarize_encoder_spec(config: Dict[str, Any], *, resolved_variant: str, ad
     r_dim = r.get("dim", None)
     r_drop = r.get("dropout", None)
 
-    # CNN knobs (rev H)
+    # CNN knobs
     cnn = enc if isinstance(enc, dict) else {}
 
-    k_time = cnn.get("cnn_kernel_time", config.get("cnn_kernel_time", 9))
-    k_bits = cnn.get("cnn_kernel_bits", config.get("cnn_kernel_bits", 3))
+    # pre_gnn knobs (REV J)
+    pg = _get_pre_gnn_cfg(cnn) if isinstance(cnn, dict) else {"enabled": False}
+
+    k_time = int(cnn.get("cnn_kernel_time", config.get("cnn_kernel_time", 9)))
+    k_time = _sanitize_k_time(k_time)
+
+    k_bits = int(cnn.get("cnn_kernel_bits", config.get("cnn_kernel_bits", 3)))
+    k_bits = _sanitize_k_bits(k_bits)
+
     s_time_scalar = cnn.get("cnn_stride_time", config.get("cnn_stride_time", 3))
 
     cnn_depth = cnn.get("cnn_depth", config.get("cnn_depth", 2))
@@ -282,6 +580,11 @@ def _summarize_encoder_spec(config: Dict[str, Any], *, resolved_variant: str, ad
             strides_time = strides_time + [strides_time[-1]] * (cnn_depth - len(strides_time))
         strides_time = strides_time[:cnn_depth]
 
+    # Per-block kernel schedules (rev I)
+    kt_sched, kb_sched, used_sched = _resolve_kernel_schedules(
+        config, enc=cnn, depth=cnn_depth, k_time_scalar=k_time, k_bits_scalar=k_bits
+    )
+
     filters_list = cnn.get("cnn_filters", config.get("cnn_filters", None))
     if filters_list is None:
         filters_list = None
@@ -309,10 +612,26 @@ def _summarize_encoder_spec(config: Dict[str, Any], *, resolved_variant: str, ad
     lines.append(f"[ENCODER_FACTORY][CONFIG] adjacency_enabled={bool(adjacency_enabled)}")
 
     if resolved_variant in ("cnn", "cnn_attn"):
-        lines.append("[ENCODER_FACTORY][CONFIG] cnn_backbone(revH):")
-        lines.append(
-            f"  conv2d: kernel=({k_time},{k_bits}) strides_time={strides_time} stride_bits=1 padding=same depth={cnn_depth}"
-        )
+        if pg.get("enabled", False):
+            lines.append("[ENCODER_FACTORY][CONFIG] pre_gnn (temporal filter, revJ):")
+            lines.append(
+                f"  type={pg.get('type')} depth={pg.get('depth')} d_model={pg.get('d_model')} "
+                f"dropout={pg.get('dropout')} gate_init={pg.get('gate_init')}"
+            )
+            lines.append(
+                f"  topology={pg.get('topology')} dilations={pg.get('dilations')} rel_time={pg.get('rel_time_enabled')}"
+            )
+        lines.append("[ENCODER_FACTORY][CONFIG] cnn_backbone(revI):")
+        if used_sched:
+            lines.append(
+                f"  conv2d: kernel_time={kt_sched} kernel_bits={kb_sched} strides_time={strides_time} "
+                f"stride_bits=1 padding=same depth={cnn_depth}"
+            )
+        else:
+            lines.append(
+                f"  conv2d: kernel=({k_time},{k_bits}) strides_time={strides_time} stride_bits=1 "
+                f"padding=same depth={cnn_depth}"
+            )
         lines.append(f"  filters={filters_list if filters_list is not None else '(auto)'}")
         lines.append(f"  residual={cnn_residual if cnn_residual is not None else '(auto)'}")
         lines.append(f"  mix_1x1: enabled={use_1x1}  mix_filters={mix_f}")
@@ -330,13 +649,14 @@ def _summarize_encoder_spec(config: Dict[str, Any], *, resolved_variant: str, ad
 
 
 # -------------------------
-# 2D CNN backbone (REV H)
+# 2D CNN backbone (REV I + pre-GNN filter REV J)
 # -------------------------
 def _cnn_backbone_2d_pooled(x_in, config: dict, name: str = "cnn2d"):
     """
     CNN trunk:
       - operate on (T,32) as (T,32,1)
       - Conv2D kernel=(k_time,k_bits) with strides (s_time,1) (downsample time only)
+      - OPTIONAL per-block kernels via *_per_block schedules
       - optional residual connections between conv blocks
       - optional (1,1) mixing conv
       - pooling:
@@ -344,6 +664,9 @@ def _cnn_backbone_2d_pooled(x_in, config: dict, name: str = "cnn2d"):
           * center         -> slice center time window then mean(time) then mean(bits) -> (B,C)
           * center_flatten -> slice center time window then mean(time) then FLATTEN(bits*C) -> Dense -> (B,d_model)
       - returns vector (B, d_model)
+
+    REV J:
+      - optional pre_gnn filter applied to x_in BEFORE CNN.
     """
     from tensorflow.keras import layers, regularizers
     import tensorflow as tf
@@ -359,18 +682,13 @@ def _cnn_backbone_2d_pooled(x_in, config: dict, name: str = "cnn2d"):
     l2 = regularizers.l2(l2v) if l2v > 0 else None
 
     k_time = int(enc.get("cnn_kernel_time", config.get("cnn_kernel_time", 9)))
-    k_time = max(1, k_time)
+    k_time = _sanitize_k_time(k_time)
 
-    # NEW: bit-local kernel
+    # bit-local kernel (odd)
     k_bits = int(enc.get("cnn_kernel_bits", config.get("cnn_kernel_bits", 3)))
-    # force odd >=1 so "locality" is symmetric
-    k_bits = max(1, k_bits)
-    if k_bits % 2 == 0:
-        k_bits += 1
-    # don't exceed the bit dimension (typically 32)
-    k_bits = min(k_bits, 31)
+    k_bits = _sanitize_k_bits(k_bits)
 
-    # --- Taller encoder knobs (rev G/H) ---
+    # --- Taller encoder knobs (rev G/H/I) ---
     depth = enc.get("cnn_depth", config.get("cnn_depth", 2))
     try:
         depth = int(depth)
@@ -399,10 +717,12 @@ def _cnn_backbone_2d_pooled(x_in, config: dict, name: str = "cnn2d"):
             strides_time = strides_time + [strides_time[-1]] * (depth - len(strides_time))
         strides_time = strides_time[:depth]
 
+    # NEW: per-block kernel schedules (rev I)
+    k_time_sched, k_bits_sched, _used_sched = _resolve_kernel_schedules(
+        config, enc=enc, depth=depth, k_time_scalar=k_time, k_bits_scalar=k_bits
+    )
+
     # Filters schedule:
-    # - If cnn_filters provided, use it
-    # - Else if depth==2, preserve rev F heuristics for first two blocks
-    # - Else ramp ending at d_model
     filters_list = enc.get("cnn_filters", config.get("cnn_filters", None))
     if filters_list is not None:
         try:
@@ -453,6 +773,11 @@ def _cnn_backbone_2d_pooled(x_in, config: dict, name: str = "cnn2d"):
     T = int(x_in.shape[1]) if x_in.shape[1] is not None else _resolve_input_TF(config)[0]
     F = int(x_in.shape[2]) if x_in.shape[2] is not None else _resolve_input_TF(config)[1]
 
+    # ------------------------------------------------------------
+    # OPTIONAL: temporal pre-GCN filter BEFORE CNN (REV J)
+    # ------------------------------------------------------------
+    x_in = _pre_gcn_filter(x_in, config=config, enc=enc, name_prefix=f"{name}_pregcn")
+
     # (B,T,F) -> (B,T,F,1)
     x = layers.Reshape((T, F, 1), name=f"{name}_to_hw1")(x_in)
 
@@ -471,12 +796,15 @@ def _cnn_backbone_2d_pooled(x_in, config: dict, name: str = "cnn2d"):
         stride_t = int(strides_time[i])
         out_f = int(filters_list[i])
 
+        kt = int(k_time_sched[i])
+        kb = int(k_bits_sched[i])
+
         skip = h
 
-        # Main conv (bit-local kernel)
+        # Main conv (per-block kernel)
         h = layers.Conv2D(
             filters=out_f,
-            kernel_size=(k_time, k_bits),
+            kernel_size=(kt, kb),
             strides=(stride_t, 1),
             padding="same",
             kernel_regularizer=l2,
@@ -554,7 +882,6 @@ def _cnn_backbone_2d_pooled(x_in, config: dict, name: str = "cnn2d"):
 
         center_feat = layers.Lambda(_center_slice_then_time_mean, name=f"{name}_center_time_mean")(h)
         flat = layers.Flatten(name=f"{name}_center_flatten")(center_feat)  # (B, 32*C)
-        # Learnable readout (preserve bit structure)
         v = layers.Dense(d_model, activation="relu", kernel_regularizer=l2, name=f"{name}_center_readout")(flat)
         v = layers.Dropout(dropout, name=f"{name}_center_readout_drop")(v)
         return v

@@ -1,0 +1,73 @@
+# experiments/configs/cnn_temporal_then_bitlocal.yaml
+# --------------------------------------------------------------------
+# CNN encoder: temporal-first then bit-neighborhood mixing (depth=5), T=257
+#
+# Design:
+#   - Block 1: kernel=(9,1)   (purely temporal)
+#   - Blocks 2-5: kernel=(3,3) (local bit neighborhood + short temporal)
+#   - Strides: downsample time only, never bits
+#   - Pooling: center_flatten for center-frame denoising (preserves bit structure)
+# --------------------------------------------------------------------
+
+seed: 1337
+model_type: vae
+
+receptive_field: 257
+input_shape: [257, 32]
+
+paths:
+  noise_dir: data/Train_Validation
+  clean_dir: data/Clean
+  out_root: results/exp1/cnn_temporal_then_bitlocal_depth5_T257
+
+data:
+  train_bers: [10, 20, 30, 40]
+  eval_bers:  [10, 20, 30, 40]
+  target_mode: center
+  predict_center: true
+  predict_window: false
+
+encoder:
+  type: cnn
+  name: cnn
+
+  d_model: 128
+  dropout: 0.10
+  l2: 1.0e-4
+
+  cnn_depth: 5
+
+  # Per-block kernels (requires encoder_factory support):
+  cnn_kernel_time_per_block: [9, 3, 3, 3, 3]
+  cnn_kernel_bits_per_block: [1, 3, 3, 3, 3]
+
+  # Time-only downsampling; keep later blocks stride=1 to avoid over-compressing.
+  cnn_strides_time: [3, 3, 3, 1, 1]
+
+  # Optional explicit filters (else auto-ramp to d_model):
+  # cnn_filters: [16, 32, 64, 128, 128]
+
+  cnn_use_1x1_mix: true
+  cnn_mix_filters: 128
+
+  pooling: center_flatten
+  center_pool_width: 1
+
+  cnn_residual: true
+
+loss:
+  recon_type: bce_ieee_weighted
+
+training:
+  epochs: 16
+  batch_size: 32
+  optimizer: adam
+
+early_stop:
+  enabled: true
+  patience: 10
+  min_delta: 0.0
+  restore_best: true
+
+debug:
+  print_encoder_factory: true

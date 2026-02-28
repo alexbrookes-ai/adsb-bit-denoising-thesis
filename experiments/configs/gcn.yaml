@@ -1,0 +1,114 @@
+# CNN + pre-GCN filter (2-layer vector-gated chain MP) -> CNN backbone (rev J)
+# --------------------------------------------------------------------------
+# Uses encoder_factory.py rev J pre_gnn block:
+#   x (B,T,32) -> pre_gnn filter (B,T,32) -> CNN2D pooled vector -> decoder
+#
+# Notes:
+# - pre_gnn is a lightweight temporal smoother / denoiser operating in bit-space
+# - gate_init controls how “strong” the filter is initially (0.05–0.20 is sane)
+# - topology chain_dilated lets you widen temporal context without many layers
+# --------------------------------------------------------------------------
+
+model_type: cnn
+
+# Shared knobs
+epochs: 30
+batch_size: 32
+ber_limit: 30
+
+# Long context @ 2 Hz (257 timesteps ~128.5 s)
+receptive_field: 257
+
+# Latent + KL weight
+latent_dim: 128
+beta: 0.0
+
+val_split: 0.20
+seed: 1337
+
+early_stop:
+  enabled: true
+  patience: 3
+
+lr_plateau:
+  enabled: true
+  factor: 0.5
+  patience: 1
+  min_lr: 1.0e-5
+
+data:
+  clean_dir: data/Clean
+  train_noise_dir: data/Train_Validation
+  test_noise_dir: data/Test
+  noise_dir: data/Train_Validation
+
+  # Predict/denoise a single 32-bit center frame
+  target_mode: center
+  predict_center: true
+  predict_window: false
+
+# Encoder settings (pre-GCN filter + CNN backbone)
+encoder:
+  type: cnn
+  name: cnn
+
+  # -------------------------------------------------
+  # NEW: 2-layer pre-GCN temporal filter (rev J)
+  # -------------------------------------------------
+  pre_gnn:
+    enabled: true
+    type: gcn
+    depth: 2
+
+    # Width of the message passing hidden state (not the bit width)
+    d_model: 128
+    dropout: 0.10
+
+    # Learnable scalar alpha init for x_out = x + alpha * delta
+    # Lower = gentler start (recommended 0.05–0.20)
+    gate_init: 0.10
+
+    # Neighborhood structure over the 257-step chain
+    # chain = +/-1 only
+    # chain_dilated = +/-d for each d in dilations (wider temporal reach)
+    topology: chain_dilated
+    dilations: [1, 2, 4, 8, 16, 32]
+
+    # Optional: learned rel-time embedding inside the pre-GNN
+    rel_time_encoding:
+      enabled: false
+      dim: 16
+      dropout: 0.0
+
+  # -------------------------------------------------
+  # CNN backbone (same as your base)
+  # -------------------------------------------------
+  # Conv2D kernel = (k_time, k_bits), stride = (s_time, 1)
+  cnn_kernel_time: 9
+  cnn_kernel_bits: 3   # local bit neighborhood (odd recommended)
+
+  # Taller encoder with gentler compression:
+  # T=257 -> 129 -> 65 -> 33 -> 17
+  cnn_depth: 4
+  cnn_strides_time: [2, 2, 2, 2]
+
+  # Optional explicit filter schedule (auto-ramp if omitted)
+  cnn_filters: [16, 32, 64, 128]
+
+  # Residual connections between conv blocks
+  cnn_residual: true
+
+  # Optional 1x1 mixing after local feature extraction
+  cnn_use_1x1_mix: true
+  cnn_mix_filters: 128
+
+  # Readout aligned to center-frame task
+  pooling: center_flatten
+  center_pool_width: 3   # pool center +/- 1 compressed timestep
+
+  # Model width for the pooled vector
+  hidden: 128
+
+  # Regularization knobs
+  dropout: 0.10
+  l2: 1.0e-4

@@ -1,0 +1,104 @@
+# cnn_depth5.yaml
+# --------------------------------------------------------------------
+# Canonical CNN encoder config (depth=5) for center-frame denoising
+# - receptive_field: 257 (2 Hz long context)
+# - target_mode: center (predict one 32-bit frame)
+# - recon loss: bce_ieee_weighted
+# - depth=5 schedule matches the sweep logic:
+#     strides_time = [2,2,2,2,1]
+#     filters      = [16,32,64,128,128]  (extend last)
+# - pooling: center_flatten with width=3
+# --------------------------------------------------------------------
+
+seed: 1337
+
+# If you’re running AE-style (beta=0), leaving model_type as "vae" is fine too,
+# but this matches your earlier CNN-only setup.
+model_type: cnn
+
+# Force long context @ 2 Hz (257 timesteps ~128.5 s)
+receptive_field: 257
+input_shape: [257, 32]
+
+# AE-style behavior (no KL pressure)
+latent_dim: 128
+beta: 0.0
+
+# -----------------------------
+# Paths / data
+# -----------------------------
+paths:
+  clean_dir: data/Clean
+  noise_dir: data/Train_Validation
+  out_root: results/exp1/cnn_depth5_rf257_bce_ieee_weighted
+
+data:
+  clean_dir: data/Clean
+  noise_dir: data/Train_Validation
+
+  # If you want to match your recent experiments, keep all 4 BERs:
+  train_bers: [10, 20, 30, 40]
+  eval_bers:  [10, 20, 30, 40]
+
+  # Predict/denoise a single 32-bit center frame
+  target_mode: center
+  predict_center: true
+  predict_window: false
+
+# -----------------------------
+# Training knobs (safe defaults)
+# Your exp scripts can still override via CLI.
+# -----------------------------
+epochs: 5000
+batch_size: 32
+
+early_stop:
+  enabled: true
+  patience: 100
+  min_delta: 0.0
+  restore_best: 1
+  monitor: val_reconstruction_loss
+
+lr_plateau:
+  enabled: true
+  factor: 0.5
+  patience: 1
+  min_lr: 1.0e-5
+
+# -----------------------------
+# Loss: BCE IEEE weighted
+# -----------------------------
+loss:
+  recon_type: bce_ieee_weighted
+
+# Mirrors (harmless if ignored)
+loss_recon_type: bce_ieee_weighted
+recon_type: bce_ieee_weighted
+
+# -----------------------------
+# Encoder: CNN depth 5 (from sweep)
+# Conv2D kernel=(k_time,k_bits), stride=(s_time,1)
+# --------------------------------------------------------------------
+encoder:
+  type: cnn
+  name: cnn
+
+  cnn_kernel_time: 9
+  cnn_kernel_bits: 3
+
+  cnn_depth: 5
+  cnn_strides_time: [2, 2, 2, 2, 1]
+  cnn_filters: [16, 32, 64, 128, 128]
+
+  cnn_residual: true
+
+  cnn_use_1x1_mix: true
+  cnn_mix_filters: 128
+
+  pooling: center_flatten
+  center_pool_width: 3
+
+  hidden: 128
+
+  dropout: 0.10
+  l2: 1.0e-4

@@ -11,7 +11,6 @@ Methods:
   - median: median filter over noisy float window
   - kf: constant-velocity Kalman filter forward pass
   - rts: RTS smoother (forward+backward)
-  - rf: RandomForestRegressor mapping noisy float window -> clean center float
 
 CRITICAL FIX (2026-01-11):
 - data_processing.loader.load_one_pair_by_paths() returns a variable number of values

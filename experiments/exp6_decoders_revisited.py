@@ -4,23 +4,28 @@ experiments/exp6_decoders_revisited.py
 ----------------------------------------------------------------------
 EXP6: Decoder ablation revisited on the stronger Exp5-style backbone
 
-Purpose:
-- Revisit decoder comparison after Exp5 indicated that a stronger backbone
-  improves performance.
-- Hold the backbone fixed to the stronger setting:
-    * encoder.type = "cnn"
-    * cnn_depth = 5
-    * cnn_strides_time = [2,2,2,2,1]
-    * cnn_filters = [32,64,128,256,256] by default
-    * latent size z_dim = 256 by default
-- Sweep decoder families fairly on the SAME stronger backbone:
-    * mlp
-    * mdn_moe
-    * deep_forest
-- For deep_forest, optionally sweep stronger forest-capacity profiles
-  to test whether prior underperformance was due to under-sizing.
+Purpose
+-------
+Revisit decoder comparison after Exp5 indicated that a stronger backbone
+improves performance.
 
-Operational behavior:
+This script HOLDS FIXED:
+  - encoder.type = "cnn"
+  - cnn_depth = 5
+  - cnn_strides_time = [2,2,2,2,1]
+  - cnn_filters = [32,64,128,256,256]   (default)
+  - latent size z_dim = 256             (default)
+
+This script SWEEPS:
+  - decoder family:
+      * mlp
+      * mdn_moe
+      * deep_forest
+  - for deep_forest only:
+      * forest capacity profiles (small / medium / large)
+
+Operational behavior
+--------------------
 - repeats -> seed offsets (seed + rep_idx)
 - each run is self-contained in its own folder by FORCING paths.out_root = run_dir
 - summary CSVs written AFTER completion:
@@ -29,39 +34,42 @@ Operational behavior:
     3) <out_root_rel>/exp6_decoder_revisited_by_decoder_profile.csv
     4) <out_root_rel>/exp6_decoder_revisited_by_seed.csv (optional)
 
-Notes:
-- Non-deep_forest decoders are run once per repeat with profile="na".
-- deep_forest is run once per specified forest profile per repeat.
+Notes
+-----
+- Non-deep_forest decoders are run once per repeat with forest_profile="na".
+- deep_forest is run once per specified profile per repeat.
 - This keeps the backbone fixed while allowing forest capacity to scale.
 
-Example smoke:
-  python3 experiments/exp6_decoders_revisited.py \
-    --base_yaml experiments/configs/cnn.yaml \
-    --out_root_rel results/exp6/decoder_revisited_smoke \
-    --seed 1337 --repeats 1 --gpus 0 \
-    --deep_forest_profiles medium \
-    -- \
-      --epochs 1 \
-      --max_train_windows 128 \
-      --train_files_per_ber 2 \
-      --val_files_per_ber 1 \
-      --eval_n_per_ber 1
+Smoke example
+-------------
+python3 experiments/exp6_decoders_revisited.py \
+  --base_yaml experiments/configs/cnn.yaml \
+  --out_root_rel results/exp6/decoder_revisited_smoke \
+  --seed 1337 --repeats 1 --gpus 0 \
+  --deep_forest_profiles medium \
+  -- \
+    --epochs 1 \
+    --max_train_windows 128 \
+    --train_files_per_ber 2 \
+    --val_files_per_ber 1 \
+    --eval_n_per_ber 1
 
-Example fair full run:
-  TF_XLA_FLAGS="--tf_xla_auto_jit=0" TF_ENABLE_XLA=0 \
-  python3 experiments/exp6_decoders_revisited.py \
-    --base_yaml experiments/configs/cnn.yaml \
-    --out_root_rel results/exp6/decoder_revisited_full \
-    --seed 1337 --repeats 5 --gpus 0,1 \
-    --deep_forest_profiles medium large \
-    -- \
-      --epochs 5000 \
-      --batch_size 32 \
-      --max_train_windows 512 \
-      --train_files_per_ber 32 \
-      --val_files_per_ber 16 \
-      --eval_n_per_ber 100 \
-      --early_stop_patience 100
+Full example
+------------
+TF_XLA_FLAGS="--tf_xla_auto_jit=0" TF_ENABLE_XLA=0 \
+python3 experiments/exp6_decoders_revisited.py \
+  --base_yaml experiments/configs/cnn.yaml \
+  --out_root_rel results/exp6/decoder_revisited_full \
+  --seed 1337 --repeats 5 --gpus 0,1 \
+  --deep_forest_profiles medium large \
+  -- \
+    --epochs 5000 \
+    --batch_size 32 \
+    --max_train_windows 512 \
+    --train_files_per_ber 32 \
+    --val_files_per_ber 16 \
+    --eval_n_per_ber 100 \
+    --early_stop_patience 100
 ----------------------------------------------------------------------
 """
 
@@ -103,33 +111,38 @@ DEFAULT_DECODERS = ["mlp", "mdn_moe", "deep_forest"]
 
 # -----------------------------
 # Deep forest profiles
+# Exact keys consumed by models/vae_decoder.py:
+#   decoder.n_trees
+#   decoder.depth
+#   decoder.temperature
+#   decoder.trunk_hidden
+#   decoder.trunk_dropout
+#   decoder.l2
 # -----------------------------
-# These are intentionally schema-redundant: the same values are injected
-# under multiple likely key names to survive config drift.
 DEEP_FOREST_PROFILES: Dict[str, Dict[str, Any]] = {
     "small": {
-        "num_trees": 8,
-        "tree_depth": 4,
-        "forest_depth": 2,
-        "mlp_hidden": 256,
-        "leaf_mlp_hidden": 128,
-        "dropout": 0.10,
+        "n_trees": 8,
+        "depth": 4,
+        "temperature": 1.0,
+        "trunk_hidden": (),
+        "trunk_dropout": 0.00,
+        "l2": 1e-4,
     },
     "medium": {
-        "num_trees": 16,
-        "tree_depth": 6,
-        "forest_depth": 3,
-        "mlp_hidden": 384,
-        "leaf_mlp_hidden": 192,
-        "dropout": 0.10,
+        "n_trees": 16,
+        "depth": 6,
+        "temperature": 1.0,
+        "trunk_hidden": (256,),
+        "trunk_dropout": 0.05,
+        "l2": 1e-4,
     },
     "large": {
-        "num_trees": 32,
-        "tree_depth": 8,
-        "forest_depth": 4,
-        "mlp_hidden": 512,
-        "leaf_mlp_hidden": 256,
-        "dropout": 0.10,
+        "n_trees": 32,
+        "depth": 8,
+        "temperature": 1.0,
+        "trunk_hidden": (256, 256),
+        "trunk_dropout": 0.10,
+        "l2": 1e-4,
     },
 }
 
@@ -247,90 +260,59 @@ def _looks_like_moe_or_mdn(decoder: str) -> bool:
     return ("moe" in d) or ("mdn" in d) or ("mixture" in d)
 
 
-def _apply_moe_mdn_safety(payload: Dict[str, Any], decoder: str, *, lr: float, clipnorm: float) -> None:
+def _apply_moe_mdn_decoder_cfg(
+    override: Dict[str, Any],
+    *,
+    n_components: Optional[int],
+    hidden: Optional[Tuple[int, ...]],
+    dropout: Optional[float],
+    l2: Optional[float],
+    temperature: Optional[float],
+) -> None:
     """
-    Minimal safety rails. Only applied to MoE/MDN-ish decoders when enabled.
+    Inject exact MDN-MoE keys consumed by models/vae_decoder.py under override["decoder"].
     """
-    if not _looks_like_moe_or_mdn(decoder):
-        return
+    override.setdefault("decoder", {})
+    dec = override["decoder"]
+    if not isinstance(dec, dict):
+        dec = {}
+        override["decoder"] = dec
 
-    payload.setdefault("training", {})
-    if isinstance(payload["training"], dict):
-        payload["training"]["learning_rate"] = float(lr)
-        payload["training"]["lr"] = float(lr)
-        payload["training"]["clipnorm"] = float(clipnorm)
-        payload["training"]["grad_clipnorm"] = float(clipnorm)
+    if n_components is not None:
+        dec["n_components"] = int(n_components)
+        dec["K"] = int(n_components)
 
-    payload["learning_rate"] = float(lr)
-    payload["lr"] = float(lr)
-    payload["clipnorm"] = float(clipnorm)
+    if hidden is not None:
+        dec["hidden"] = [int(x) for x in hidden]
 
-    payload.setdefault("optimizer", {})
-    if isinstance(payload["optimizer"], dict):
-        payload["optimizer"]["learning_rate"] = float(lr)
-        payload["optimizer"]["lr"] = float(lr)
-        payload["optimizer"]["clipnorm"] = float(clipnorm)
+    if dropout is not None:
+        dec["dropout"] = float(dropout)
+
+    if l2 is not None:
+        dec["l2"] = float(l2)
+
+    if temperature is not None:
+        dec["temperature"] = float(temperature)
 
 
-def apply_deep_forest_profile(override: Dict[str, Any], profile_name: str) -> None:
+def _apply_deep_forest_profile(override: Dict[str, Any], profile_name: str) -> None:
     """
-    Inject deep forest capacity settings under multiple likely schema paths.
+    Inject exact deep_forest keys consumed by models/vae_decoder.py.
     """
     p = DEEP_FOREST_PROFILES[profile_name]
 
     override.setdefault("decoder", {})
-    override.setdefault("model", {})
-    override.setdefault("deep_forest", {})
+    dec = override["decoder"]
+    if not isinstance(dec, dict):
+        dec = {}
+        override["decoder"] = dec
 
-    if not isinstance(override["decoder"], dict):
-        override["decoder"] = {}
-    if not isinstance(override["model"], dict):
-        override["model"] = {}
-    if not isinstance(override["deep_forest"], dict):
-        override["deep_forest"] = {}
-
-    # Dedicated top-level block
-    override["deep_forest"].update(
-        {
-            "profile": profile_name,
-            "num_trees": int(p["num_trees"]),
-            "tree_depth": int(p["tree_depth"]),
-            "forest_depth": int(p["forest_depth"]),
-            "mlp_hidden": int(p["mlp_hidden"]),
-            "leaf_mlp_hidden": int(p["leaf_mlp_hidden"]),
-            "dropout": float(p["dropout"]),
-        }
-    )
-
-    # Decoder block aliases
-    override["decoder"].update(
-        {
-            "profile": profile_name,
-            "deep_forest_profile": profile_name,
-            "num_trees": int(p["num_trees"]),
-            "n_trees": int(p["num_trees"]),
-            "tree_depth": int(p["tree_depth"]),
-            "max_depth": int(p["tree_depth"]),
-            "forest_depth": int(p["forest_depth"]),
-            "num_forest_layers": int(p["forest_depth"]),
-            "df_hidden_units": int(p["mlp_hidden"]),
-            "mlp_hidden": int(p["mlp_hidden"]),
-            "leaf_mlp_hidden": int(p["leaf_mlp_hidden"]),
-            "dropout": float(p["dropout"]),
-        }
-    )
-
-    # Model block aliases
-    override["model"].update(
-        {
-            "deep_forest_profile": profile_name,
-            "deep_forest_num_trees": int(p["num_trees"]),
-            "deep_forest_tree_depth": int(p["tree_depth"]),
-            "deep_forest_depth": int(p["forest_depth"]),
-            "deep_forest_hidden": int(p["mlp_hidden"]),
-            "deep_forest_leaf_hidden": int(p["leaf_mlp_hidden"]),
-        }
-    )
+    dec["n_trees"] = int(p["n_trees"])
+    dec["depth"] = int(p["depth"])
+    dec["temperature"] = float(p["temperature"])
+    dec["trunk_hidden"] = [int(x) for x in p["trunk_hidden"]]
+    dec["trunk_dropout"] = float(p["trunk_dropout"])
+    dec["l2"] = float(p["l2"])
 
 
 # -----------------------------
@@ -369,9 +351,11 @@ def run_one(
     cnn_filters: List[int],
     z_dim: int,
     runner_args: List[str],
-    moe_safe: bool,
-    moe_lr: float,
-    moe_clipnorm: float,
+    mdn_components: Optional[int],
+    mdn_hidden: Optional[Tuple[int, ...]],
+    mdn_dropout: Optional[float],
+    mdn_l2: Optional[float],
+    mdn_temperature: Optional[float],
 ) -> RunResult:
     t0 = time.time()
 
@@ -417,8 +401,6 @@ def run_one(
         # decoder selection
         "decoder": {
             "type": str(decoder),
-            "decoder_type": str(decoder),
-            "variant": str(decoder),
         },
         "decoder_type": str(decoder),
         "decoder_variant": str(decoder),
@@ -433,11 +415,20 @@ def run_one(
         },
     }
 
-    if _norm(decoder) == "deep_forest":
-        apply_deep_forest_profile(override, forest_profile)
+    dec_norm = _norm(decoder)
 
-    if moe_safe:
-        _apply_moe_mdn_safety(override, str(decoder), lr=float(moe_lr), clipnorm=float(moe_clipnorm))
+    if dec_norm == "deep_forest":
+        _apply_deep_forest_profile(override, forest_profile)
+
+    if dec_norm == "mdn_moe":
+        _apply_moe_mdn_decoder_cfg(
+            override,
+            n_components=mdn_components,
+            hidden=mdn_hidden,
+            dropout=mdn_dropout,
+            l2=mdn_l2,
+            temperature=mdn_temperature,
+        )
 
     override_path = run_dir / "config_override.json"
     override_path.write_text(json.dumps(override, indent=2), encoding="utf-8")
@@ -467,10 +458,14 @@ def run_one(
                 f"[EXP6] fixed encoder: cnn depth={FIXED_CNN_DEPTH} "
                 f"strides={strides} filters={cnn_filters}\n"
             )
-            if _norm(decoder) == "deep_forest":
+            if dec_norm == "deep_forest":
                 logf.write(f"[EXP6] deep_forest profile={forest_profile}: {DEEP_FOREST_PROFILES[forest_profile]}\n")
-            if moe_safe and _looks_like_moe_or_mdn(decoder):
-                logf.write(f"[EXP6] moe_safe enabled: lr={moe_lr} clipnorm={moe_clipnorm}\n")
+            if dec_norm == "mdn_moe":
+                logf.write(
+                    f"[EXP6] mdn_moe cfg: "
+                    f"n_components={mdn_components} hidden={mdn_hidden} "
+                    f"dropout={mdn_dropout} l2={mdn_l2} temperature={mdn_temperature}\n"
+                )
             logf.flush()
             proc = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
         rc = proc.returncode
@@ -720,6 +715,13 @@ def main() -> int:
         help="Fixed latent size for the revisited decoder ablation.",
     )
 
+    # Optional MDN-MoE config overrides that map exactly to vae_decoder.py
+    ap.add_argument("--mdn_components", type=int, default=8, help="decoder.n_components for mdn_moe.")
+    ap.add_argument("--mdn_hidden", type=str, default="256,256", help="Comma-separated decoder.hidden for mdn_moe.")
+    ap.add_argument("--mdn_dropout", type=float, default=0.1, help="decoder.dropout for mdn_moe.")
+    ap.add_argument("--mdn_l2", type=float, default=1e-4, help="decoder.l2 for mdn_moe.")
+    ap.add_argument("--mdn_temperature", type=float, default=1.0, help="decoder.temperature for mdn_moe.")
+
     ap.add_argument("--seed", type=int, default=1337, help="Base seed (rep i uses seed+i).")
     ap.add_argument("--repeats", type=int, default=1, help="Number of repeats (seed offsets).")
     ap.add_argument("--metric", type=str, default=DEFAULT_METRIC, help="Column in eval_per_ber.csv to average.")
@@ -729,11 +731,6 @@ def main() -> int:
         action="store_true",
         help="Also write exp6_decoder_revisited_by_seed.csv.",
     )
-
-    # Optional MoE/MDN stability rails
-    ap.add_argument("--moe_safe", action="store_true", help="Apply minimal stability rails for MoE/MDN-ish decoders.")
-    ap.add_argument("--moe_lr", type=float, default=3e-4, help="LR override when --moe_safe.")
-    ap.add_argument("--moe_clipnorm", type=float, default=1.0, help="clipnorm when --moe_safe.")
 
     # everything after `--` goes to exp_runner.py
     ap.add_argument(
@@ -792,6 +789,12 @@ def main() -> int:
         )
         return 2
 
+    try:
+        mdn_hidden = tuple(parse_int_list_csv(args.mdn_hidden))
+    except Exception as e:
+        print(f"[EXP6] ERROR: bad --mdn_hidden value '{args.mdn_hidden}': {e}", flush=True)
+        return 2
+
     runner_args = list(args.runner_args or [])
     if runner_args and runner_args[0] == "--":
         runner_args = runner_args[1:]
@@ -810,8 +813,11 @@ def main() -> int:
     print(f"[EXP6] fixed latent size: z_dim={z_dim}", flush=True)
     print(f"[EXP6] decoders: {decoders}", flush=True)
     print(f"[EXP6] deep_forest_profiles: {deep_forest_profiles}", flush=True)
-    if args.moe_safe:
-        print(f"[EXP6] moe_safe enabled: lr={args.moe_lr} clipnorm={args.moe_clipnorm}", flush=True)
+    print(
+        f"[EXP6] mdn_moe cfg: n_components={args.mdn_components} hidden={mdn_hidden} "
+        f"dropout={args.mdn_dropout} l2={args.mdn_l2} temperature={args.mdn_temperature}",
+        flush=True,
+    )
     if runner_args:
         print(f"[EXP6] forwarding runner args: {' '.join(runner_args)}", flush=True)
 
@@ -846,9 +852,11 @@ def main() -> int:
                     cnn_filters=cnn_filters,
                     z_dim=z_dim,
                     runner_args=runner_args,
-                    moe_safe=bool(args.moe_safe),
-                    moe_lr=float(args.moe_lr),
-                    moe_clipnorm=float(args.moe_clipnorm),
+                    mdn_components=int(args.mdn_components),
+                    mdn_hidden=mdn_hidden,
+                    mdn_dropout=float(args.mdn_dropout),
+                    mdn_l2=float(args.mdn_l2),
+                    mdn_temperature=float(args.mdn_temperature),
                 )
                 results.append(rr)
                 print(

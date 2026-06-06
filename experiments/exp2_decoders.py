@@ -4,31 +4,7 @@ experiments/exp2_decoders.py
 ----------------------------------------------------------------------
 EXP2: Decoder ablation (fixed CNN encoder depth=5, sweep decoders)
 
-UPDATED DROP-IN (2026-03-01, rev L)
-
-What you asked for:
-- Use the SAME CNN depth=5 setup logic as Exp1:
-    * cnn_depth = 5
-    * cnn_strides_time = [2,2,2,2,1]
-    * cnn_filters list length is matched to depth (read shallowly from base YAML if present)
-- Sweep ONLY decoder variants as an ablation:
-    * mlp
-    * mcd_moe
-    * deep_forest
-- Behave like Exp1 operationally:
-    * repeats -> seed offsets (seed + rep_idx)
-    * each run is self-contained in its own folder by FORCING paths.out_root = run_dir
-    * summary CSVs written AFTER completion:
-        1) <out_root_rel>/exp2_decoder_ablation_runs.csv
-        2) <out_root_rel>/exp2_decoder_ablation_by_decoder.csv
-        3) <out_root_rel>/exp2_decoder_ablation_by_seed.csv (optional)
-
-Key fixes vs rev K (your current script):
-- No output-dir drift: PathManager is forced into the per-run folder (exp1-style).
-- CNN depth is enforced with exp1 stride/filter-length behavior (not just a depth integer).
-- Decoder type is forced via multiple alias keys to survive schema drift.
-
-Usage examples:
+Example Runs:
 
   # Smoke (1 repeat, 1 epoch, tiny caps)
   python3 experiments/exp2_decoders.py \

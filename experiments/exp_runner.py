@@ -6,18 +6,6 @@ Main experiment runner - orchestrates training and evaluation.
 
 Refactored from exp1_run.py (2026-01-11) into modular components.
 
-DROP-IN (updated 2026-02-17; rev E)
-
-Keeps:
-- RMSE recon default when loss.recon_type unspecified (repo policy).
-- RMSE-aware monitor resolution + legacy monitor flips (val_total_loss -> val_reconstruction_loss).
-- Monitor mirrored into BOTH training.monitor and early_stop.monitor.
-- HardMiningTrainer wiring + guardrail (HM wins over RR).
-- Robust eval_bits.npz export (named input support, robust output extraction, shape handling).
-- File-count caps injected into multiple alias keys (mem safety).
-- Base/override config paths injected for downstream debug printing.
-- Encoder/decoder type normalization to prevent silent fallback.
-
 REV D kept:
 - EVAL_BITS export robustness: infer W from config mirrors; center index configurable.
 

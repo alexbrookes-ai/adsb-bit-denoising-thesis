@@ -10,15 +10,7 @@ Pipeline test:
   4) Build model + load best weights
   5) Predict (center-stitch) and save bitview PNG
 
-DROP-IN (updated 2026-02-03)
 
-Fixes:
-- Accepts --window for backward-compat CLI
-- If effective_config.json is missing input_shape, injects input_shape=[window,32]
-- Ensures repo root is on sys.path so imports like models.* work
-- Uses NPZ schema lat_u32 + clean_lat_u32 (repo-native)
-- FIXED: Uses the TRAINED window size from effective_config, not CLI override
-- FIXED: Uses model() directly instead of model.predict() to avoid structure mismatch
 """
 
 from __future__ import annotations

@@ -1,0 +1,105 @@
+% sections/05_experiments.tex
+% ── Experiments & Ablation (~12 slides) ──────────────────────────────────────
+% Source: ch_results.tex (ablation portion)
+% Target slide count: ~12
+% Topics to cover:
+%   - Baseline comparison (all non-neural baselines)
+%   - Encoder depth ablation
+%   - Encoder type: CNN vs GCN
+%   - Latent size & decoder capacity
+%   - Encoder width (filter counts)
+%   - Recurrent inference experiments (cold-to-hot vs alternatives)
+%   - Final model configuration (exp7 carry-forward champion)
+
+\section{Experiments}
+
+\sectionframe{Experiments \& Ablation}{Isolating the drivers of performance}
+
+% ── SLIDE: Non-Neural Baseline Results ───────────────────────────────────────
+\begin{frame}{Non-Neural Baseline Results}
+    % TODO: table — identity / bit-mean / bit-median / Kalman / RTS / RF RMSE
+    %        across BER levels; highlight RF as strongest baseline
+    \begin{center}
+        \fbox{\rule{0pt}{4.5cm}\rule{10cm}{0pt}}\\
+        {\tiny Table placeholder — baseline RMSE comparison}
+    \end{center}
+\end{frame}
+
+% ── SLIDE: Ablation Stage 1 — Encoder Depth ──────────────────────────────────
+\begin{frame}{Ablation: Encoder Depth}
+    % TODO: vary cnn_depth 1–5, trimmed RMSE vs depth, carry-forward = depth 5
+    \begin{center}
+        \fbox{\rule{0pt}{4cm}\rule{10cm}{0pt}}\\
+        {\tiny Figure placeholder — depth vs. trimmed RMSE}
+    \end{center}
+\end{frame}
+
+% ── SLIDE: Ablation Stage 2 — Encoder Type ───────────────────────────────────
+\begin{frame}{Ablation: Encoder Type (CNN vs.\ GCN)}
+    % TODO: CNN vs GCN on chain graph, over-smoothing, result
+    \begin{columns}
+        \column{0.55\textwidth}
+            \begin{itemize}
+                \item TODO
+            \end{itemize}
+        \column{0.45\textwidth}
+            \begin{center}
+                \fbox{\rule{0pt}{3cm}\rule{5cm}{0pt}}\\
+                {\tiny Figure placeholder}
+            \end{center}
+    \end{columns}
+\end{frame}
+
+% ── SLIDE: Ablation Stage 3 — Latent Size & Decoder ─────────────────────────
+\begin{frame}{Ablation: Latent Size \& Decoder Capacity}
+    % TODO: latent_dim sweep, MLP vs MDN-MoE vs deep-forest decoder
+    \begin{center}
+        \fbox{\rule{0pt}{4cm}\rule{10cm}{0pt}}\\
+        {\tiny Table placeholder — latent/decoder grid}
+    \end{center}
+\end{frame}
+
+% ── SLIDE: Ablation Stage 4 — Encoder Width ──────────────────────────────────
+\begin{frame}{Ablation: Encoder Width (Filter Counts)}
+    % TODO: filter sweep, carry-forward = [32,64,128,256,256]
+    \begin{center}
+        \fbox{\rule{0pt}{4cm}\rule{10cm}{0pt}}\\
+        {\tiny Figure placeholder — width vs. trimmed RMSE}
+    \end{center}
+\end{frame}
+
+% ── SLIDE: Recurrent Inference Experiments ───────────────────────────────────
+\begin{frame}{Recurrent Inference: Ordering Strategies}
+    % TODO: cold-to-hot vs random vs hot-to-cold vs sequential
+    %        RMSE improvements per BER level
+    \begin{center}
+        \fbox{\rule{0pt}{4cm}\rule{10cm}{0pt}}\\
+        {\tiny Figure placeholder — inference ordering comparison}
+    \end{center}
+\end{frame}
+
+% ── SLIDE: Final Configuration ───────────────────────────────────────────────
+\begin{frame}{Final Model Configuration (exp7)}
+    % TODO: list champion hyperparameters, note carry-forward chain
+    \begin{columns}
+        \column{0.5\textwidth}
+            \begin{block}{Architecture}
+                \begin{itemize}
+                    \item Encoder: 5-block CNN
+                    \item Filters: [32, 64, 128, 256, 256]
+                    \item Latent dim: 256
+                    \item Decoder: MLP
+                    \item $\beta = 0.0$
+                \end{itemize}
+            \end{block}
+        \column{0.5\textwidth}
+            \begin{block}{Inference}
+                \begin{itemize}
+                    \item Window: 257 timesteps
+                    \item Center-frame prediction
+                    \item Cold-to-hot ordering
+                    \item TODO: other details
+                \end{itemize}
+            \end{block}
+    \end{columns}
+\end{frame}

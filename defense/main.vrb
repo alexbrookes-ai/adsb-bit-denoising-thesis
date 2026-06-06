@@ -1,0 +1,33 @@
+\frametitle{Cold-to-Hot Inference: Algorithm Detail}
+\begin{columns}[T]
+        \column{0.55\textwidth}
+            \textbf{Step 1 --- Single-pass heat estimation:}\\
+            Run the trained model on the full noisy trajectory in one
+            batch pass. For each observation $t$, compute:
+            \[
+                \text{heat}_t = \frac{1}{32}
+                \sum_{j=1}^{32} |p_{tj} - x_{tj}|
+            \]
+            where $p_{tj}$ is the predicted probability bit $j{=}1$
+            and $x_{tj}$ is the observed noisy bit.
+            \vspace{0.4em}
+            \textbf{Step 2 --- Sort ascending:}\\
+            Rank observations by heat score, lowest (coldest) first.
+            Cold = the model is already confident about this observation;
+            hot = the model suspects corruption.
+            \vspace{0.4em}
+            \textbf{Step 3 --- Recurrent update:}\\
+            Visit observations in cold-to-hot order. For each, predict
+            using the \emph{current working trajectory} (in-place updates)
+            and write the prediction back before moving on.
+        \column{0.45\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,height=0.42\textheight,keepaspectratio]{figures/recurrent_inference_strategies.pdf}\\
+                {\tiny Comparison of the four inference strategies}
+            \end{center}
+            \begin{block}{Intuition}
+                \small Fixing reliable observations first gives later predictions
+                cleaner neighbors, reducing error propagation. Hot-to-cold
+                reverses this and can amplify errors when heat estimates are noisy.
+            \end{block}
+    \end{columns}

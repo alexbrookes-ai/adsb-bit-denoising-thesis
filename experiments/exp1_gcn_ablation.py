@@ -4,42 +4,7 @@ experiments/exp1_gcn_ablation.py
 ----------------------------------------------------------------------
 EXP1: GCN-FILTER + CNN (pre_gnn) ABLATION SCRIPT
 
-Goal:
-- Use your new base YAML: experiments/configs/gcn.yaml
-- Run exp_runner.py multiple times, varying ONLY the pre-GNN "filter" knobs,
-  while keeping the CNN backbone fixed (your proven CNN depth=5 or whatever
-  the base YAML already specifies).
-
-What this script does:
-- Uses an existing base YAML (gcn.yaml) and runs exp_runner.py multiple times,
-  varying ONLY:
-    - encoder.pre_gnn.enabled (always True in this sweep)
-    - encoder.pre_gnn.depth
-    - encoder.pre_gnn.d_model
-    - encoder.pre_gnn.topology
-    - encoder.pre_gnn.dilations
-    - encoder.pre_gnn.gate_init
-  (and forces recon loss if you want, default: bce_ieee_weighted)
-
-- Supports repeats (seed offsets): --repeats N
-    seeds used = seed + rep_idx
-- Organizes outputs by repeat:
-    <out_root_rel>/rep0/ <variant_name>_s{seed}/ ...
-    <out_root_rel>/rep1/ <variant_name>_s{seed+1}/ ...
-    ...
-
-- Writes summary CSVs AFTER completion:
-    1) <out_root_rel>/exp1_gcn_ablation_runs.csv
-    2) <out_root_rel>/exp1_gcn_ablation_by_variant.csv
-    3) <out_root_rel>/exp1_gcn_ablation_by_seed.csv   (optional)
-
-IMPORTANT FIXES kept (from depth sweep):
-1) Correct runner override flag:
-     exp_runner.py expects --config_override
-2) Robust passthrough args:
-     Any args AFTER `--` are forwarded to exp_runner.py verbatim.
-
-Examples:
+Example Runs:
 
   # Smoke (2 variants, 1 repeat)
   python3 experiments/exp1_gcn_ablation.py \

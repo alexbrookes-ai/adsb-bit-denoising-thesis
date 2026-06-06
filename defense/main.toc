@@ -1,0 +1,16 @@
+\beamer@sectionintoc {1}{Outline}{2}{0}{1}
+\beamer@sectionintoc {2}{Introduction}{3}{0}{2}
+\beamer@sectionintoc {3}{Background}{9}{0}{3}
+\beamer@sectionintoc {4}{Methodology}{15}{0}{4}
+\beamer@sectionintoc {5}{Results}{22}{0}{5}
+\beamer@sectionintoc {6}{Conclusion}{31}{0}{6}
+\beamer@sectionintoc {8}{Backup Slides}{35}{0}{7}
+\beamer@subsectionintoc {8}{1}{Why IEEE 754? (ADS-B Uses Compact Position Reporting)}{37}{1}{7}
+\beamer@subsectionintoc {8}{2}{Is the RF Comparison Fair?}{40}{1}{7}
+\beamer@subsectionintoc {8}{3}{Why a Deterministic CAE and Not a VAE?}{41}{1}{7}
+\beamer@subsectionintoc {8}{4}{Loss Function Ablation: All Candidates}{44}{1}{7}
+\beamer@subsectionintoc {8}{5}{Full Ablation Results: All Stages}{49}{1}{7}
+\beamer@subsectionintoc {8}{6}{GCN Pre-Filter: Architecture and Why It Did Not Help}{50}{1}{7}
+\beamer@subsectionintoc {8}{7}{Cold-to-Hot Inference: Algorithm Detail}{51}{1}{7}
+\beamer@subsectionintoc {8}{8}{High-BER Failure: Mechanism and Targetability}{53}{1}{7}
+\beamer@subsectionintoc {8}{9}{Flight Corruption: Full Panel View}{55}{1}{7}

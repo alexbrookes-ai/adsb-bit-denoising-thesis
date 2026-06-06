@@ -4,36 +4,6 @@ experiments/exp0.py
 ----------------------------------------------------------------------
 Experiment 0: Reconstruction loss sweep (old-model compatible)
 
-UPDATED DROP-IN (2026-02-18, rev B)  [Option B: Rolling console dashboard]
-
-WHAT CHANGED vs your prior exp0:
-- Fixes "command window overflow" by using a rolling dashboard:
-    * terminal is periodically cleared and re-drawn with ONLY the last N lines
-    * full, unfiltered runner output is ALWAYS saved to:
-        <exp_dir>/<run_name>/runner.log
-- Removes any reliance on exp_runner supporting --out_root_rel (it does NOT).
-    * exp_runner will write outputs to whatever base YAML config specifies.
-    * This exp0 *finds* the actual output_dir by parsing exp_runner logs:
-        "[PATHS] Output dir: <...>"
-      and then uses that directory for bitplots / summaries.
-- Still sweeps ONLY the recon loss via config_override.json:
-    loss.recon_type = {rmse,mse,mae,bce,huber}
-  while keeping VAE total loss (recon + KL) internal behavior unchanged.
-- Evaluation reporting is forced to RMSE if your runner supports "forced" behavior;
-  otherwise this exp0 does best-effort tags and depends on your evaluator.
-
-REQUIRES (same as before):
-- experiments/exp_runner.py supports:
-    --config, --config_override, --run_name
-    --epochs, --batch_size, --max_train_windows
-    --train_files_per_ber, --val_files_per_ber
-    --eval_n_per_ber
-    --no_round_robin
-    --eval_save_bits_npz (optional but recommended)
-- Your exp_runner prints:
-    [PATHS] Output dir: <...>
-  (as shown in your logs)
-
 ----------------------------------------------------------------------
 """
 

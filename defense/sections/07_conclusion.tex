@@ -1,0 +1,90 @@
+% sections/07_conclusion.tex
+% ── Conclusion & Future Work (~5 slides) ──────────────────────────────────────
+
+\section{Conclusion}
+
+\sectionframe{Conclusion \& Future Work}{What was learned, and what comes next}
+
+% ── SLIDE 2: Summary of Ablation Findings ─────────────────────────────────────
+\begin{frame}{Summary of Ablation Findings}
+    \begin{enumerate}
+        \item \textbf{Float-domain methods fail structurally} under this
+              corruption regime --- a representational incompatibility,
+              not a tuning artifact
+        \vspace{0.3em}
+        \item \textbf{Encoder capacity dominated} performance: depth, width,
+              and latent size each produced consistent gains; no saturation
+              observed --- the encoder is likely still underscaled
+        \vspace{0.3em}
+        \item \textbf{GCN preprocessing did not improve} over the CNN backbone
+              --- convolutional encoding already captured the temporal structure
+              GCN pre-filtering was intended to supply
+        \vspace{0.3em}
+        \item \textbf{Cold-to-hot recurrent inference} was the only strategy
+              to improve RMSE at \emph{every} BER level; all recurrent
+              strategies helped at 40\% BER
+        \vspace{0.3em}
+        \item \textbf{The failure mode is concentrated}: high-BER degradation
+              is driven by a small number of catastrophic tracks, not uniform
+              degradation --- the mechanism is identified and targetable
+    \end{enumerate}
+    \note{
+        \begin{itemize}
+            \item \#1 Float-domain: structural limit, not tuning
+            \item \#2 Encoder capacity dominated — no saturation, likely still underscaled
+            \item \#3 GCN: no improvement; CNN already captures temporal structure
+            \item \#4 Cold-to-hot: only universally safe inference strategy
+            \item \#5 High-BER failure: concentrated (few tracks), not uniform — targetable
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 4: Future Work ──────────────────────────────────────────────────────
+\begin{frame}{Future Work: Where the Map Points}
+    \begin{columns}[T]
+        \column{0.5\textwidth}
+            \begin{block}{Near-term (mechanistically motivated)}
+                \textbf{High-BER robustness}
+                \begin{itemize}
+                    \item Increase exponent-bit loss weight at high BER
+                    \item Ensemble or uncertainty estimation to
+                          bound catastrophic track failures
+                \end{itemize}
+                \vspace{0.3em}
+                \textbf{Encoder scaling}
+                \begin{itemize}
+                    \item Performance improved at every tested scale ---
+                          no saturation observed; larger encoders
+                          compound with cold-to-hot inference
+                \end{itemize}
+            \end{block}
+        \column{0.5\textwidth}
+            \begin{block}{Longer-term}
+                \textbf{Noise model refinement}
+                \begin{itemize}
+                    \item Packet-level structure, FEC residuals,
+                          empirical interference characterization
+                \end{itemize}
+                \vspace{0.3em}
+                \textbf{Recurrent inference scaling}
+                \begin{itemize}
+                    \item Lightweight auxiliary heat estimator
+                    \item Threshold-based sparse update schedules
+                \end{itemize}
+                \vspace{0.3em}
+                \textbf{Multivariate reconstruction}
+                \begin{itemize}
+                    \item Joint lat/lon/alt/velocity with geometric
+                          consistency constraints
+                \end{itemize}
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Near-term follows directly from failure modes
+            \item High-BER: raise exponent loss weight; add uncertainty bounding
+            \item Encoder: no saturation seen — larger encoders compound with cold-to-hot
+            \item Longer-term: real noise profiles; efficient recurrent inference (O(n²) is the blocker); multivariate
+        \end{itemize}
+    }
+\end{frame}

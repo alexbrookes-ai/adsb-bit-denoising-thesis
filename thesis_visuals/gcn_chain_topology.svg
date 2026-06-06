@@ -1,0 +1,78 @@
+<svg width="100%" viewBox="0 0 680 170" role="img" style="" xmlns="http://www.w3.org/2000/svg">
+<title style="fill:rgb(0, 0, 0);stroke:none;color:rgb(0, 0, 0);stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;opacity:1;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:16px;font-weight:400;text-anchor:start;dominant-baseline:auto">Chain pre-filter topology (chain1 variant)</title>
+<desc style="fill:rgb(0, 0, 0);stroke:none;color:rgb(0, 0, 0);stroke-width:1px;stroke-linecap:butt;stroke-linejoin:miter;opacity:1;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:16px;font-weight:400;text-anchor:start;dominant-baseline:auto">Illustration of the chain1 pre-filter neighborhood structure. Each 32-bit frame at timestep t aggregates only from its immediate neighbors t-1 and t+1 at dilation 1, forming a simple chain of temporal edges across the 257-step window.</desc>
+<defs>
+  <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M2 1L8 5L2 9" fill="none" stroke="#888780" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+  <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
+    <path d="M2 1L8 5L2 9" fill="none" stroke="#1D9E75" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+</defs>
+
+<!-- Title -->
+<text x="340" y="20" text-anchor="middle" dominant-baseline="central" style="font-size:13px;opacity:1;fill:rgb(20, 20, 19);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-weight:500;text-anchor:middle;dominant-baseline:central">Pre-filter topology · chain1</text>
+<text x="340" y="38" text-anchor="middle" dominant-baseline="central" style="opacity:1;fill:rgb(61, 61, 58);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">dilation = 1 · each frame aggregates only from immediate neighbors</text>
+
+<!-- Time axis label -->
+<text x="44" y="100" text-anchor="middle" dominant-baseline="central" style="opacity:1;font-size:11px;fill:rgb(61, 61, 58);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-weight:400;text-anchor:middle;dominant-baseline:central">t</text>
+
+<!-- Time axis arrow -->
+<line x1="80" y1="152" x2="620" y2="152" marker-end="url(#arrow)" stroke="#b4b2a9" stroke-width="0.5" style="fill:none;stroke:rgb(115, 114, 108);stroke-width:1.5px;stroke-linecap:butt;stroke-linejoin:miter;opacity:1;"/>
+<text x="350" y="163" text-anchor="middle" dominant-baseline="central" style="opacity:1;font-size:11px;fill:rgb(61, 61, 58);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-weight:400;text-anchor:middle;dominant-baseline:central">time →</text>
+
+<!-- 7 timestep nodes -->
+<g>
+  <rect x="68" y="74" width="52" height="52" rx="8" stroke-width="0.5" style="fill:rgb(241, 239, 232);stroke:rgb(95, 94, 90);stroke-width:0.5px;"/>
+  <text x="94" y="96" text-anchor="middle" dominant-baseline="central" style="fill:rgb(95, 94, 90);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">t−3</text>
+  <text x="94" y="112" text-anchor="middle" dominant-baseline="central" style="fill:rgb(95, 94, 90);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">32b</text>
+</g>
+
+<g>
+  <rect x="158" y="74" width="52" height="52" rx="8" stroke-width="0.5" style="fill:rgb(241, 239, 232);stroke:rgb(95, 94, 90);stroke-width:0.5px;"/>
+  <text x="184" y="96" text-anchor="middle" dominant-baseline="central" style="fill:rgb(95, 94, 90);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">t−2</text>
+  <text x="184" y="112" text-anchor="middle" dominant-baseline="central" style="fill:rgb(95, 94, 90);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">32b</text>
+</g>
+
+<g>
+  <rect x="248" y="74" width="52" height="52" rx="8" stroke-width="0.5" style="fill:rgb(225, 245, 238);stroke:rgb(15, 110, 86);stroke-width:0.5px;"/>
+  <text x="274" y="96" text-anchor="middle" dominant-baseline="central" style="fill:rgb(15, 110, 86);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">t−1</text>
+  <text x="274" y="112" text-anchor="middle" dominant-baseline="central" style="fill:rgb(15, 110, 86);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">32b</text>
+</g>
+
+<!-- t (center, highlighted) -->
+<g>
+  <rect x="314" y="62" width="52" height="76" rx="8" stroke-width="1" style="fill:rgb(250, 236, 231);stroke:rgb(153, 60, 29);stroke-width:1px;"/>
+  <text x="340" y="93" text-anchor="middle" dominant-baseline="central" style="fill:rgb(113, 43, 19);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:14px;font-weight:500;text-anchor:middle;dominant-baseline:central">t</text>
+  <text x="340" y="111" text-anchor="middle" dominant-baseline="central" style="fill:rgb(153, 60, 29);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">filtered</text>
+  <text x="340" y="127" text-anchor="middle" dominant-baseline="central" style="fill:rgb(153, 60, 29);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">32b</text>
+</g>
+
+<g>
+  <rect x="382" y="74" width="52" height="52" rx="8" stroke-width="0.5" style="fill:rgb(225, 245, 238);stroke:rgb(15, 110, 86);stroke-width:0.5px;"/>
+  <text x="408" y="96" text-anchor="middle" dominant-baseline="central" style="fill:rgb(15, 110, 86);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">t+1</text>
+  <text x="408" y="112" text-anchor="middle" dominant-baseline="central" style="fill:rgb(15, 110, 86);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">32b</text>
+</g>
+
+<g>
+  <rect x="472" y="74" width="52" height="52" rx="8" stroke-width="0.5" style="fill:rgb(241, 239, 232);stroke:rgb(95, 94, 90);stroke-width:0.5px;"/>
+  <text x="498" y="96" text-anchor="middle" dominant-baseline="central" style="fill:rgb(95, 94, 90);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">t+2</text>
+  <text x="498" y="112" text-anchor="middle" dominant-baseline="central" style="fill:rgb(95, 94, 90);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">32b</text>
+</g>
+
+<g>
+  <rect x="562" y="74" width="52" height="52" rx="8" stroke-width="0.5" style="fill:rgb(241, 239, 232);stroke:rgb(95, 94, 90);stroke-width:0.5px;"/>
+  <text x="588" y="96" text-anchor="middle" dominant-baseline="central" style="fill:rgb(95, 94, 90);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">t+3</text>
+  <text x="588" y="112" text-anchor="middle" dominant-baseline="central" style="fill:rgb(95, 94, 90);stroke:none;font-family:&quot;Anthropic Sans&quot;, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, sans-serif;font-size:12px;font-weight:400;text-anchor:middle;dominant-baseline:central">32b</text>
+</g>
+
+<!-- Chain edges (bidirectional) -->
+<line x1="120" y1="100" x2="158" y2="100" marker-start="url(#arrow)" marker-end="url(#arrow)" stroke="#b4b2a9" stroke-width="1" style="fill:none;stroke:rgb(115, 114, 108);stroke-width:1.5px;"/>
+<line x1="210" y1="100" x2="248" y2="100" marker-start="url(#arrow)" marker-end="url(#arrow)" stroke="#b4b2a9" stroke-width="1" style="fill:none;stroke:rgb(115, 114, 108);stroke-width:1.5px;"/>
+<!-- active edges to/from t -->
+<line x1="300" y1="100" x2="314" y2="100" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)" stroke="#1D9E75" stroke-width="2" style="fill:none;stroke:#1D9E75;stroke-width:2px;"/>
+<line x1="366" y1="100" x2="382" y2="100" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)" stroke="#1D9E75" stroke-width="2" style="fill:none;stroke:#1D9E75;stroke-width:2px;"/>
+<line x1="434" y1="100" x2="472" y2="100" marker-start="url(#arrow)" marker-end="url(#arrow)" stroke="#b4b2a9" stroke-width="1" style="fill:none;stroke:rgb(115, 114, 108);stroke-width:1.5px;"/>
+<line x1="524" y1="100" x2="562" y2="100" marker-start="url(#arrow)" marker-end="url(#arrow)" stroke="#b4b2a9" stroke-width="1" style="fill:none;stroke:rgb(115, 114, 108);stroke-width:1.5px;"/>
+
+</svg>

@@ -1,0 +1,114 @@
+<svg width="100%" viewBox="0 0 680 230" role="img" xmlns="http://www.w3.org/2000/svg">
+<title>Chain dilated pre-filter topology — dilations [1,2,4,8]</title>
+<desc>Each node in the 257-step window connects simultaneously to neighbors at offsets plus-minus d for each dilation factor d in [1,2,4,8]. All edges are undirected. The center frame t fans out to t-1, t-2, t-4, and t-8 on the left and t+1, t+2, t+4, t+8 on the right, with arcs at increasing heights encoding increasing dilation distance.</desc>
+<defs>
+  <marker id="arr-d1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+    <path d="M2 1L8 5L2 9" fill="none" stroke="#1D9E75" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+  <marker id="arr-d2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+    <path d="M2 1L8 5L2 9" fill="none" stroke="#2563EB" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+  <marker id="arr-d4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+    <path d="M2 1L8 5L2 9" fill="none" stroke="#D97706" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+  <marker id="arr-d8" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+    <path d="M2 1L8 5L2 9" fill="none" stroke="#9333EA" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+</defs>
+
+<!-- Title -->
+<text x="340" y="16" text-anchor="middle" dominant-baseline="central" style="font-size:13px;fill:rgb(20,20,19);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;font-weight:500;">GCN Pre-filter Topology · Chain Dilated (dilations = [1, 2, 4, 8])</text>
+<text x="340" y="34" text-anchor="middle" dominant-baseline="central" style="font-size:12px;fill:rgb(61,61,58);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;font-weight:400;">each node connects simultaneously to neighbors at offsets ±d for each dilation d · all edges bidirectional</text>
+
+<!-- 9 nodes: t-8, t-4, t-2, t-1, t, t+1, t+2, t+4, t+8
+     step=66, w=52, y=120, h=52, centre_y=146
+     x:    50, 116, 182, 248, 314, 380, 446, 512, 578
+     cx:   76, 142, 208, 274, 340, 406, 472, 538, 604 -->
+
+<!-- t-8  purple -->
+<g>
+  <rect x="50"  y="120" width="52" height="52" rx="8" style="fill:rgb(243,232,255);stroke:rgb(147,51,234);stroke-width:0.8px;"/>
+  <text x="76"  y="142" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(107,33,168);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">t−8</text>
+  <text x="76"  y="158" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(107,33,168);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">32b</text>
+</g>
+<!-- t-4  amber -->
+<g>
+  <rect x="116" y="120" width="52" height="52" rx="8" style="fill:rgb(254,243,199);stroke:rgb(180,83,9);stroke-width:0.8px;"/>
+  <text x="142" y="142" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(120,53,15);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">t−4</text>
+  <text x="142" y="158" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(120,53,15);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">32b</text>
+</g>
+<!-- t-2  blue -->
+<g>
+  <rect x="182" y="120" width="52" height="52" rx="8" style="fill:rgb(219,234,254);stroke:rgb(37,99,235);stroke-width:0.8px;"/>
+  <text x="208" y="142" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(30,64,175);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">t−2</text>
+  <text x="208" y="158" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(30,64,175);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">32b</text>
+</g>
+<!-- t-1  teal -->
+<g>
+  <rect x="248" y="120" width="52" height="52" rx="8" style="fill:rgb(225,245,238);stroke:rgb(15,110,86);stroke-width:0.8px;"/>
+  <text x="274" y="142" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(15,110,86);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">t−1</text>
+  <text x="274" y="158" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(15,110,86);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">32b</text>
+</g>
+<!-- t  coral center -->
+<g>
+  <rect x="314" y="108" width="52" height="76" rx="8" style="fill:rgb(250,236,231);stroke:rgb(153,60,29);stroke-width:1px;"/>
+  <text x="340" y="139" text-anchor="middle" dominant-baseline="central" style="font-size:14px;fill:rgb(113,43,19);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;font-weight:500;">t</text>
+  <text x="340" y="157" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(153,60,29);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">filtered</text>
+  <text x="340" y="173" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(153,60,29);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">32b</text>
+</g>
+<!-- t+1  teal -->
+<g>
+  <rect x="380" y="120" width="52" height="52" rx="8" style="fill:rgb(225,245,238);stroke:rgb(15,110,86);stroke-width:0.8px;"/>
+  <text x="406" y="142" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(15,110,86);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">t+1</text>
+  <text x="406" y="158" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(15,110,86);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">32b</text>
+</g>
+<!-- t+2  blue -->
+<g>
+  <rect x="446" y="120" width="52" height="52" rx="8" style="fill:rgb(219,234,254);stroke:rgb(37,99,235);stroke-width:0.8px;"/>
+  <text x="472" y="142" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(30,64,175);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">t+2</text>
+  <text x="472" y="158" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(30,64,175);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">32b</text>
+</g>
+<!-- t+4  amber -->
+<g>
+  <rect x="512" y="120" width="52" height="52" rx="8" style="fill:rgb(254,243,199);stroke:rgb(180,83,9);stroke-width:0.8px;"/>
+  <text x="538" y="142" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(120,53,15);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">t+4</text>
+  <text x="538" y="158" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(120,53,15);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">32b</text>
+</g>
+<!-- t+8  purple -->
+<g>
+  <rect x="578" y="120" width="52" height="52" rx="8" style="fill:rgb(243,232,255);stroke:rgb(147,51,234);stroke-width:0.8px;"/>
+  <text x="604" y="142" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(107,33,168);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">t+8</text>
+  <text x="604" y="158" text-anchor="middle" dominant-baseline="central" style="font-size:11px;fill:rgb(107,33,168);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">32b</text>
+</g>
+
+<!-- Arcs from center box top corner → outer node top.
+     marker-start departs from center corner outward ✓
+     marker-end arrives into outer node top (tangent points straight down into node) ✓
+     Left: top-left corner (314,108) → left node. Right: top-right corner (366,108) → right node. -->
+
+<!-- d=1 teal -->
+<path d="M 314,108 C 294,88 274,90 274,120" fill="none" stroke="#1D9E75" stroke-width="2" marker-start="url(#arr-d1)" marker-end="url(#arr-d1)"/>
+<path d="M 366,108 C 386,88 406,90 406,120" fill="none" stroke="#1D9E75" stroke-width="2" marker-start="url(#arr-d1)" marker-end="url(#arr-d1)"/>
+
+<!-- d=2 blue -->
+<path d="M 314,108 C 294,88 208,65 208,120" fill="none" stroke="#2563EB" stroke-width="1.8" marker-start="url(#arr-d2)" marker-end="url(#arr-d2)"/>
+<path d="M 366,108 C 386,88 472,65 472,120" fill="none" stroke="#2563EB" stroke-width="1.8" marker-start="url(#arr-d2)" marker-end="url(#arr-d2)"/>
+
+<!-- d=4 amber -->
+<path d="M 314,108 C 294,88 142,40 142,120" fill="none" stroke="#D97706" stroke-width="1.6" marker-start="url(#arr-d4)" marker-end="url(#arr-d4)"/>
+<path d="M 366,108 C 386,88 538,40 538,120" fill="none" stroke="#D97706" stroke-width="1.6" marker-start="url(#arr-d4)" marker-end="url(#arr-d4)"/>
+
+<!-- d=8 purple -->
+<path d="M 314,108 C 294,88 76,15 76,120" fill="none" stroke="#9333EA" stroke-width="1.4" marker-start="url(#arr-d8)" marker-end="url(#arr-d8)"/>
+<path d="M 366,108 C 386,88 604,15 604,120" fill="none" stroke="#9333EA" stroke-width="1.4" marker-start="url(#arr-d8)" marker-end="url(#arr-d8)"/>
+<rect x="115" y="206" width="10" height="10" rx="2" fill="#2563EB"/>
+<text x="130" y="211" dominant-baseline="central" style="font-size:10px;fill:rgb(61,61,58);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">d=2 (t±2)</text>
+<rect x="200" y="206" width="10" height="10" rx="2" fill="#D97706"/>
+<text x="215" y="211" dominant-baseline="central" style="font-size:10px;fill:rgb(61,61,58);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">d=4 (t±4)</text>
+<rect x="285" y="206" width="10" height="10" rx="2" fill="#9333EA"/>
+<text x="300" y="211" dominant-baseline="central" style="font-size:10px;fill:rgb(61,61,58);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">d=8 (t±8)</text>
+<rect x="370" y="206" width="10" height="10" rx="2" fill="rgb(250,236,231)" stroke="rgb(153,60,29)" stroke-width="1"/>
+<text x="385" y="211" dominant-baseline="central" style="font-size:10px;fill:rgb(61,61,58);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">target frame t</text>
+<text x="490" y="211" dominant-baseline="central" style="font-size:10px;fill:rgb(150,150,150);font-family:&quot;Anthropic Sans&quot;,-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,sans-serif;">window extends to ±128 steps</text>
+
+</svg>

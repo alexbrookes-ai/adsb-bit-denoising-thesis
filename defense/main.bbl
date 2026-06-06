@@ -1,0 +1,1047 @@
+% $ biblatex auxiliary file $
+% $ biblatex bbl format version 3.3 $
+% Do not modify the above lines!
+%
+% This is an auxiliary file used by the 'biblatex' package.
+% This file may safely be deleted. It will be recreated by
+% biber as required.
+%
+\begingroup
+\makeatletter
+\@ifundefined{ver@biblatex.sty}
+  {\@latex@error
+     {Missing 'biblatex' package}
+     {The bibliography requires the 'biblatex' package.}
+      \aftergroup\endinput}
+  {}
+\endgroup
+
+
+\refsection{0}
+  \datalist[entry]{none/global//global/global/global}
+    \entry{fundamentallimits2005}{article}{}{}
+      \name{author}{2}{}{%
+        {{hash=de7b0e512fcdd087f5750837f7c7cb9f}{%
+           family={Poor},
+           familyi={P\bibinitperiod},
+           given={H.\bibnamedelimi Vincent},
+           giveni={H\bibinitperiod\bibinitdelim V\bibinitperiod}}}%
+        {{hash=d66de6e354a88c2da82cf9ef8070e776}{%
+           family={Kassam},
+           familyi={K\bibinitperiod},
+           given={Saleem\bibnamedelima A.},
+           giveni={S\bibinitperiod\bibinitdelim A\bibinitperiod}}}%
+      }
+      \list{publisher}{1}{%
+        {IEEE}%
+      }
+      \strng{namehash}{814d89aca5355fad7a1156c4eaefd664}
+      \strng{fullhash}{814d89aca5355fad7a1156c4eaefd664}
+      \strng{fullhashraw}{814d89aca5355fad7a1156c4eaefd664}
+      \strng{bibnamehash}{814d89aca5355fad7a1156c4eaefd664}
+      \strng{authorbibnamehash}{814d89aca5355fad7a1156c4eaefd664}
+      \strng{authornamehash}{814d89aca5355fad7a1156c4eaefd664}
+      \strng{authorfullhash}{814d89aca5355fad7a1156c4eaefd664}
+      \strng{authorfullhashraw}{814d89aca5355fad7a1156c4eaefd664}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{Proceedings of the IEEE}
+      \field{number}{3}
+      \field{title}{Fundamental limits on the detection of signals in noise—A unified view}
+      \field{volume}{73}
+      \field{year}{1985}
+      \field{pages}{468\bibrangedash 483}
+      \range{pages}{16}
+    \endentry
+    \entry{ieee7542019}{standard}{}{}
+      \list{institution}{1}{%
+        {IEEE}%
+      }
+      \list{organization}{1}{%
+        {IEEE}%
+      }
+      \field{sortinit}{2}
+      \field{sortinithash}{8b555b3791beccb63322c22f3320aa9a}
+      \field{labeltitlesource}{title}
+      \field{number}{{IEEE Std 754-2019}}
+      \field{title}{{IEEE Standard for Floating-Point Arithmetic}}
+      \field{year}{2019}
+      \verb{doi}
+      \verb 10.1109/IEEESTD.2019.8766229
+      \endverb
+    \endentry
+    \entry{noisygradient2016}{article}{}{}
+      \name{author}{1}{}{%
+        {{hash=65031a63b754b9129e9fe9e9cb3e1d2f}{%
+           family={Varshney},
+           familyi={V\bibinitperiod},
+           given={Lav\bibnamedelima R.},
+           giveni={L\bibinitperiod\bibinitdelim R\bibinitperiod}}}%
+      }
+      \list{publisher}{1}{%
+        {IEEE}%
+      }
+      \strng{namehash}{65031a63b754b9129e9fe9e9cb3e1d2f}
+      \strng{fullhash}{65031a63b754b9129e9fe9e9cb3e1d2f}
+      \strng{fullhashraw}{65031a63b754b9129e9fe9e9cb3e1d2f}
+      \strng{bibnamehash}{65031a63b754b9129e9fe9e9cb3e1d2f}
+      \strng{authorbibnamehash}{65031a63b754b9129e9fe9e9cb3e1d2f}
+      \strng{authornamehash}{65031a63b754b9129e9fe9e9cb3e1d2f}
+      \strng{authorfullhash}{65031a63b754b9129e9fe9e9cb3e1d2f}
+      \strng{authorfullhashraw}{65031a63b754b9129e9fe9e9cb3e1d2f}
+      \field{sortinit}{4}
+      \field{sortinithash}{9381316451d1b9788675a07e972a12a7}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{IEEE Transactions on Communications}
+      \field{number}{7}
+      \field{title}{Noisy Gradient Descent Bit-Flip Decoding for LDPC Codes}
+      \field{volume}{64}
+      \field{year}{2016}
+      \field{pages}{2793\bibrangedash 2800}
+      \range{pages}{8}
+    \endentry
+    \entry{parity5g2020}{article}{}{}
+      \name{author}{3}{}{%
+        {{hash=9fb96566c4823b952700a50697e8e862}{%
+           family={Bioglio},
+           familyi={B\bibinitperiod},
+           given={Valerio},
+           giveni={V\bibinitperiod}}}%
+        {{hash=e79ce0290f043b0065100f9ac5eb0d11}{%
+           family={Gabry},
+           familyi={G\bibinitperiod},
+           given={François},
+           giveni={F\bibinitperiod}}}%
+        {{hash=642c0dae2c9601553a63c3d68789d367}{%
+           family={Land},
+           familyi={L\bibinitperiod},
+           given={Ivan},
+           giveni={I\bibinitperiod}}}%
+      }
+      \list{publisher}{1}{%
+        {IEEE}%
+      }
+      \strng{namehash}{b93c31cf1fc305d6255e02c6c3298f10}
+      \strng{fullhash}{6c4dcc7924f745596e0deedabf052fc2}
+      \strng{fullhashraw}{6c4dcc7924f745596e0deedabf052fc2}
+      \strng{bibnamehash}{6c4dcc7924f745596e0deedabf052fc2}
+      \strng{authorbibnamehash}{6c4dcc7924f745596e0deedabf052fc2}
+      \strng{authornamehash}{b93c31cf1fc305d6255e02c6c3298f10}
+      \strng{authorfullhash}{6c4dcc7924f745596e0deedabf052fc2}
+      \strng{authorfullhashraw}{6c4dcc7924f745596e0deedabf052fc2}
+      \field{sortinit}{4}
+      \field{sortinithash}{9381316451d1b9788675a07e972a12a7}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{IEEE Communications Standards Magazine}
+      \field{number}{3}
+      \field{title}{Parity-check polar coding for 5G and beyond}
+      \field{volume}{4}
+      \field{year}{2020}
+      \field{pages}{12\bibrangedash 18}
+      \range{pages}{7}
+    \endentry
+    \entry{weissman2005universal}{article}{}{}
+      \name{author}{5}{}{%
+        {{hash=9cd729c12c995c3500c81a2699a2bf2d}{%
+           family={Weissman},
+           familyi={W\bibinitperiod},
+           given={Tsachy},
+           giveni={T\bibinitperiod}}}%
+        {{hash=5acd01a1746a10926633b9efea7326db}{%
+           family={Ordentlich},
+           familyi={O\bibinitperiod},
+           given={Erik},
+           giveni={E\bibinitperiod}}}%
+        {{hash=79c0cce9ba6330a7111e7e2fb75bf726}{%
+           family={Seroussi},
+           familyi={S\bibinitperiod},
+           given={Gadiel},
+           giveni={G\bibinitperiod}}}%
+        {{hash=3b3a35d3c8fd6cb9cd70a8cb7a88ba02}{%
+           family={Verdú},
+           familyi={V\bibinitperiod},
+           given={Sergio},
+           giveni={S\bibinitperiod}}}%
+        {{hash=13f047ecaa21f2bfe915997fa55a8e2e}{%
+           family={Weinberger},
+           familyi={W\bibinitperiod},
+           given={Marcelo\bibnamedelima J},
+           giveni={M\bibinitperiod\bibinitdelim J\bibinitperiod}}}%
+      }
+      \list{publisher}{1}{%
+        {IEEE}%
+      }
+      \strng{namehash}{dd6b08a0424f49452111a2815d68759c}
+      \strng{fullhash}{bc9b6f22d3cb6368e6331d58525d61d0}
+      \strng{fullhashraw}{bc9b6f22d3cb6368e6331d58525d61d0}
+      \strng{bibnamehash}{bc9b6f22d3cb6368e6331d58525d61d0}
+      \strng{authorbibnamehash}{bc9b6f22d3cb6368e6331d58525d61d0}
+      \strng{authornamehash}{dd6b08a0424f49452111a2815d68759c}
+      \strng{authorfullhash}{bc9b6f22d3cb6368e6331d58525d61d0}
+      \strng{authorfullhashraw}{bc9b6f22d3cb6368e6331d58525d61d0}
+      \field{sortinit}{5}
+      \field{sortinithash}{20e9b4b0b173788c5dace24730f47d8c}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{IEEE Transactions on Information Theory}
+      \field{number}{1}
+      \field{title}{Universal discrete denoising: Known channel}
+      \field{volume}{51}
+      \field{year}{2005}
+      \field{pages}{5\bibrangedash 28}
+      \range{pages}{24}
+    \endentry
+    \entry{moon2016neural}{inproceedings}{}{}
+      \name{author}{2}{}{%
+        {{hash=5af6d4a3072af3ffed619eac87fc7a80}{%
+           family={Moon},
+           familyi={M\bibinitperiod},
+           given={Taesup},
+           giveni={T\bibinitperiod}}}%
+        {{hash=9cd729c12c995c3500c81a2699a2bf2d}{%
+           family={Weissman},
+           familyi={W\bibinitperiod},
+           given={Tsachy},
+           giveni={T\bibinitperiod}}}%
+      }
+      \strng{namehash}{2bcba047bc3b81fa3ac583b77ce6926f}
+      \strng{fullhash}{2bcba047bc3b81fa3ac583b77ce6926f}
+      \strng{fullhashraw}{2bcba047bc3b81fa3ac583b77ce6926f}
+      \strng{bibnamehash}{2bcba047bc3b81fa3ac583b77ce6926f}
+      \strng{authorbibnamehash}{2bcba047bc3b81fa3ac583b77ce6926f}
+      \strng{authornamehash}{2bcba047bc3b81fa3ac583b77ce6926f}
+      \strng{authorfullhash}{2bcba047bc3b81fa3ac583b77ce6926f}
+      \strng{authorfullhashraw}{2bcba047bc3b81fa3ac583b77ce6926f}
+      \field{sortinit}{5}
+      \field{sortinithash}{20e9b4b0b173788c5dace24730f47d8c}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{booktitle}{Advances in Neural Information Processing Systems (NeurIPS)}
+      \field{title}{Neural Universal Discrete Denoiser}
+      \field{year}{2016}
+    \endentry
+    \entry{park2020unsupervised}{inproceedings}{}{}
+      \name{author}{2}{}{%
+        {{hash=292873725cd830c3662303ce3b91601d}{%
+           family={Park},
+           familyi={P\bibinitperiod},
+           given={Tae-Eon},
+           giveni={T\bibinithyphendelim E\bibinitperiod}}}%
+        {{hash=5af6d4a3072af3ffed619eac87fc7a80}{%
+           family={Moon},
+           familyi={M\bibinitperiod},
+           given={Taesup},
+           giveni={T\bibinitperiod}}}%
+      }
+      \list{publisher}{1}{%
+        {PMLR}%
+      }
+      \strng{namehash}{7e76cb050d1cc29f69cd3d26f5c8b2b2}
+      \strng{fullhash}{7e76cb050d1cc29f69cd3d26f5c8b2b2}
+      \strng{fullhashraw}{7e76cb050d1cc29f69cd3d26f5c8b2b2}
+      \strng{bibnamehash}{7e76cb050d1cc29f69cd3d26f5c8b2b2}
+      \strng{authorbibnamehash}{7e76cb050d1cc29f69cd3d26f5c8b2b2}
+      \strng{authornamehash}{7e76cb050d1cc29f69cd3d26f5c8b2b2}
+      \strng{authorfullhash}{7e76cb050d1cc29f69cd3d26f5c8b2b2}
+      \strng{authorfullhashraw}{7e76cb050d1cc29f69cd3d26f5c8b2b2}
+      \field{sortinit}{5}
+      \field{sortinithash}{20e9b4b0b173788c5dace24730f47d8c}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{booktitle}{Proceedings of the 23rd International Conference on Artificial Intelligence and Statistics (AISTATS)}
+      \field{title}{Unsupervised Neural Universal Denoiser for Finite-Input General-Output Noisy Channel}
+      \field{volume}{108}
+      \field{year}{2020}
+      \field{pages}{3004\bibrangedash 3014}
+      \range{pages}{11}
+    \endentry
+    \entry{dncnn2017}{inproceedings}{}{}
+      \name{author}{5}{}{%
+        {{hash=accfaf086a407bfb746d7875478d9130}{%
+           family={Zhang},
+           familyi={Z\bibinitperiod},
+           given={Kai},
+           giveni={K\bibinitperiod}}}%
+        {{hash=509ab736fbc2f1e10f41c1bddb2531ed}{%
+           family={Zuo},
+           familyi={Z\bibinitperiod},
+           given={Wangmeng},
+           giveni={W\bibinitperiod}}}%
+        {{hash=c21bfaa0cbe225c8ae697c9c45dca61f}{%
+           family={Chen},
+           familyi={C\bibinitperiod},
+           given={Yunjin},
+           giveni={Y\bibinitperiod}}}%
+        {{hash=8372f858e943c5dd519a73446c204df6}{%
+           family={Meng},
+           familyi={M\bibinitperiod},
+           given={Dong},
+           giveni={D\bibinitperiod}}}%
+        {{hash=f4a4cbf770add19c206827116c68732e}{%
+           family={Zhang},
+           familyi={Z\bibinitperiod},
+           given={Lei},
+           giveni={L\bibinitperiod}}}%
+      }
+      \strng{namehash}{f84f8a717f92d391f50ada63543df446}
+      \strng{fullhash}{8382dce5873d3db56744a56a00b2a6c9}
+      \strng{fullhashraw}{8382dce5873d3db56744a56a00b2a6c9}
+      \strng{bibnamehash}{8382dce5873d3db56744a56a00b2a6c9}
+      \strng{authorbibnamehash}{8382dce5873d3db56744a56a00b2a6c9}
+      \strng{authornamehash}{f84f8a717f92d391f50ada63543df446}
+      \strng{authorfullhash}{8382dce5873d3db56744a56a00b2a6c9}
+      \strng{authorfullhashraw}{8382dce5873d3db56744a56a00b2a6c9}
+      \field{sortinit}{6}
+      \field{sortinithash}{b33bc299efb3c36abec520a4c896a66d}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{booktitle}{IEEE Transactions on Image Processing}
+      \field{number}{7}
+      \field{title}{Beyond a Gaussian Denoiser: Residual Learning of Deep CNN for Image Denoising}
+      \field{volume}{26}
+      \field{year}{2017}
+      \field{pages}{3142\bibrangedash 3155}
+      \range{pages}{14}
+    \endentry
+    \entry{demucs2022}{article}{}{}
+      \name{author}{4}{}{%
+        {{hash=f3337a1aeda0277bd20d66e29cc3808a}{%
+           family={Defossez},
+           familyi={D\bibinitperiod},
+           given={Alexandre},
+           giveni={A\bibinitperiod}}}%
+        {{hash=26e026be6d5366fce878100ba03d68c1}{%
+           family={Usunier},
+           familyi={U\bibinitperiod},
+           given={Nicolas},
+           giveni={N\bibinitperiod}}}%
+        {{hash=ac762f2592005edf6bad58f566967c6c}{%
+           family={Bottou},
+           familyi={B\bibinitperiod},
+           given={Léon},
+           giveni={L\bibinitperiod}}}%
+        {{hash=a345e20a460089c920bb74098ed450db}{%
+           family={Synnaeve},
+           familyi={S\bibinitperiod},
+           given={Gabriel},
+           giveni={G\bibinitperiod}}}%
+      }
+      \strng{namehash}{0691fa0cfa36c0dddcf60f2ff53b0c7e}
+      \strng{fullhash}{534f83b193ef8e0e32937ff13a946a25}
+      \strng{fullhashraw}{534f83b193ef8e0e32937ff13a946a25}
+      \strng{bibnamehash}{534f83b193ef8e0e32937ff13a946a25}
+      \strng{authorbibnamehash}{534f83b193ef8e0e32937ff13a946a25}
+      \strng{authornamehash}{0691fa0cfa36c0dddcf60f2ff53b0c7e}
+      \strng{authorfullhash}{534f83b193ef8e0e32937ff13a946a25}
+      \strng{authorfullhashraw}{534f83b193ef8e0e32937ff13a946a25}
+      \field{sortinit}{7}
+      \field{sortinithash}{108d0be1b1bee9773a1173443802c0a3}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{arXiv preprint arXiv:2201.04100}
+      \field{title}{DEMUCS for Data-Driven FR Signal Denoising}
+      \field{year}{2022}
+    \endentry
+    \entry{deeprx2021}{inproceedings}{}{}
+      \name{author}{3}{}{%
+        {{hash=96ee837626b5bdbbdb94b24946e83879}{%
+           family={Ye},
+           familyi={Y\bibinitperiod},
+           given={Huawei},
+           giveni={H\bibinitperiod}}}%
+        {{hash=9beaa293576b970380f1340f0cbf7efd}{%
+           family={Li},
+           familyi={L\bibinitperiod},
+           given={Geoffrey\bibnamedelima Ye},
+           giveni={G\bibinitperiod\bibinitdelim Y\bibinitperiod}}}%
+        {{hash=d59c7588f0275ad1854778d70efc56e6}{%
+           family={Juang},
+           familyi={J\bibinitperiod},
+           given={Bhaskar\bibnamedelima D.},
+           giveni={B\bibinitperiod\bibinitdelim D\bibinitperiod}}}%
+      }
+      \strng{namehash}{26bd7e408bdeeb33d9de6658734b3ad8}
+      \strng{fullhash}{697e472cf286bdfc4733b52576c0f561}
+      \strng{fullhashraw}{697e472cf286bdfc4733b52576c0f561}
+      \strng{bibnamehash}{697e472cf286bdfc4733b52576c0f561}
+      \strng{authorbibnamehash}{697e472cf286bdfc4733b52576c0f561}
+      \strng{authornamehash}{26bd7e408bdeeb33d9de6658734b3ad8}
+      \strng{authorfullhash}{697e472cf286bdfc4733b52576c0f561}
+      \strng{authorfullhashraw}{697e472cf286bdfc4733b52576c0f561}
+      \field{extraname}{1}
+      \field{sortinit}{7}
+      \field{sortinithash}{108d0be1b1bee9773a1173443802c0a3}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{booktitle}{IEEE Global Communications Conference (GLOBECOM)}
+      \field{title}{DeepRx: Fully Convolutional Deep Learning Receiver}
+      \field{year}{2021}
+      \field{pages}{1\bibrangedash 6}
+      \range{pages}{6}
+    \endentry
+    \entry{noise2noise2018}{inproceedings}{}{}
+      \name{author}{7}{}{%
+        {{hash=2c6172136b4a919de9b39c5f5af4bdc2}{%
+           family={Lehtinen},
+           familyi={L\bibinitperiod},
+           given={Jaakko},
+           giveni={J\bibinitperiod}}}%
+        {{hash=89515eb54ce31e956c0cfdbe5423ab60}{%
+           family={Munkberg},
+           familyi={M\bibinitperiod},
+           given={Jacob},
+           giveni={J\bibinitperiod}}}%
+        {{hash=9842cd8a2db2500fc43800d94ae836bc}{%
+           family={Hasselgren},
+           familyi={H\bibinitperiod},
+           given={Jon},
+           giveni={J\bibinitperiod}}}%
+        {{hash=e83c74e19bcc032813595328513ebd5c}{%
+           family={Laine},
+           familyi={L\bibinitperiod},
+           given={Samuli},
+           giveni={S\bibinitperiod}}}%
+        {{hash=9c6cb97b8c2c22b41d64c2c4f4520c11}{%
+           family={Karras},
+           familyi={K\bibinitperiod},
+           given={Tero},
+           giveni={T\bibinitperiod}}}%
+        {{hash=46c9891d2dac80f9bbdd0f7e920aaea1}{%
+           family={Aittala},
+           familyi={A\bibinitperiod},
+           given={Miika},
+           giveni={M\bibinitperiod}}}%
+        {{hash=70c1210f7c167faac22c68d1db1d9175}{%
+           family={Aila},
+           familyi={A\bibinitperiod},
+           given={Timo},
+           giveni={T\bibinitperiod}}}%
+      }
+      \strng{namehash}{77660d1cd09edacb9bf50d99faa0ab43}
+      \strng{fullhash}{5422971fc4ec552bf4cb7ef5d6e3f784}
+      \strng{fullhashraw}{5422971fc4ec552bf4cb7ef5d6e3f784}
+      \strng{bibnamehash}{77660d1cd09edacb9bf50d99faa0ab43}
+      \strng{authorbibnamehash}{77660d1cd09edacb9bf50d99faa0ab43}
+      \strng{authornamehash}{77660d1cd09edacb9bf50d99faa0ab43}
+      \strng{authorfullhash}{5422971fc4ec552bf4cb7ef5d6e3f784}
+      \strng{authorfullhashraw}{5422971fc4ec552bf4cb7ef5d6e3f784}
+      \field{sortinit}{8}
+      \field{sortinithash}{a231b008ebf0ecbe0b4d96dcc159445f}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{booktitle}{International Conference on Machine Learning (ICML)}
+      \field{title}{Noise2Noise: Learning Image Restoration without Clean Data}
+      \field{year}{2018}
+      \field{pages}{2965\bibrangedash 2974}
+      \range{pages}{10}
+    \endentry
+    \entry{noise2self2019}{inproceedings}{}{}
+      \name{author}{2}{}{%
+        {{hash=5bda68b05b516d8b8f972fff82525fce}{%
+           family={Batson},
+           familyi={B\bibinitperiod},
+           given={Joshua},
+           giveni={J\bibinitperiod}}}%
+        {{hash=31456aeae16c1963bd697816966b090c}{%
+           family={Royer},
+           familyi={R\bibinitperiod},
+           given={Lucas},
+           giveni={L\bibinitperiod}}}%
+      }
+      \strng{namehash}{6e18b4dcb3322a260cf3cae3b837dfe5}
+      \strng{fullhash}{6e18b4dcb3322a260cf3cae3b837dfe5}
+      \strng{fullhashraw}{6e18b4dcb3322a260cf3cae3b837dfe5}
+      \strng{bibnamehash}{6e18b4dcb3322a260cf3cae3b837dfe5}
+      \strng{authorbibnamehash}{6e18b4dcb3322a260cf3cae3b837dfe5}
+      \strng{authornamehash}{6e18b4dcb3322a260cf3cae3b837dfe5}
+      \strng{authorfullhash}{6e18b4dcb3322a260cf3cae3b837dfe5}
+      \strng{authorfullhashraw}{6e18b4dcb3322a260cf3cae3b837dfe5}
+      \field{sortinit}{8}
+      \field{sortinithash}{a231b008ebf0ecbe0b4d96dcc159445f}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{booktitle}{International Conference on Machine Learning (ICML)}
+      \field{title}{Noise2Self: Blind Denoising by Self-Supervision}
+      \field{year}{2019}
+      \field{pages}{524\bibrangedash 533}
+      \range{pages}{10}
+    \endentry
+    \entry{rtca_do260b}{manual}{}{}
+      \list{organization}{1}{%
+        {RTCA}%
+      }
+      \field{sortinit}{9}
+      \field{sortinithash}{0a5ebc79d83c96b6579069544c73c7d4}
+      \field{labeltitlesource}{title}
+      \field{number}{{DO-260B}}
+      \field{title}{{Minimum Operational Performance Standards for 1090 MHz Extended Squitter Automatic Dependent Surveillance--Broadcast (ADS-B) and Traffic Information Services--Broadcast (TIS-B)}}
+      \field{year}{2009}
+    \endentry
+    \entry{teoh2023gaia}{article}{}{}
+      \name{author}{5}{}{%
+        {{hash=725af08aa151abcb93a33076f607936d}{%
+           family={Teoh},
+           familyi={T\bibinitperiod},
+           given={Roger},
+           giveni={R\bibinitperiod}}}%
+        {{hash=6a7d06a9448e30cd8ec902066a9e9c04}{%
+           family={Engberg},
+           familyi={E\bibinitperiod},
+           given={Zebediah},
+           giveni={Z\bibinitperiod}}}%
+        {{hash=f13a03ea8c9e34968f9bc55bb4e93d9f}{%
+           family={Shapiro},
+           familyi={S\bibinitperiod},
+           given={Marc},
+           giveni={M\bibinitperiod}}}%
+        {{hash=fe4d3b57bbfa1250848a55d5ed91bf4c}{%
+           family={Dray},
+           familyi={D\bibinitperiod},
+           given={Lynnette},
+           giveni={L\bibinitperiod}}}%
+        {{hash=d7fbc83dd8c247db69af4bd14f8226e4}{%
+           family={Stettler},
+           familyi={S\bibinitperiod},
+           given={Marc\bibnamedelimb E.\bibnamedelimi J.},
+           giveni={M\bibinitperiod\bibinitdelim E\bibinitperiod\bibinitdelim J\bibinitperiod}}}%
+      }
+      \strng{namehash}{aa36cd805d2601864ec55599c7bb87c2}
+      \strng{fullhash}{3cd4b8c3260d8e5cbd82ada3f1d8717b}
+      \strng{fullhashraw}{3cd4b8c3260d8e5cbd82ada3f1d8717b}
+      \strng{bibnamehash}{3cd4b8c3260d8e5cbd82ada3f1d8717b}
+      \strng{authorbibnamehash}{3cd4b8c3260d8e5cbd82ada3f1d8717b}
+      \strng{authornamehash}{aa36cd805d2601864ec55599c7bb87c2}
+      \strng{authorfullhash}{3cd4b8c3260d8e5cbd82ada3f1d8717b}
+      \strng{authorfullhashraw}{3cd4b8c3260d8e5cbd82ada3f1d8717b}
+      \field{sortinit}{9}
+      \field{sortinithash}{0a5ebc79d83c96b6579069544c73c7d4}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{Atmospheric Chemistry and Physics}
+      \field{title}{The high-resolution {Global Aviation emissions Inventory} based on {ADS-B} ({GAIA}) for 2019--2021}
+      \field{volume}{24}
+      \field{year}{2024}
+      \field{pages}{725\bibrangedash 744}
+      \range{pages}{20}
+      \verb{doi}
+      \verb 10.5194/acp-24-725-2024
+      \endverb
+      \verb{urlraw}
+      \verb https://doi.org/10.5194/acp-24-725-2024
+      \endverb
+      \verb{url}
+      \verb https://doi.org/10.5194/acp-24-725-2024
+      \endverb
+    \endentry
+    \entry{adsbexchange_historical_data}{online}{}{}
+      \name{author}{1}{}{%
+        {{hash=7db60899f3b50019accf32f6e26c7b5a}{%
+           family={{ADS-B Exchange}},
+           familyi={A\bibinitperiod}}}%
+      }
+      \list{organization}{1}{%
+        {ADS-B Exchange}%
+      }
+      \strng{namehash}{7db60899f3b50019accf32f6e26c7b5a}
+      \strng{fullhash}{7db60899f3b50019accf32f6e26c7b5a}
+      \strng{fullhashraw}{7db60899f3b50019accf32f6e26c7b5a}
+      \strng{bibnamehash}{7db60899f3b50019accf32f6e26c7b5a}
+      \strng{authorbibnamehash}{7db60899f3b50019accf32f6e26c7b5a}
+      \strng{authornamehash}{7db60899f3b50019accf32f6e26c7b5a}
+      \strng{authorfullhash}{7db60899f3b50019accf32f6e26c7b5a}
+      \strng{authorfullhashraw}{7db60899f3b50019accf32f6e26c7b5a}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{title}{Historical Data}
+      \field{urlday}{17}
+      \field{urlmonth}{3}
+      \field{urlyear}{2026}
+      \field{year}{2026}
+      \field{urldateera}{ce}
+      \verb{urlraw}
+      \verb https://www.adsbexchange.com/products/historical-data/
+      \endverb
+      \verb{url}
+      \verb https://www.adsbexchange.com/products/historical-data/
+      \endverb
+    \endentry
+    \entry{hinton2006reducing}{article}{}{}
+      \name{author}{2}{}{%
+        {{hash=813bd95fe553e6079cd53a567b238287}{%
+           family={Hinton},
+           familyi={H\bibinitperiod},
+           given={Geoffrey\bibnamedelima E},
+           giveni={G\bibinitperiod\bibinitdelim E\bibinitperiod}}}%
+        {{hash=1eedb5d67ab6771125689502fd082a35}{%
+           family={Salakhutdinov},
+           familyi={S\bibinitperiod},
+           given={Ruslan\bibnamedelima R},
+           giveni={R\bibinitperiod\bibinitdelim R\bibinitperiod}}}%
+      }
+      \list{publisher}{1}{%
+        {American Association for the Advancement of Science}%
+      }
+      \strng{namehash}{88bbb6297d8ca353791ca7e862805428}
+      \strng{fullhash}{88bbb6297d8ca353791ca7e862805428}
+      \strng{fullhashraw}{88bbb6297d8ca353791ca7e862805428}
+      \strng{bibnamehash}{88bbb6297d8ca353791ca7e862805428}
+      \strng{authorbibnamehash}{88bbb6297d8ca353791ca7e862805428}
+      \strng{authornamehash}{88bbb6297d8ca353791ca7e862805428}
+      \strng{authorfullhash}{88bbb6297d8ca353791ca7e862805428}
+      \strng{authorfullhashraw}{88bbb6297d8ca353791ca7e862805428}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{Science}
+      \field{number}{5786}
+      \field{title}{Reducing the dimensionality of data with neural networks}
+      \field{volume}{313}
+      \field{year}{2006}
+      \field{pages}{504\bibrangedash 507}
+      \range{pages}{4}
+    \endentry
+    \entry{kingma2014auto}{article}{}{}
+      \name{author}{2}{}{%
+        {{hash=b6fbd171848aad4edf3925543f1f1522}{%
+           family={Kingma},
+           familyi={K\bibinitperiod},
+           given={Diederik\bibnamedelima P},
+           giveni={D\bibinitperiod\bibinitdelim P\bibinitperiod}}}%
+        {{hash=53d2880ad8047b61cdae2c6b2803e763}{%
+           family={Welling},
+           familyi={W\bibinitperiod},
+           given={Max},
+           giveni={M\bibinitperiod}}}%
+      }
+      \strng{namehash}{aabdd5db7a1ed298b1dfb6824d032c66}
+      \strng{fullhash}{aabdd5db7a1ed298b1dfb6824d032c66}
+      \strng{fullhashraw}{aabdd5db7a1ed298b1dfb6824d032c66}
+      \strng{bibnamehash}{aabdd5db7a1ed298b1dfb6824d032c66}
+      \strng{authorbibnamehash}{aabdd5db7a1ed298b1dfb6824d032c66}
+      \strng{authornamehash}{aabdd5db7a1ed298b1dfb6824d032c66}
+      \strng{authorfullhash}{aabdd5db7a1ed298b1dfb6824d032c66}
+      \strng{authorfullhashraw}{aabdd5db7a1ed298b1dfb6824d032c66}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{arXiv preprint arXiv:1312.6114}
+      \field{title}{Auto-Encoding Variational Bayes}
+      \field{year}{2014}
+    \endentry
+    \entry{higgins2017beta}{inproceedings}{}{}
+      \true{moreauthor}
+      \true{morelabelname}
+      \name{author}{3}{}{%
+        {{hash=08a44a7f6d4c6a9b876d60071925d7a7}{%
+           family={Higgins},
+           familyi={H\bibinitperiod},
+           given={Irina},
+           giveni={I\bibinitperiod}}}%
+        {{hash=4ca99bbd5d79fc2a098b19d509dfd618}{%
+           family={Matthey},
+           familyi={M\bibinitperiod},
+           given={Loic},
+           giveni={L\bibinitperiod}}}%
+        {{hash=e108230ff84e0e9dc0342f059801c97f}{%
+           family={Pal},
+           familyi={P\bibinitperiod},
+           given={Arka},
+           giveni={A\bibinitperiod}}}%
+      }
+      \strng{namehash}{9f67f65c7a3314e532e2c457dee12c49}
+      \strng{fullhash}{809010887826f1037b79a7a362c09748}
+      \strng{fullhashraw}{809010887826f1037b79a7a362c09748}
+      \strng{bibnamehash}{809010887826f1037b79a7a362c09748}
+      \strng{authorbibnamehash}{809010887826f1037b79a7a362c09748}
+      \strng{authornamehash}{9f67f65c7a3314e532e2c457dee12c49}
+      \strng{authorfullhash}{809010887826f1037b79a7a362c09748}
+      \strng{authorfullhashraw}{809010887826f1037b79a7a362c09748}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{booktitle}{International Conference on Learning Representations (ICLR)}
+      \field{title}{\(\beta\)-VAE: Learning Basic Visual Concepts with a Constrained Variational Framework}
+      \field{year}{2017}
+    \endentry
+    \entry{eeg_denoising_beta_vae}{article}{}{}
+      \name{author}{2}{}{%
+        {{hash=f3a3de2565f68bee1b8705b1bd17caf9}{%
+           family={Mahaseni},
+           familyi={M\bibinitperiod},
+           given={Kambiz},
+           giveni={K\bibinitperiod}}}%
+        {{hash=61706c4f5b3ca99fed54044e2c9c5acf}{%
+           family={Khan},
+           familyi={K\bibinitperiod},
+           given={Adeel},
+           giveni={A\bibinitperiod}}}%
+      }
+      \strng{namehash}{997a840715c8e139c93cf1a1b19316c1}
+      \strng{fullhash}{997a840715c8e139c93cf1a1b19316c1}
+      \strng{fullhashraw}{997a840715c8e139c93cf1a1b19316c1}
+      \strng{bibnamehash}{997a840715c8e139c93cf1a1b19316c1}
+      \strng{authorbibnamehash}{997a840715c8e139c93cf1a1b19316c1}
+      \strng{authornamehash}{997a840715c8e139c93cf1a1b19316c1}
+      \strng{authorfullhash}{997a840715c8e139c93cf1a1b19316c1}
+      \strng{authorfullhashraw}{997a840715c8e139c93cf1a1b19316c1}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{IEEE Access}
+      \field{title}{EEG Signal Denoising Using Beta-Variational Autoencoder}
+      \field{year}{2022}
+    \endentry
+    \entry{bie2022unsupervised}{article}{}{}
+      \true{moreauthor}
+      \true{morelabelname}
+      \name{author}{2}{}{%
+        {{hash=46e30335817ff3dd17f8c53b12a687e9}{%
+           family={Bie},
+           familyi={B\bibinitperiod},
+           given={Xiaoyu},
+           giveni={X\bibinitperiod}}}%
+        {{hash=63a4c46417bc2baaceb1d8e6a677316f}{%
+           family={Leglaive},
+           familyi={L\bibinitperiod},
+           given={Simon},
+           giveni={S\bibinitperiod}}}%
+      }
+      \strng{namehash}{52ef42cc64243539d2c030cbad91a054}
+      \strng{fullhash}{52ef42cc64243539d2c030cbad91a054}
+      \strng{fullhashraw}{52ef42cc64243539d2c030cbad91a054}
+      \strng{bibnamehash}{52ef42cc64243539d2c030cbad91a054}
+      \strng{authorbibnamehash}{52ef42cc64243539d2c030cbad91a054}
+      \strng{authornamehash}{52ef42cc64243539d2c030cbad91a054}
+      \strng{authorfullhash}{52ef42cc64243539d2c030cbad91a054}
+      \strng{authorfullhashraw}{52ef42cc64243539d2c030cbad91a054}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{IEEE Transactions on Audio, Speech, and Language Processing}
+      \field{title}{Unsupervised Speech Enhancement using Dynamical Variational Autoencoders}
+      \field{year}{2022}
+    \endentry
+    \entry{lecun1998gradient}{article}{}{}
+      \name{author}{4}{}{%
+        {{hash=6a1aa6b7eab12b931ca7c7e3f927231d}{%
+           family={LeCun},
+           familyi={L\bibinitperiod},
+           given={Yann},
+           giveni={Y\bibinitperiod}}}%
+        {{hash=ac762f2592005edf6bad58f566967c6c}{%
+           family={Bottou},
+           familyi={B\bibinitperiod},
+           given={Léon},
+           giveni={L\bibinitperiod}}}%
+        {{hash=40a8e4774982146adc2688546f54efb2}{%
+           family={Bengio},
+           familyi={B\bibinitperiod},
+           given={Yoshua},
+           giveni={Y\bibinitperiod}}}%
+        {{hash=844e183692f08a63f99285330fcf90cc}{%
+           family={Haffner},
+           familyi={H\bibinitperiod},
+           given={Patrick},
+           giveni={P\bibinitperiod}}}%
+      }
+      \list{publisher}{1}{%
+        {IEEE}%
+      }
+      \strng{namehash}{9e4c6012409dc8dd9b2aa198a2059804}
+      \strng{fullhash}{c397b2e6efe8e5c6ca906410fc9e0ff9}
+      \strng{fullhashraw}{c397b2e6efe8e5c6ca906410fc9e0ff9}
+      \strng{bibnamehash}{c397b2e6efe8e5c6ca906410fc9e0ff9}
+      \strng{authorbibnamehash}{c397b2e6efe8e5c6ca906410fc9e0ff9}
+      \strng{authornamehash}{9e4c6012409dc8dd9b2aa198a2059804}
+      \strng{authorfullhash}{c397b2e6efe8e5c6ca906410fc9e0ff9}
+      \strng{authorfullhashraw}{c397b2e6efe8e5c6ca906410fc9e0ff9}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{Proceedings of the IEEE}
+      \field{number}{11}
+      \field{title}{Gradient-based learning applied to document recognition}
+      \field{volume}{86}
+      \field{year}{1998}
+      \field{pages}{2278\bibrangedash 2324}
+      \range{pages}{47}
+    \endentry
+    \entry{gori2005gnn}{article}{}{}
+      \name{author}{3}{}{%
+        {{hash=d25d4f83ae540b2b728a5423e9fbe85b}{%
+           family={Gori},
+           familyi={G\bibinitperiod},
+           given={Marco},
+           giveni={M\bibinitperiod}}}%
+        {{hash=b56d5f9b0efe692c5e81a88da3a2f2b7}{%
+           family={Monfardini},
+           familyi={M\bibinitperiod},
+           given={Gabriele},
+           giveni={G\bibinitperiod}}}%
+        {{hash=447de7983619243dc5bf3af69d609b20}{%
+           family={Scarselli},
+           familyi={S\bibinitperiod},
+           given={Franco},
+           giveni={F\bibinitperiod}}}%
+      }
+      \strng{namehash}{0c3e1f358b87e3ab79622e6504ebcaaf}
+      \strng{fullhash}{9c8447cad4e780034e98b80b7b341453}
+      \strng{fullhashraw}{9c8447cad4e780034e98b80b7b341453}
+      \strng{bibnamehash}{9c8447cad4e780034e98b80b7b341453}
+      \strng{authorbibnamehash}{9c8447cad4e780034e98b80b7b341453}
+      \strng{authornamehash}{0c3e1f358b87e3ab79622e6504ebcaaf}
+      \strng{authorfullhash}{9c8447cad4e780034e98b80b7b341453}
+      \strng{authorfullhashraw}{9c8447cad4e780034e98b80b7b341453}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{Proceedings of the IEEE International Joint Conference on Neural Networks}
+      \field{title}{A New Model for Learning in Graph Domains}
+      \field{year}{2005}
+      \field{pages}{729\bibrangedash 734}
+      \range{pages}{6}
+    \endentry
+    \entry{scarselli2009gnn}{article}{}{}
+      \name{author}{5}{}{%
+        {{hash=447de7983619243dc5bf3af69d609b20}{%
+           family={Scarselli},
+           familyi={S\bibinitperiod},
+           given={Franco},
+           giveni={F\bibinitperiod}}}%
+        {{hash=d25d4f83ae540b2b728a5423e9fbe85b}{%
+           family={Gori},
+           familyi={G\bibinitperiod},
+           given={Marco},
+           giveni={M\bibinitperiod}}}%
+        {{hash=d1abb4d2c7b43e8f49a10c2dfb0b3305}{%
+           family={Tsoi},
+           familyi={T\bibinitperiod},
+           given={Ah\bibnamedelima Chung},
+           giveni={A\bibinitperiod\bibinitdelim C\bibinitperiod}}}%
+        {{hash=10950c9e6d0e741519372f893853f1c9}{%
+           family={Hagenbuchner},
+           familyi={H\bibinitperiod},
+           given={Markus},
+           giveni={M\bibinitperiod}}}%
+        {{hash=b56d5f9b0efe692c5e81a88da3a2f2b7}{%
+           family={Monfardini},
+           familyi={M\bibinitperiod},
+           given={Gabriele},
+           giveni={G\bibinitperiod}}}%
+      }
+      \strng{namehash}{e0bddd4250509618ebb1318d9844ce78}
+      \strng{fullhash}{1ce29035cf9078f0d21a0ddd34800b9d}
+      \strng{fullhashraw}{1ce29035cf9078f0d21a0ddd34800b9d}
+      \strng{bibnamehash}{1ce29035cf9078f0d21a0ddd34800b9d}
+      \strng{authorbibnamehash}{1ce29035cf9078f0d21a0ddd34800b9d}
+      \strng{authornamehash}{e0bddd4250509618ebb1318d9844ce78}
+      \strng{authorfullhash}{1ce29035cf9078f0d21a0ddd34800b9d}
+      \strng{authorfullhashraw}{1ce29035cf9078f0d21a0ddd34800b9d}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{IEEE Transactions on Neural Networks}
+      \field{number}{1}
+      \field{title}{The Graph Neural Network Model}
+      \field{volume}{20}
+      \field{year}{2009}
+      \field{pages}{61\bibrangedash 80}
+      \range{pages}{20}
+    \endentry
+    \entry{kipf2017gcn}{inproceedings}{}{}
+      \name{author}{2}{}{%
+        {{hash=26d8bcbda6afaf96334bf47c8fb88a75}{%
+           family={Kipf},
+           familyi={K\bibinitperiod},
+           given={Thomas\bibnamedelima N.},
+           giveni={T\bibinitperiod\bibinitdelim N\bibinitperiod}}}%
+        {{hash=53d2880ad8047b61cdae2c6b2803e763}{%
+           family={Welling},
+           familyi={W\bibinitperiod},
+           given={Max},
+           giveni={M\bibinitperiod}}}%
+      }
+      \strng{namehash}{e04e5808dc0d0ec733212b81e1f8c78a}
+      \strng{fullhash}{e04e5808dc0d0ec733212b81e1f8c78a}
+      \strng{fullhashraw}{e04e5808dc0d0ec733212b81e1f8c78a}
+      \strng{bibnamehash}{e04e5808dc0d0ec733212b81e1f8c78a}
+      \strng{authorbibnamehash}{e04e5808dc0d0ec733212b81e1f8c78a}
+      \strng{authornamehash}{e04e5808dc0d0ec733212b81e1f8c78a}
+      \strng{authorfullhash}{e04e5808dc0d0ec733212b81e1f8c78a}
+      \strng{authorfullhashraw}{e04e5808dc0d0ec733212b81e1f8c78a}
+      \field{sortinit}{1}
+      \field{sortinithash}{4f6aaa89bab872aa0999fec09ff8e98a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{booktitle}{International Conference on Learning Representations (ICLR)}
+      \field{title}{Semi-Supervised Classification with Graph Convolutional Networks}
+      \field{year}{2017}
+    \endentry
+    \entry{kalman1960new}{article}{}{}
+      \name{author}{1}{}{%
+        {{hash=2bdc83bc7a4c09a9020f492d9e1b5c92}{%
+           family={Kalman},
+           familyi={K\bibinitperiod},
+           given={R.E.},
+           giveni={R\bibinitperiod}}}%
+      }
+      \list{publisher}{1}{%
+        {ASME}%
+      }
+      \strng{namehash}{2bdc83bc7a4c09a9020f492d9e1b5c92}
+      \strng{fullhash}{2bdc83bc7a4c09a9020f492d9e1b5c92}
+      \strng{fullhashraw}{2bdc83bc7a4c09a9020f492d9e1b5c92}
+      \strng{bibnamehash}{2bdc83bc7a4c09a9020f492d9e1b5c92}
+      \strng{authorbibnamehash}{2bdc83bc7a4c09a9020f492d9e1b5c92}
+      \strng{authornamehash}{2bdc83bc7a4c09a9020f492d9e1b5c92}
+      \strng{authorfullhash}{2bdc83bc7a4c09a9020f492d9e1b5c92}
+      \strng{authorfullhashraw}{2bdc83bc7a4c09a9020f492d9e1b5c92}
+      \field{sortinit}{2}
+      \field{sortinithash}{8b555b3791beccb63322c22f3320aa9a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{Journal of Basic Engineering}
+      \field{number}{1}
+      \field{title}{A new approach to linear filtering and prediction problems}
+      \field{volume}{82}
+      \field{year}{1960}
+      \field{pages}{35\bibrangedash 45}
+      \range{pages}{11}
+    \endentry
+    \entry{rauch1965maximum}{article}{}{}
+      \name{author}{3}{}{%
+        {{hash=0139dbca851ae9ed793fe59a0aa40f3d}{%
+           family={Rauch},
+           familyi={R\bibinitperiod},
+           given={H.E.},
+           giveni={H\bibinitperiod}}}%
+        {{hash=47fde12459e7254adeb6a7284883b11a}{%
+           family={Tung},
+           familyi={T\bibinitperiod},
+           given={F.},
+           giveni={F\bibinitperiod}}}%
+        {{hash=45f4a83a80195332e772c696dd628989}{%
+           family={Striebel},
+           familyi={S\bibinitperiod},
+           given={C.T.},
+           giveni={C\bibinitperiod}}}%
+      }
+      \strng{namehash}{567ad303ea777784092a5b743e8c31ab}
+      \strng{fullhash}{738a4db0d21af2530a7742f5e5dbe13b}
+      \strng{fullhashraw}{738a4db0d21af2530a7742f5e5dbe13b}
+      \strng{bibnamehash}{738a4db0d21af2530a7742f5e5dbe13b}
+      \strng{authorbibnamehash}{738a4db0d21af2530a7742f5e5dbe13b}
+      \strng{authornamehash}{567ad303ea777784092a5b743e8c31ab}
+      \strng{authorfullhash}{738a4db0d21af2530a7742f5e5dbe13b}
+      \strng{authorfullhashraw}{738a4db0d21af2530a7742f5e5dbe13b}
+      \field{sortinit}{2}
+      \field{sortinithash}{8b555b3791beccb63322c22f3320aa9a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{AIAA Journal}
+      \field{number}{8}
+      \field{title}{Maximum likelihood estimates of linear dynamic systems}
+      \field{volume}{3}
+      \field{year}{1965}
+      \field{pages}{1445\bibrangedash 1450}
+      \range{pages}{6}
+    \endentry
+    \entry{chang2022maskgit}{inproceedings}{}{}
+      \name{author}{5}{}{%
+        {{hash=ea77cb39bd3bc9270221ae3647b6cad3}{%
+           family={Chang},
+           familyi={C\bibinitperiod},
+           given={Huiwen},
+           giveni={H\bibinitperiod}}}%
+        {{hash=e29e2cdbaa50d58d413b689667ace7db}{%
+           family={Zhang},
+           familyi={Z\bibinitperiod},
+           given={Han},
+           giveni={H\bibinitperiod}}}%
+        {{hash=713bbc1f5612133ee6d357a801c9d843}{%
+           family={Jiang},
+           familyi={J\bibinitperiod},
+           given={Lu},
+           giveni={L\bibinitperiod}}}%
+        {{hash=17bf470b120f24c48675bbcb261cab37}{%
+           family={Liu},
+           familyi={L\bibinitperiod},
+           given={Ce},
+           giveni={C\bibinitperiod}}}%
+        {{hash=3cfd34e389ca31c6581913f35af138c8}{%
+           family={Freeman},
+           familyi={F\bibinitperiod},
+           given={William\bibnamedelima T.},
+           giveni={W\bibinitperiod\bibinitdelim T\bibinitperiod}}}%
+      }
+      \strng{namehash}{7ae23a4034725e53fdff4e9da100ab58}
+      \strng{fullhash}{b74d1f438e793a195082da3c24c4cd76}
+      \strng{fullhashraw}{b74d1f438e793a195082da3c24c4cd76}
+      \strng{bibnamehash}{b74d1f438e793a195082da3c24c4cd76}
+      \strng{authorbibnamehash}{b74d1f438e793a195082da3c24c4cd76}
+      \strng{authornamehash}{7ae23a4034725e53fdff4e9da100ab58}
+      \strng{authorfullhash}{b74d1f438e793a195082da3c24c4cd76}
+      \strng{authorfullhashraw}{b74d1f438e793a195082da3c24c4cd76}
+      \field{sortinit}{2}
+      \field{sortinithash}{8b555b3791beccb63322c22f3320aa9a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{booktitle}{Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition}
+      \field{title}{{MaskGIT}: Masked Generative Image Transformer}
+      \field{year}{2022}
+      \field{pages}{11315\bibrangedash 11325}
+      \range{pages}{11}
+    \endentry
+    \entry{ye2024adaptive}{article}{}{}
+      \name{author}{3}{}{%
+        {{hash=058a19a280637937cb0dfaa6c03daf24}{%
+           family={Ye},
+           familyi={Y\bibinitperiod},
+           given={Shengjia},
+           giveni={S\bibinitperiod}}}%
+        {{hash=0288715a83a3349e44f9292c5c2149f7}{%
+           family={Kolter},
+           familyi={K\bibinitperiod},
+           given={J.\bibnamedelimi Zico},
+           giveni={J\bibinitperiod\bibinitdelim Z\bibinitperiod}}}%
+        {{hash=d45f41902c25eaa9ac992a04bff99dc6}{%
+           family={Kakade},
+           familyi={K\bibinitperiod},
+           given={Sham},
+           giveni={S\bibinitperiod}}}%
+      }
+      \strng{namehash}{b75ee40745659b220b8d360cc8095d52}
+      \strng{fullhash}{57d0fd0ada64f20a26389c04970d02ff}
+      \strng{fullhashraw}{57d0fd0ada64f20a26389c04970d02ff}
+      \strng{bibnamehash}{57d0fd0ada64f20a26389c04970d02ff}
+      \strng{authorbibnamehash}{57d0fd0ada64f20a26389c04970d02ff}
+      \strng{authornamehash}{b75ee40745659b220b8d360cc8095d52}
+      \strng{authorfullhash}{57d0fd0ada64f20a26389c04970d02ff}
+      \strng{authorfullhashraw}{57d0fd0ada64f20a26389c04970d02ff}
+      \field{extraname}{2}
+      \field{sortinit}{2}
+      \field{sortinithash}{8b555b3791beccb63322c22f3320aa9a}
+      \field{labelnamesource}{author}
+      \field{labeltitlesource}{title}
+      \field{journaltitle}{arXiv preprint arXiv:2502.06768}
+      \field{title}{Train for the Worst, Plan for the Best: Understanding Token Ordering in Masked Diffusions}
+      \field{year}{2025}
+    \endentry
+  \enddatalist
+\endrefsection
+\endinput
+

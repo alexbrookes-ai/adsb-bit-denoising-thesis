@@ -4,26 +4,7 @@ experiments/exp3_z_size_sweep.py
 ----------------------------------------------------------------------
 EXP3: Latent size sweep (fixed encoder, fixed decoder set)
 
-What this does:
-- Keeps the SAME encoder setup as your Exp1/Exp2 convention:
-    * encoder.type = "cnn"
-    * cnn_depth = 5
-    * cnn_strides_time = [2,2,2,2,1]
-    * cnn_filters list length is matched to depth (read shallowly from base YAML if present)
-- Sweeps ONLY:
-    * latent size z_dim (e.g., 128/256/512)
-    * decoder variants (default: mlp + deep_forest)
-- Exp1-style operational behavior:
-    * repeats -> seed offsets (seed + rep_idx)
-    * each run is self-contained in its own folder by FORCING paths.out_root = run_dir
-    * summary CSVs written AFTER completion:
-        1) <out_root_rel>/exp3_z_size_sweep_runs.csv
-        2) <out_root_rel>/exp3_z_size_sweep_by_decoder_z.csv
-        3) <out_root_rel>/exp3_z_size_sweep_by_z.csv
-        4) <out_root_rel>/exp3_z_size_sweep_by_decoder.csv
-        5) <out_root_rel>/exp3_z_size_sweep_by_seed.csv (optional)
-
-Usage examples:
+Example Runs:
 
   # Smoke
   python3 experiments/exp3_z_size_sweep.py \

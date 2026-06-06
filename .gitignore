@@ -1,0 +1,38 @@
+# ── Large data & results ──────────────────────────────────────────────────────
+results/
+0_legacy_dataset/
+data/
+tmp/
+
+# ── Model weights & serialized objects ───────────────────────────────────────
+*.pkl
+*.joblib
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.hdf5
+*.npz
+*.npy
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# ── Jupyter ───────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+
+# ── Conda / venv ──────────────────────────────────────────────────────────────
+.conda/
+envs/
+*.egg
+
+# ── OS / IDE ──────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

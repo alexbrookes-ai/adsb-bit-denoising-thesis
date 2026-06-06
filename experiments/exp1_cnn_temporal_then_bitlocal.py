@@ -4,16 +4,6 @@ experiments/exp1_cnn_temporal_then_bitlocal.py
 ----------------------------------------------------------------------
 EXP1: CNN "temporal then bit-local" (fixed depth=5, T=257) + repeats.
 
-CRITICAL FIX (2026-02-27):
-- When writing override.json, DO NOT clobber the whole `paths:` dict.
-  If you set override["paths"] = {...out_root...} and exp_runner merges shallowly,
-  you erase noise_dir/clean_dir and the runner falls back to data/noise,data/clean.
-
-This script ALWAYS includes:
-  paths.noise_dir
-  paths.clean_dir
-in the override.
-
 Design:
 - Block 1: kernel=(9,1)
 - Blocks 2-5: kernel=(3,3)

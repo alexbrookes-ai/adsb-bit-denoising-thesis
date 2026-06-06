@@ -1,0 +1,275 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<svg xmlns='http://www.w3.org/2000/svg' width='900' height='800' viewBox='0 0 900 800'>
+<defs>
+<marker id='arr' viewBox='0 0 10 10' refX='8' refY='5' markerWidth='5' markerHeight='5' orient='auto-start-reverse'>
+  <path d='M2 2L8 5L2 8' fill='none' stroke='#888780' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/>
+</marker>
+</defs>
+<rect width='900' height='800' fill='white'/>
+<rect x='40' y='20' width='820' height='56' rx='5' fill='#f1efe8' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='50' y='31' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Trimmed mean RMSE (°latitude) — for each experimental condition, RMSE was computed independently for each of 100 evaluation files</text>
+<text x='50' y='45' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >per BER level. The 5 highest-error files were removed and the mean was taken over the remaining 95. Values are comparable only</text>
+<text x='50' y='59' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >within a given stage; evaluation file sets differ across stages.</text>
+<rect x='40' y='84' width='820' height='183' rx='6' fill='white' stroke='#c8c6bc' stroke-width='0.75' />
+<rect x='40' y='84' width='210' height='183' rx='6' fill='#f1efe8' stroke='#c8c6bc' stroke-width='0.5' />
+<rect x='244' y='85' width='6' height='181' fill='#f1efe8' stroke='none'/>
+<line x1='250' y1='84' x2='250' y2='267' stroke='#c8c6bc' stroke-width='0.75'/>
+<text x='52' y='102' font-size='10' fill='#888780' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Stage 1</text>
+<text x='52' y='118' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Reconstruction loss</text>
+<text x='52' y='229' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Within-stage metric: trimmed</text>
+<text x='52' y='242' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >mean RMSE (°lat), 5 seeds</text>
+<rect x='255' y='96' width='601' height='20' rx='4' fill='#eaf3de' stroke='#639922' stroke-width='0.75' />
+<text x='261' y='106' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Field-weighted BCE</text>
+<text x='852' y='106' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >4.89°</text>
+<rect x='759.5' y='98' width='59.6' height='16' rx='3' fill='#eaf3de' stroke='#639922' stroke-width='0.5' />
+<text x='764.5' y='106' font-size='9' fill='#3b6d11' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >selected</text>
+<rect x='255' y='119' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='129' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Field-weighted BCE + valid-float penalty</text>
+<text x='852' y='129' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >4.92°</text>
+<rect x='255' y='142' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='152' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Standard BCE</text>
+<text x='852' y='152' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.34°</text>
+<rect x='255' y='165' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='175' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >RMSE loss</text>
+<text x='852' y='175' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.49°</text>
+<rect x='255' y='188' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='198' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >BCE + soft-value auxiliary</text>
+<text x='852' y='198' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >7.73°</text>
+<rect x='259' y='214' width='593' height='38' rx='0' fill='#f1efe8' stroke='#b4b2a9' stroke-width='0.5' />
+<rect x='259' y='214' width='2' height='38' fill='#b4b2a9'/>
+<text x='265' y='223' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Selected by best mean across seeds. Valid-float variant had best single run but higher</text>
+<text x='265' y='237' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >run-to-run variance; field-weighted BCE most consistent overall.</text>
+<line x1='450' y1='269' x2='450' y2='285' stroke='#888780' stroke-width='1' marker-end='url(#arr)'/>
+<rect x='40' y='289' width='820' height='160' rx='6' fill='white' stroke='#c8c6bc' stroke-width='0.75' />
+<rect x='40' y='289' width='210' height='160' rx='6' fill='#f1efe8' stroke='#c8c6bc' stroke-width='0.5' />
+<rect x='244' y='290' width='6' height='158' fill='#f1efe8' stroke='none'/>
+<line x1='250' y1='289' x2='250' y2='449' stroke='#c8c6bc' stroke-width='0.75'/>
+<text x='52' y='307' font-size='10' fill='#888780' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Stage 2</text>
+<text x='52' y='323' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >CNN encoder depth</text>
+<text x='52' y='411' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Within-stage metric: trimmed</text>
+<text x='52' y='424' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >mean RMSE (°lat), 5 seeds</text>
+<rect x='255' y='301' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='311' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >2 blocks — strides [2,2]</text>
+<text x='852' y='311' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.65°</text>
+<rect x='255' y='324' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='334' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >3 blocks — strides [2,2,2]</text>
+<text x='852' y='334' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >5.82°</text>
+<rect x='255' y='347' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='357' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >4 blocks — strides [2,2,2,2]</text>
+<text x='852' y='357' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >5.69°</text>
+<rect x='255' y='370' width='601' height='20' rx='4' fill='#eaf3de' stroke='#639922' stroke-width='0.75' />
+<text x='261' y='380' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >5 blocks — strides [2,2,2,2,1]</text>
+<text x='852' y='380' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >5.41°</text>
+<rect x='759.5' y='372' width='59.6' height='16' rx='3' fill='#eaf3de' stroke='#639922' stroke-width='0.5' />
+<text x='764.5' y='380' font-size='9' fill='#3b6d11' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >selected</text>
+<rect x='259' y='396' width='593' height='38' rx='0' fill='#f1efe8' stroke='#b4b2a9' stroke-width='0.5' />
+<rect x='259' y='396' width='2' height='38' fill='#b4b2a9'/>
+<text x='265' y='405' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Selected by best mean and lowest run-to-run variance. Depth 4 had the single best run but higher</text>
+<text x='265' y='419' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >variance across seeds. Final stride=1 adds capacity without further temporal compression.</text>
+<line x1='450' y1='451' x2='450' y2='467' stroke='#888780' stroke-width='1' marker-end='url(#arr)'/>
+<rect x='40' y='471' width='820' height='137' rx='6' fill='white' stroke='#c8c6bc' stroke-width='0.75' />
+<rect x='40' y='471' width='210' height='137' rx='6' fill='#f1efe8' stroke='#c8c6bc' stroke-width='0.5' />
+<rect x='244' y='472' width='6' height='135' fill='#f1efe8' stroke='none'/>
+<line x1='250' y1='471' x2='250' y2='608' stroke='#c8c6bc' stroke-width='0.75'/>
+<text x='52' y='489' font-size='10' fill='#888780' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Stage 3</text>
+<text x='52' y='505' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Encoder type: CNN vs</text>
+<text x='52' y='520' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >GCN</text>
+<text x='52' y='570' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Within-stage metric: trimmed</text>
+<text x='52' y='583' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >mean RMSE (°lat), 5 seeds</text>
+<rect x='255' y='483' width='601' height='20' rx='4' fill='#eaf3de' stroke='#639922' stroke-width='0.75' />
+<text x='261' y='493' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >CNN-only (5-layer carry-forward)</text>
+<text x='852' y='493' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >5.23°</text>
+<rect x='759.5' y='485' width='59.6' height='16' rx='3' fill='#eaf3de' stroke='#639922' stroke-width='0.5' />
+<text x='764.5' y='493' font-size='9' fill='#3b6d11' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >selected</text>
+<rect x='255' y='506' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='516' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >GCN chain dilated + CNN — dilation [1,2,4,8]</text>
+<text x='852' y='516' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >5.86°</text>
+<rect x='255' y='529' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='539' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >GCN chain minimal + CNN — immediate neighbors</text>
+<text x='852' y='539' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.27°</text>
+<rect x='259' y='555' width='593' height='38' rx='0' fill='#f1efe8' stroke='#b4b2a9' stroke-width='0.5' />
+<rect x='259' y='555' width='2' height='38' fill='#b4b2a9'/>
+<text x='265' y='564' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >No GCN variant surpassed CNN-only. CNN-only retained. The 5-layer backbone already captures the</text>
+<text x='265' y='578' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >temporal structure graph preprocessing was intended to add.</text>
+<line x1='450' y1='610' x2='450' y2='626' stroke='#888780' stroke-width='1' marker-end='url(#arr)'/>
+<rect x='40' y='630' width='820' height='158' rx='6' fill='white' stroke='#c8c6bc' stroke-width='0.75' />
+<rect x='40' y='630' width='210' height='158' rx='6' fill='#f1efe8' stroke='#c8c6bc' stroke-width='0.5' />
+<rect x='244' y='631' width='6' height='156' fill='#f1efe8' stroke='none'/>
+<line x1='250' y1='630' x2='250' y2='788' stroke='#c8c6bc' stroke-width='0.75'/>
+<text x='52' y='648' font-size='10' fill='#888780' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Stage 4</text>
+<text x='52' y='664' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Latent size × decoder</text>
+<text x='52' y='679' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >type</text>
+<text x='52' y='724' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Within-stage metric: trimmed</text>
+<text x='52' y='737' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >mean RMSE (°lat), 5 seeds per</text>
+<text x='52' y='750' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >cell; 3 decoders × 3 latent</text>
+<text x='52' y='763' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >sizes</text>
+<text x='255' y='652' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' ></text>
+<text x='722' y='652' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >z=128</text>
+<text x='774' y='652' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >z=256</text>
+<text x='826' y='652' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >z=512</text>
+<line x1='255' y1='656' x2='852' y2='656' stroke='#d3d1c7' stroke-width='0.5'/>
+<rect x='255' y='659' width='439' height='18' rx='3' fill='#eaf3de' stroke='none' stroke-width='0.5' />
+<text x='259' y='668' font-size='10' fill='#3b6d11' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >MLP</text>
+<text x='722' y='668' font-size='10' fill='#3b6d11' font-weight='600' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.94°</text>
+<rect x='749' y='659' width='50' height='18' rx='3' fill='#eaf3de' stroke='#639922' stroke-width='0.75' />
+<text x='774' y='668' font-size='10' fill='#3b6d11' font-weight='700' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.67° ✓</text>
+<text x='826' y='668' font-size='10' fill='#3b6d11' font-weight='600' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.67°</text>
+<text x='259' y='686' font-size='10' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >MDN-MoE</text>
+<text x='722' y='686' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.77°</text>
+<text x='774' y='686' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >7.07°</text>
+<text x='826' y='686' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.80°</text>
+<text x='259' y='704' font-size='10' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Deep forest</text>
+<text x='722' y='704' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >12.01°</text>
+<text x='774' y='704' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >12.23°</text>
+<text x='826' y='704' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >12.41°</text>
+<rect x='259' y='720' width='593' height='38' rx='0' fill='#f1efe8' stroke='#b4b2a9' stroke-width='0.5' />
+<rect x='259' y='720' width='2' height='38' fill='#b4b2a9'/>
+<text x='265' y='729' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Selected MLP, z=256: best family average and best single cell. Deep forest systematically poor</text>
+<text x='265' y='743' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >across all latent sizes. MLP plateaus at z=256; z=512 offers no further gain.</text>
+<line x1='450' y1='790' x2='450' y2='806' stroke='#888780' stroke-width='1' marker-end='url(#arr)'/>
+<rect x='40' y='810' width='820' height='160' rx='6' fill='white' stroke='#c8c6bc' stroke-width='0.75' />
+<rect x='40' y='810' width='210' height='160' rx='6' fill='#f1efe8' stroke='#c8c6bc' stroke-width='0.5' />
+<rect x='244' y='811' width='6' height='158' fill='#f1efe8' stroke='none'/>
+<line x1='250' y1='810' x2='250' y2='970' stroke='#c8c6bc' stroke-width='0.75'/>
+<text x='52' y='828' font-size='10' fill='#888780' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Stage 5</text>
+<text x='52' y='844' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Encoder width (filter</text>
+<text x='52' y='859' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >scale)</text>
+<text x='52' y='932' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Within-stage metric: trimmed</text>
+<text x='52' y='945' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >mean RMSE (°lat), 5 seeds</text>
+<rect x='255' y='822' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='832' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >×0.5 — filters [8, 16, 32, 64, 64]</text>
+<text x='852' y='832' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >7.04°</text>
+<rect x='255' y='845' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='855' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >×1.0 — filters [16, 32, 64, 128, 128]</text>
+<text x='852' y='855' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.85°</text>
+<rect x='255' y='868' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='878' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >×1.5 — filters [24, 48, 96, 192, 192]</text>
+<text x='852' y='878' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.50°</text>
+<rect x='255' y='891' width='601' height='20' rx='4' fill='#eaf3de' stroke='#639922' stroke-width='0.75' />
+<text x='261' y='901' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >×2.0 — filters [32, 64, 128, 256, 256]</text>
+<text x='852' y='901' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.56°</text>
+<rect x='759.5' y='893' width='59.6' height='16' rx='3' fill='#eaf3de' stroke='#639922' stroke-width='0.5' />
+<text x='764.5' y='901' font-size='9' fill='#3b6d11' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >selected</text>
+<rect x='259' y='917' width='593' height='38' rx='0' fill='#f1efe8' stroke='#b4b2a9' stroke-width='0.5' />
+<rect x='259' y='917' width='2' height='38' fill='#b4b2a9'/>
+<text x='265' y='926' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >×1.5 and ×2.0 statistically tied on mean. ×2.0 selected on lower run-to-run variance as</text>
+<text x='265' y='940' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >tiebreaker.</text>
+<line x1='450' y1='972' x2='450' y2='988' stroke='#888780' stroke-width='1' marker-end='url(#arr)'/>
+<rect x='40' y='992' width='820' height='160' rx='6' fill='white' stroke='#c8c6bc' stroke-width='0.75' />
+<rect x='40' y='992' width='210' height='160' rx='6' fill='#f1efe8' stroke='#c8c6bc' stroke-width='0.5' />
+<rect x='244' y='993' width='6' height='158' fill='#f1efe8' stroke='none'/>
+<line x1='250' y1='992' x2='250' y2='1152' stroke='#c8c6bc' stroke-width='0.75'/>
+<text x='52' y='1010' font-size='10' fill='#888780' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Stage 6</text>
+<text x='52' y='1026' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Decoder revisited on</text>
+<text x='52' y='1041' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >widened backbone</text>
+<text x='52' y='1114' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Within-stage metric: trimmed</text>
+<text x='52' y='1127' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >mean RMSE (°lat), 5 seeds</text>
+<rect x='255' y='1004' width='601' height='20' rx='4' fill='#eaf3de' stroke='#639922' stroke-width='0.75' />
+<text x='261' y='1014' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >MLP</text>
+<text x='852' y='1014' font-size='10.5' fill='#3b6d11' font-weight='600' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.49°</text>
+<rect x='759.5' y='1006' width='59.6' height='16' rx='3' fill='#eaf3de' stroke='#639922' stroke-width='0.5' />
+<text x='764.5' y='1014' font-size='9' fill='#3b6d11' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >selected</text>
+<rect x='255' y='1027' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='1037' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >MDN-MoE</text>
+<text x='852' y='1037' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.50°</text>
+<rect x='255' y='1050' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='1060' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Deep forest — medium (16 trees, depth 6)</text>
+<text x='852' y='1060' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >11.91°</text>
+<rect x='255' y='1073' width='601' height='20' rx='4' fill='white' stroke='#c8c6bc' stroke-width='0.5' />
+<text x='261' y='1083' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Deep forest — large (32 trees, depth 8)</text>
+<text x='852' y='1083' font-size='10.5' fill='#888780' font-weight='normal' text-anchor='end' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >11.99°</text>
+<rect x='259' y='1099' width='593' height='38' rx='0' fill='#f1efe8' stroke='#b4b2a9' stroke-width='0.5' />
+<rect x='259' y='1099' width='2' height='38' fill='#b4b2a9'/>
+<text x='265' y='1108' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >MLP retained by marginal lead (6.49° vs 6.50°). MDN-MoE closed the gap relative to stage 4,</text>
+<text x='265' y='1122' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >suggesting it benefits more from a richer encoder. Deep forest unaffected by backbone strength.</text>
+<line x1='450' y1='1154' x2='450' y2='1170' stroke='#888780' stroke-width='1' marker-end='url(#arr)'/>
+<rect x='40' y='1174' width='820' height='190' rx='6' fill='white' stroke='#c8c6bc' stroke-width='0.75' />
+<rect x='40' y='1174' width='210' height='190' rx='6' fill='#f1efe8' stroke='#c8c6bc' stroke-width='0.5' />
+<rect x='244' y='1175' width='6' height='188' fill='#f1efe8' stroke='none'/>
+<line x1='250' y1='1174' x2='250' y2='1364' stroke='#c8c6bc' stroke-width='0.75'/>
+<text x='52' y='1192' font-size='10' fill='#888780' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Stage 7</text>
+<text x='52' y='1207' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Recurrent inference</text>
+<text x='52' y='1222' font-size='12' fill='#2c2c2a' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >strategy</text>
+<text x='52' y='1300' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Within-stage metric: RMSE delta</text>
+<text x='52' y='1313' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >(°lat) vs single-pass; win rate</text>
+<text x='52' y='1326' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >across 4 BER levels (N=1</text>
+<text x='52' y='1339' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >trajectory per BER)</text>
+<text x='255' y='1196' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >RMSE delta (°lat) vs single-pass (negative = improvement)</text>
+<text x='421' y='1212' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >10% BER</text>
+<text x='473' y='1212' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >20% BER</text>
+<text x='525' y='1212' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >30% BER</text>
+<text x='577' y='1212' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >40% BER</text>
+<text x='627' y='1212' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >wins</text>
+<line x1='255' y1='1218' x2='852' y2='1218' stroke='#d3d1c7' stroke-width='0.5'/>
+<text x='259' y='1228' font-size='10' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Single-pass (baseline)</text>
+<text x='421' y='1228' font-size='10' fill='#2c2c2a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >—</text>
+<text x='473' y='1228' font-size='10' fill='#2c2c2a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >—</text>
+<text x='525' y='1228' font-size='10' fill='#2c2c2a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >—</text>
+<text x='577' y='1228' font-size='10' fill='#2c2c2a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >—</text>
+<text x='627' y='1228' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >0/4</text>
+<rect x='255' y='1237' width='138' height='18' rx='3' fill='#eaf3de' stroke='none' stroke-width='0.5' />
+<text x='259' y='1246' font-size='10' fill='#3b6d11' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Cold-to-hot</text>
+<text x='421' y='1246' font-size='10' fill='#3b6d11' font-weight='600' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >−0.67°</text>
+<text x='473' y='1246' font-size='10' fill='#3b6d11' font-weight='600' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >−0.99°</text>
+<text x='525' y='1246' font-size='10' fill='#3b6d11' font-weight='600' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >−0.81°</text>
+<text x='577' y='1246' font-size='10' fill='#3b6d11' font-weight='600' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >−8.44°</text>
+<text x='627' y='1246' font-size='10' fill='#3b6d11' font-weight='700' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >4/4 ✓</text>
+<text x='259' y='1264' font-size='10' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Sequential</text>
+<text x='421' y='1264' font-size='10' fill='#3b6d11' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >−1.48°</text>
+<text x='473' y='1264' font-size='10' fill='#a32d2d' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >+1.98°</text>
+<text x='525' y='1264' font-size='10' fill='#a32d2d' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >+2.84°</text>
+<text x='577' y='1264' font-size='10' fill='#3b6d11' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >−12.14°</text>
+<text x='627' y='1264' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >2/4</text>
+<text x='259' y='1282' font-size='10' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Hot-to-cold</text>
+<text x='421' y='1282' font-size='10' fill='#a32d2d' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >+0.20°</text>
+<text x='473' y='1282' font-size='10' fill='#a32d2d' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >+3.97°</text>
+<text x='525' y='1282' font-size='10' fill='#3b6d11' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >−0.00°</text>
+<text x='577' y='1282' font-size='10' fill='#3b6d11' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >−10.72°</text>
+<text x='627' y='1282' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >2/4</text>
+<rect x='259' y='1296' width='593' height='52' rx='0' fill='#f1efe8' stroke='#b4b2a9' stroke-width='0.5' />
+<rect x='259' y='1296' width='2' height='52' fill='#b4b2a9'/>
+<text x='265' y='1305' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Selected by win rate (4/4 BER levels improved). Only cold-to-hot never degrades. Sequential</text>
+<text x='265' y='1319' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >achieves largest raw gain at 40% BER but is harmful at 20-30%. Note: N=1 trajectory per BER</text>
+<text x='265' y='1333' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >condition — results are directional, not statistically stable.</text>
+<line x1='450' y1='1366' x2='450' y2='1382' stroke='#888780' stroke-width='1' marker-end='url(#arr)'/>
+<rect x='40' y='1386' width='820' height='154' rx='6' fill='white' stroke='#378add' stroke-width='0.75' />
+<rect x='40' y='1386' width='210' height='154' rx='6' fill='#b5d4f4' stroke='#378add' stroke-width='0.5' />
+<rect x='244' y='1387' width='6' height='152' fill='#b5d4f4' stroke='none'/>
+<line x1='250' y1='1386' x2='250' y2='1540' stroke='#378add' stroke-width='0.75'/>
+<text x='52' y='1404' font-size='10' fill='#185fa5' font-weight='500' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Stage 8</text>
+<text x='52' y='1420' font-size='12' fill='#185fa5' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Final model vs RF</text>
+<text x='52' y='1435' font-size='12' fill='#185fa5' font-weight='600' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >baseline</text>
+<text x='52' y='1489' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Metric: trimmed mean RMSE</text>
+<text x='52' y='1502' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >(°lat); 100 files per BER, 5</text>
+<text x='52' y='1515' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >worst-error files removed</text>
+<text x='255' y='1408' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' ></text>
+<text x='618' y='1408' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >10% BER</text>
+<text x='670' y='1408' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >20% BER</text>
+<text x='722' y='1408' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >30% BER</text>
+<text x='774' y='1408' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >40% BER</text>
+<text x='826' y='1408' font-size='9.5' fill='#5f5e5a' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >mean</text>
+<line x1='255' y1='1412' x2='852' y2='1412' stroke='#d3d1c7' stroke-width='0.5'/>
+<text x='259' y='1424' font-size='10' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Final model</text>
+<text x='618' y='1424' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >4.66°</text>
+<text x='670' y='1424' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >4.95°</text>
+<text x='722' y='1424' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.41°</text>
+<text x='774' y='1424' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >9.84°</text>
+<text x='826' y='1424' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >6.46°</text>
+<text x='259' y='1442' font-size='10' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >RF baseline</text>
+<text x='618' y='1442' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >10.12°</text>
+<text x='670' y='1442' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >13.62°</text>
+<text x='722' y='1442' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >14.86°</text>
+<text x='774' y='1442' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >14.92°</text>
+<text x='826' y='1442' font-size='10' fill='#888780' font-weight='normal' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >13.38°</text>
+<rect x='259' y='1458' width='593' height='52' rx='0' fill='#f1efe8' stroke='#b4b2a9' stroke-width='0.5' />
+<rect x='259' y='1458' width='2' height='52' fill='#b4b2a9'/>
+<text x='265' y='1467' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Final model outperforms the RF baseline at all four BER levels. The final model&#x2019;s worst-case</text>
+<text x='265' y='1481' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >(40% BER) still beats the RF&#x2019;s best-case (10% BER), confirming a consistent absolute error</text>
+<text x='265' y='1495' font-size='10' fill='#5f5e5a' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >advantage from bit-level representation. Overall mean reduction: 52%.</text>
+<rect x='40' y='1548' width='820' height='56' rx='6' fill='#e6f1fb' stroke='#378add' stroke-width='0.75' />
+<text x='54' y='1562' font-size='10' fill='#0c447c' font-weight='700' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Final configuration</text>
+<text x='54' y='1576' font-size='11' fill='#0c447c' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Field-weighted BCE loss  ·  5-layer CNN encoder, strides [2,2,2,2,1], filters [32,64,128,256,256]</text>
+<text x='54' y='1594' font-size='11' fill='#0c447c' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Latent z=256  ·  Cold-to-hot recurrent inference</text>
+<text x='40' y='1612' font-size='9.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >Note: RMSE values (°latitude) are comparable only within each stage. Evaluation file sets differ across ablation stages;</text>
+<text x='40' y='1625' font-size='9.5' fill='#888780' font-weight='normal' text-anchor='start' font-family='Arial, Helvetica, sans-serif' dominant-baseline='central' >cross-stage numeric comparisons are not valid. Stage 8 uses a held-out evaluation set common to both methods.</text>
+</svg>

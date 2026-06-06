@@ -1,0 +1,264 @@
+% sections/04_methodology.tex
+% ── Methodology (~8 slides) ───────────────────────────────────────────────────
+
+\section{Methodology}
+
+\sectionframe{Methodology}{Dataset, architecture, ablation series, and evaluation protocol}
+
+% ── SLIDE 1: Methodology Roadmap ─────────────────────────────────────────────
+\begin{frame}{Methodology Roadmap}
+    \begin{columns}[T]
+        \column{0.58\textwidth}
+            The experimental pipeline:
+            \begin{enumerate}
+                \item Build clean ADS-B latitude trajectories
+                \item Convert each latitude value to 32 IEEE 754 bits
+                \item Inject controlled synthetic bit corruption
+                \item Train center-frame bit-level denoisers
+                \item Evaluate via staged ablations against baselines
+            \end{enumerate}
+            \vspace{0.5em}
+            \begin{block}{Study type}
+                \textbf{Broad exploratory ablation campaign} to map the
+                design space of a new problem --- not a finalized
+                operational system. Each stage varies one factor,
+                selects the best, and carries it forward.
+            \end{block}
+        \column{0.42\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,keepaspectratio]{figures/lat_histogram.pdf}\\
+                {\tiny Clean latitude distribution: $N=10{,}160{,}700$,
+                mean $36.5^\circ$, std $18.1^\circ$}
+            \end{center}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item 5-step pipeline: clean → bits → corrupt → train → ablate
+            \item Exploratory campaign — 8 stages, carry-forward design
+            \item N=10M observations; northern mid-latitude heavy (mean 36.5°)
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 2: Data and Corruption Pipeline ────────────────────────────────────
+\begin{frame}{Dataset and Synthetic Corruption Pipeline}
+    \begin{columns}[T]
+        \column{0.48\textwidth}
+            \textbf{Source:} ADS-B Exchange historical recordings\cite{adsbexchange_historical_data}, latitude channel only.
+            \vspace{0.4em}
+            \textbf{Segment generation:}
+            \begin{enumerate}
+                \item Extract 30-minute latitude segments at 2 Hz
+                      (3,600 observations per segment)
+                \item Convert each float to 32 IEEE 754 bits
+                \item Apply synthetic bit-flip corruption:
+                \begin{itemize}
+                    \item \textit{Constant}: uniform flip probability
+                    \item \textit{Laplacian}: burst-like concentrated flips
+                    \item \textit{50/50 mixture}: intermediate
+                \end{itemize}
+                \item Store paired clean/noisy files
+            \end{enumerate}
+            \textbf{BER levels:} 10\%, 20\%, 30\%, 40\%
+        \column{0.52\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,keepaspectratio]{figures/flight_corruption.pdf}\\
+                {\tiny Decoded latitude under synthetic BER corruption}
+            \end{center}
+            \begin{block}{Methodological implication}
+                The bit-level representation exposes field-aligned structure
+                that decoded floats conceal --- visible in the per-bit
+                entropy heatmap used to motivate the field-weighted loss.
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item 30-min segments at 2 Hz = 3,600 obs per file
+            \item 3 noise types prevent overfitting to one distribution
+            \item 4 BER levels: 10/20/30/40\% — deliberately severe to stress-test representation
+            \item Paired clean/noisy files → supervised training
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 3: Input/Target Formulation and Base Architecture ──────────────────
+\begin{frame}{Input/Target Formulation and Base CAE}
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \textbf{Input:} corrupted bit window
+            \[
+                \tilde{X}_{t-128:t+128} \in \{0,1\}^{257\times 32}
+            \]
+            \textbf{Target:} clean center observation
+            \[
+                X_t \in \{0,1\}^{32}
+            \]
+            At 2 Hz, the window provides 64 seconds of trajectory context
+            per side.
+            \vspace{0.4em}
+            \textbf{Base CAE data flow:}
+            \begin{itemize}
+                \item 2D CNN over $(T \times \text{bit})$ axes
+                \item Residual convolutional blocks; kernel $(k_t{=}9, k_b{=}3)$
+                \item Latent vector $z$
+                \item MLP decoder $\to$ 32 bit probabilities
+                \item Hard threshold at 0.5; decode bits to latitude for evaluation
+            \end{itemize}
+        \column{0.50\textwidth}
+            \begin{center}
+                \includegraphics[height=0.72\textheight,keepaspectratio]{figures/cnn_base_model_detailed.pdf}\\
+                {\tiny Base CNN autoencoder architecture}
+            \end{center}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Input: 257×32 binary matrix (257 timesteps, 32 bits each)
+            \item Target: clean 32-bit center frame only
+            \item 128 steps per side = 64 seconds of context at 2 Hz
+            \item 2D CNN over time×bit grid; MLP decoder → probabilities → threshold → latitude
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 4: Ablation Series Structure ───────────────────────────────────────
+\begin{frame}{Ablation Series: Carry-Forward Design}
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            \textbf{Strategy:} vary one major factor per stage, select
+            the strongest configuration, carry it forward as the
+            baseline for the next stage.
+            \vspace{0.4em}
+            \begin{block}{Why not a full factorial?}
+                The goal is \textbf{broad exploratory mapping} of a new
+                design space. A carry-forward ablation efficiently
+                identifies which choices matter most without exhaustively
+                testing every combination --- appropriate for a
+                proof-of-concept study.
+            \end{block}
+            \vspace{0.4em}
+            Stability across seeds (5 seeds, 1337--1341) is used as a
+            tiebreaker when mean RMSE differences are within noise.
+        \column{0.48\textwidth}
+            \small
+            \begin{tabular}{cl}
+                \toprule
+                \textbf{Stage} & \textbf{Factor varied} \\
+                \midrule
+                B & Float-domain and RF baselines \\
+                1 & Reconstruction loss function \\
+                2 & CNN encoder depth \\
+                3 & Encoder type: CNN vs.\ GCN+CNN \\
+                4 & Latent size $\times$ decoder family \\
+                5 & Encoder width (filter scale) \\
+                6 & Decoder re-validation on widened backbone \\
+                7 & Recurrent inference ordering strategy \\
+                8 & Final comparison vs.\ RF \\
+                \bottomrule
+            \end{tabular}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item One factor per stage, best config carries forward
+            \item 8 stages total (B = baseline, 1–7 = ablation, 8 = final)
+            \item Full factorial not justified for first-entry exploratory work
+            \item 5 seeds used as tiebreaker on close calls
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 5: Key Design Choices Tested ───────────────────────────────────────
+\begin{frame}{Key Design Choices Tested}
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \textbf{Reconstruction loss} (Stage 1):
+            \begin{itemize}
+                \item Standard BCE, RMSE loss, and BCE variants
+                \item \textbf{Field-weighted BCE} prioritizes sign and
+                      exponent bits over mantissa:
+                      $w = 6 / 3 / 1$
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{Encoder architecture} (Stages 2--3):
+            \begin{itemize}
+                \item CNN depth: 2 to 5 blocks
+                \item CNN width: $\times0.5$ to $\times2.0$ filter scale
+                \item GCN pre-filter alternatives: chain and dilated
+                      topologies vs.\ CNN-only
+            \end{itemize}
+        \column{0.50\textwidth}
+            \textbf{Decoder family} (Stages 4, 6):
+            \begin{itemize}
+                \item MLP, MDN-MoE (mixture-of-experts),
+                      and Deep Forest
+                \item Latent sizes $z \in \{128, 256, 512\}$
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{Recurrent inference} (Stage 7):
+            \begin{itemize}
+                \item Single-pass (no feedback)
+                \item Sequential (left-to-right)
+                \item Hot-to-cold (high-corruption suspicion first)
+                \item Cold-to-hot (low-corruption suspicion first)
+            \end{itemize}
+            \begin{block}{Heat score}
+                $\text{heat}_t = \frac{1}{32}\sum_j |p_{tj} - x_{tj}|$
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Loss: field-weighted BCE (6/3/1) vs standard — sign/exponent prioritized
+            \item Architecture: depth 2–5, width 0.5×–2×, CNN vs GCN
+            \item Decoder: MLP / MDN-MoE / Deep Forest; latent z $\in$ \{128,256,512\}
+            \item Inference: 4 strategies — heat score operationalizes corruption suspicion
+            \item Likely Q: ``Why those weight values?'' → not tuned; express priority ordering
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 6: Evaluation Protocol ─────────────────────────────────────────────
+\begin{frame}{Evaluation Protocol}
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \textbf{Training:}
+            \begin{itemize}
+                \item File-level 80/20 train/validation split
+                \item No epoch limit; early stopping after
+                      100 epochs without validation improvement;
+                      best-validation weights saved and restored
+                \item 5 seeds per condition (1337--1341)
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{Evaluation:}
+            \begin{itemize}
+                \item \textbf{Shared frozen held-out set}: 100 files
+                      per BER level, October 2021 ADS-B corpus
+                \item Both CAE and RF evaluated on \textbf{identical}
+                      held-out files --- no representational asymmetry
+                \item RMSE computed after decoding predicted bits
+                      to latitude ($1^\circ \approx 111$~km)
+            \end{itemize}
+        \column{0.50\textwidth}
+            \textbf{Two RMSE metrics:}
+            \begin{itemize}
+                \item \textit{Mean RMSE} --- all 100 held-out files
+                \item \textit{Trimmed Mean RMSE} --- top-5
+                      highest-error files removed per BER
+            \end{itemize}
+            \begin{block}{Why trimmed mean?}
+                At high BER, a small number of catastrophically
+                failed tracks can dominate the mean. Trimmed RMSE
+                reveals the \textbf{typical-case} behavior
+                independently of tail failures.
+            \end{block}
+
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item CAE and RF evaluated on identical held-out files — comparison is fair
+            \item 100 files per BER level; RMSE decoded to latitude (1° $\approx$ 111 km)
+            \item Two metrics: mean RMSE (all files) + trimmed mean (top-5 removed)
+            \item Trimmed mean matters at high BER — few catastrophic tracks can dominate mean
+            \item Likely Q: ``Is the RF comparison fair?'' → backup slide B-B1
+        \end{itemize}
+    }
+\end{frame}

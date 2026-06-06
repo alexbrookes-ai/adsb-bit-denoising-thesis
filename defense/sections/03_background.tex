@@ -1,0 +1,213 @@
+% sections/03_background.tex
+% ── Background & Literature Review (~5 slides) ───────────────────────────────
+
+\section{Background}
+
+\sectionframe{Background \& Literature Review}{Concepts that motivated the design choices}
+
+% ── SLIDE 1: Baselines ────────────────────────────────────────────────────────
+\begin{frame}{Baselines: How Far Can Float-Domain Methods Go?}
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            Aircraft latitude is locally smooth --- simple filters and
+            probabilistic smoothers look like natural candidates.
+            \vspace{0.4em}
+            \begin{itemize}
+                \item \textbf{Local filters} (bit-mean, median) impose
+                      neighborhood consensus without a model
+                \item \textbf{Kalman filter / RTS smoother} add a
+                      constant-velocity dynamics model for
+                      probabilistic smoothing\cite{kalman1960new,rauch1965maximum}
+                \item \textbf{Random Forest} brings supervised
+                      regression from a decoded-float sliding
+                      window to a clean center value
+            \end{itemize}
+            \vspace{0.4em}
+            These define how far a float-domain approach can reach
+            \textbf{before representation becomes the bottleneck}.
+        \column{0.48\textwidth}
+            \begin{alertblock}{The structural problem}
+                IEEE 754 corruption is not additive Gaussian noise.
+                A single exponent-bit flip turns a valid latitude
+                into a value many orders of magnitude outside the
+                geospatial range.\\[6pt]
+                Float-domain methods see an already-distorted scalar
+                and \textbf{cannot identify which field was corrupted}.
+            \end{alertblock}
+            \begin{block}{Role in this thesis}
+                Baselines are the performance ceiling that the
+                bit-level model must surpass to justify the
+                representational choice.
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Natural candidates: Kalman, RTS, sliding-window RF — latitude is smooth
+            \item Structural problem: exponent flip → orders-of-magnitude error, not Gaussian
+            \item After decoding, field identity is gone — no float-domain fix possible
+            \item RF survives by statistically averaging 257 floats — becomes the real comparison target
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 2: Prior Denoisers ─────────────────────────────────────────────────
+\begin{frame}{Prior Denoisers: Useful Patterns, Different Setting}
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            \textbf{Learned denoisers} demonstrate that neural models
+            can replace hand-designed correction stages:
+            \begin{itemize}
+                \item DnCNN: residual CNN for image denoising\cite{dncnn2017}
+                \item DEMUCS / DeepRx: learned radio-frequency signal separation
+                      and receiver chains\cite{demucs2022,deeprx2021}
+                \item Noise2Noise / Noise2Self: unsupervised approaches
+                      that avoid clean targets\cite{noise2noise2018,noise2self2019}
+                \item DUDE / Neural DUDE / Gen-CUDE: universal discrete-symbol
+                      denoisers using local context and a known
+                      channel\cite{weissman2005universal,moon2016neural,park2020unsupervised}
+            \end{itemize}
+        \column{0.48\textwidth}
+            \begin{alertblock}{Key mismatch}
+                Universal denoisers were developed for finite-alphabet,
+                discrete clean symbols. This thesis must recover
+                \emph{continuous-valued} geospatial states where a
+                single bit mistake induces a nonlinear, field-dependent
+                decoded error.
+            \end{alertblock}
+            \vspace{0.4em}
+            \begin{block}{Motivation carried forward}
+                Prior work motivates \emph{learned correction from
+                bit-level context} --- but the exact representation
+                and evaluation target are novel.
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Prior denoisers prove learned models can replace hand-designed stages
+            \item Key mismatch: all prior work assumes discrete/finite alphabet or image/RF domain
+            \item Here: continuous-valued output, nonlinear field-dependent error
+            \item Takeaway: motivation for bit-level CAE, but representation and target are novel
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 3: Autoencoder Backbone and CNN/GCN Encoders ───────────────────────
+\begin{frame}{Autoencoder Backbone and Encoder Candidates}
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            \textbf{Autoencoder framing:}\\
+            Denoising can be cast as reconstructing a clean target
+            from corrupted context via an encoder--decoder bottleneck\cite{hinton2006reducing,kingma2014auto,higgins2017beta}:
+            \[
+                \hat{x}_t = D\!\left(E(\tilde{x}_{t-r:t+r})\right)
+            \]
+            The bottleneck forces the encoder to compress trajectory
+            structure rather than memorize corruption patterns.
+            \vspace{0.4em}
+            \textbf{VAE vs.\ CAE:} VAEs add stochastic regularization
+            via a \gls{kl} divergence term. For this task, high-fidelity
+            bit reconstruction takes priority over generative diversity
+            --- the final model uses a deterministic \textbf{CAE}.
+        \column{0.48\textwidth}
+            \textbf{CNN encoder:}
+            \begin{itemize}
+                \item Shared local filters capture repeated temporal
+                      and bit-field patterns\cite{lecun1998gradient,dncnn2017}
+                \item Depth builds larger effective receptive fields
+                \item Well-matched to grid-structured input
+                      $(T \times 32$ bits$)$
+            \end{itemize}
+            \vspace{0.3em}
+            \textbf{GCN encoder (alternative):}
+            \begin{itemize}
+                \item Treats each trajectory observation as a graph
+                      node with temporal edges\cite{gori2005gnn,kipf2017gcn}
+                \item Message passing could smooth corrupted
+                      neighbors before CNN encoding
+                \item Risk: over-smoothing on chain graphs can
+                      erase the variation needed for exact recovery
+            \end{itemize}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Bottleneck forces compression of trajectory structure, not corruption memorization
+            \item VAE vs CAE: KL regularization hurts exact bit recovery — beta=0 wins in all early experiments
+            \item CNN: shared filters over T×32 bit grid, well-matched to structure
+            \item GCN: could pre-smooth neighbors, but over-smoothing risk on chain graphs
+            \item Likely Q: ``Why not VAE?'' → backup slide B-D1
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 4: Recurrent Inference Motivation ──────────────────────────────────
+\begin{frame}{Recurrent Inference: Does Prediction Order Matter?}
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            When reconstructing a trajectory iteratively, predictions
+            for each timestep can be \textbf{fed back as context} for
+            subsequent predictions:
+            \[
+                \tilde{x}^{(k+1)}_t =
+                \begin{cases}
+                    \hat{x}^{(k)}_t, & t \in \mathcal{S}_k \\
+                    \tilde{x}^{(k)}_t, & t \notin \mathcal{S}_k
+                \end{cases}
+            \]
+            The key design question is the \textbf{update order}
+            $\mathcal{S}_k$: sequential, high-corruption first, or
+            low-corruption first.
+        \column{0.45\textwidth}
+            \begin{block}{Literature motivation}
+                Masked-generation work (MaskGIT, adaptive decoding) shows
+                that resolving reliable positions first can improve
+                iterative reconstruction without changing model
+                weights\cite{chang2022maskgit,ye2024adaptive}.
+            \end{block}
+            \vspace{0.4em}
+            \begin{alertblock}{Transfer to this thesis}
+                \textbf{Cold-to-hot inference}: correct likely-reliable
+                (low-corruption-suspicion) observations first, then use
+                them as cleaner context for harder regions.
+            \end{alertblock}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Each corrected prediction feeds back as context for subsequent windows
+            \item Design Q: what order to visit observations?
+            \item MaskGIT motivation: resolving reliable positions first improves iterative reconstruction
+            \item Cold-to-hot: fix confident observations first → cleaner context for corrupted regions
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 5: Background Summary ──────────────────────────────────────────────
+\begin{frame}{Background Summary: Design Questions Carried into Methodology}
+    \small
+    \begin{center}
+    \begin{tabular}{p{0.26\linewidth}p{0.35\linewidth}p{0.28\linewidth}}
+        \toprule
+        \textbf{Concept} & \textbf{Why it looked promising} & \textbf{Tested as} \\
+        \midrule
+        KF / RTS / RF baselines & Strong decoded-value references for smooth trajectories & Baseline suite \\
+        Prior deep denoisers    & Learned models can recover structure from corruption & Motivation for bit-level CAE \\
+        AE/CAE bottleneck       & Compresses corruption while preserving trajectory signal & Center-frame CAE \\
+        CNN encoder             & Repeated local patterns across time and bit fields & Depth/width ablations \\
+        GCN pre-filter          & Neighbor context before CNN encoding & CNN-only vs.\ GCN+CNN \\
+        Recurrent inference     & Reliable predictions improve later context & Sequential, hot-to-cold, cold-to-hot \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+    \vspace{0.4em}
+    \begin{block}{Transition to methodology}
+        The literature motivates \emph{what} to try. The next section defines
+        exactly \emph{how} each choice was implemented and evaluated in a
+        staged ablation campaign.
+    \end{block}
+    \note{
+        \begin{itemize}
+            \item Quick bridge — don't linger
+            \item Each row = a design question carried into the ablation
+            \item Transition: literature says \textit{what} to try; methodology says \textit{how}
+        \end{itemize}
+    }
+\end{frame}

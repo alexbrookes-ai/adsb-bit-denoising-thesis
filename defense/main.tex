@@ -1,0 +1,181 @@
+% !TEX root = main.tex
+% =============================================================================
+% Deep Learning-Based Denoising of Bit-Corrupted Aircraft Geospatial Data
+% AFIT Defense Presentation
+% Alexander Y. Brookes | GG-12, HAF | June 2026
+%
+% Compile:
+%   pdflatex main
+%   biber main        (only needed if \cite{} used on slides)
+%   pdflatex main
+% Or in VS Code with LaTeX Workshop: Ctrl+Alt+B
+% =============================================================================
+
+\pdfminorversion=7   % allow PDF 1.7 figures without version warnings
+\documentclass[
+    aspectratio=169,      % 16:9 widescreen
+    10pt,
+    compress              % compact navigation bars
+]{beamer}
+
+% ─── Theme ───────────────────────────────────────────────────────────────────
+\usetheme{Madrid}
+\usecolortheme{afit}       % custom color theme — defined in beamercolorthemeafit.sty
+\usefonttheme{professionalfonts}
+\setbeamertemplate{navigation symbols}{}   % suppress nav icons
+\setbeamertemplate{caption}[numbered]
+
+% ─── Presenter notes (pympress second screen) ────────────────────────────────
+\usepackage{pgfpages}
+\setbeameroption{show notes on second screen=right}
+
+% ─── Packages ────────────────────────────────────────────────────────────────
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{amsmath, amssymb}
+\usepackage{textcomp}   % fixes \textdegree rendering
+\usepackage{bm}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric, fit}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{colortbl}
+\usepackage{multirow}
+\usepackage[scale=2]{ccicons}
+\usepackage{appendixnumberbeamer}  % slide numbers reset after \appendix
+\usepackage[backend=biber, style=ieee, citestyle=numeric-comp]{biblatex}
+\addbibresource{sections/refs.bib}
+
+% ─── AFIT Colors (also defined in .sty, replicated here for convenience) ─────
+\definecolor{afitNavy}{RGB}{0, 48, 135}
+\definecolor{afitGold}{RGB}{207, 184, 124}
+\definecolor{afitSlate}{RGB}{28, 28, 46}       % dark theme background
+\definecolor{afitCyan}{RGB}{6, 182, 212}        % dark theme accent
+\definecolor{afitLightGray}{RGB}{245, 247, 250}
+
+% ─── Glossary / Acronyms (shared subset from thesis) ─────────────────────────
+\usepackage{glossaries-extra}
+\setabbreviationstyle{long-short}
+\makeglossaries
+
+\newabbreviation{adsb}{ADS-B}{Automatic Dependent Surveillance--Broadcast}
+\newabbreviation{ber}{BER}{bit error rate}
+\newabbreviation{rmse}{RMSE}{root mean square error}
+\newabbreviation{bce}{BCE}{binary cross-entropy}
+\newabbreviation{cnn}{CNN}{convolutional neural network}
+\newabbreviation{gcn}{GCN}{graph convolutional network}
+\newabbreviation{ae}{AE}{autoencoder}
+\newabbreviation{mlp}{MLP}{multilayer perceptron}
+\newabbreviation{rf}{RF}{Random Forest}
+\newabbreviation{ieee}{IEEE}{Institute of Electrical and Electronics Engineers}
+\newabbreviation{msb}{MSB}{most significant bit}
+\newabbreviation{lsb}{LSB}{least significant bit}
+\newabbreviation{atc}{ATC}{air traffic control}
+\newabbreviation{snr}{SNR}{signal-to-noise ratio}
+\newabbreviation{kl}{KL}{Kullback--Leibler}
+\newabbreviation{relu}{ReLU}{rectified linear unit}
+\newabbreviation{vae}{VAE}{variational autoencoder}
+\newabbreviation{elbo}{ELBO}{evidence lower bound}
+\newabbreviation{rts}{RTS}{Rauch--Tung--Striebel}
+
+% ─── Metadata ────────────────────────────────────────────────────────────────
+\title[Bit-Level ADS-B Denoising]{Deep Learning-Based Denoising of\\Bit-Corrupted Aircraft Geospatial Data}
+\subtitle{MS Thesis Defense}
+\author[A.Y.\ Brookes]{Alexander Y.\ Brookes, GG-12, HAF\\[4pt]
+    {\small B.S.A.E.\ $\to$ Master of Science in Computer Science}}
+\institute[AFIT/ENG]{
+    Department of Electrical and Computer Engineering\\
+    Air Force Institute of Technology\\
+    Wright-Patterson AFB, Ohio}
+\date{June 2026}
+
+% Committee (displayed on title slide via custom command)
+\newcommand{\committee}{%
+    Brett J.\ Borghetti, Ph.D.\ (Chair) \quad
+    Joshua A.\ Lapso, Ph.D.\ (Member) \quad
+    Clark N.\ Taylor, Ph.D.\ (Member)}
+
+% ─── Convenience commands ─────────────────────────────────────────────────────
+% Impact slide environment (dark variant)
+\newenvironment{impactframe}{%
+    \setbeamercolor{background canvas}{bg=afitSlate}
+    \setbeamercolor{normal text}{fg=white}
+    \setbeamercolor{frametitle}{fg=afitGold, bg=afitSlate}
+    \setbeamercolor{structure}{fg=afitCyan}
+    \begin{frame}%
+}{%
+    \end{frame}%
+    % reset colors after impact frame
+    \setbeamercolor{background canvas}{bg=white}
+    \setbeamercolor{normal text}{fg=black}
+    \setbeamercolor{frametitle}{fg=white, bg=afitNavy}
+    \setbeamercolor{structure}{fg=afitNavy}
+}
+
+% Section title slide helper
+\newcommand{\sectionframe}[2]{%
+    \begin{frame}[plain]
+        \vfill
+        \begin{center}
+            {\color{afitNavy}\rule{\linewidth}{2pt}}\\[8pt]
+            {\Large\bfseries\color{afitNavy} #1}\\[4pt]
+            {\normalsize\color{gray} #2}\\[8pt]
+            {\color{afitGold}\rule{\linewidth}{2pt}}
+        \end{center}
+        \vfill
+        \begin{tikzpicture}[remember picture, overlay]
+            \node[anchor=south east, inner sep=8pt]
+                at (current page.south east) {%
+                \hyperlink{outline}{%
+                    \footnotesize\color{gray}$\uparrow$ Outline}%
+            };
+        \end{tikzpicture}
+    \end{frame}
+}
+
+% ─── Figures path ────────────────────────────────────────────────────────────
+\graphicspath{{figures/}}
+
+% =============================================================================
+\begin{document}
+
+% ── Title slide ──────────────────────────────────────────────────────────────
+\input{sections/00_title.tex}
+
+% ── Outline ──────────────────────────────────────────────────────────────────
+\input{sections/01_outline.tex}
+
+% ── Introduction & Motivation ────────────────────────────────────────────────
+\input{sections/02_introduction.tex}
+
+% ── Background & Literature Review ──────────────────────────────────────────
+\input{sections/03_background.tex}
+
+% ── Methodology ──────────────────────────────────────────────────────────────
+\input{sections/04_methodology.tex}
+
+% ── Results ──────────────────────────────────────────────────────────────────
+\input{sections/06_results.tex}
+
+% ── Conclusion & Future Work ─────────────────────────────────────────────────
+\input{sections/07_conclusion.tex}
+
+% ── Q&A ──────────────────────────────────────────────────────────────────────
+\input{sections/08_qa.tex}
+
+% =============================================================================
+% BACKUP SLIDES (slide counter resets via appendixnumberbeamer)
+% =============================================================================
+\section{Backup Slides}
+\appendix
+\input{sections/09_backup.tex}
+
+% ── References ───────────────────────────────────────────────────────────────
+\begin{frame}[allowframebreaks]{References}
+    \footnotesize
+    \printbibliography[heading=none]
+\end{frame}
+
+\end{document}

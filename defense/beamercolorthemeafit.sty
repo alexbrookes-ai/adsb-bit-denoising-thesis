@@ -1,0 +1,63 @@
+% beamercolorthemeafit.sty
+% AFIT Official color theme for Beamer (navy / gold)
+% Drop this file alongside main.tex or in your local texmf tree.
+
+\ProvidesPackage{beamercolorthemeafit}[2025/06/01 AFIT Beamer Color Theme]
+
+\definecolor{afitNavy}{RGB}{0, 48, 135}
+\definecolor{afitGold}{RGB}{207, 184, 124}       % bright gold — use on dark bg only
+\definecolor{afitDarkGold}{RGB}{139, 111, 48}    % dark gold — readable on white
+\definecolor{afitLightGold}{RGB}{230, 215, 170}
+\definecolor{afitSlate}{RGB}{28, 28, 46}
+\definecolor{afitCyan}{RGB}{6, 182, 212}
+\definecolor{afitLightGray}{RGB}{245, 247, 250}
+\definecolor{afitDarkGray}{RGB}{60, 60, 70}
+
+% ── Outer elements ────────────────────────────────────────────────────────────
+\setbeamercolor{headline}{fg=white, bg=afitNavy}
+\setbeamercolor{footline}{fg=afitGold, bg=afitNavy}   % gold on navy = fine
+\setbeamercolor{separation line}{bg=afitDarkGold}
+
+% Navigation bar (Madrid theme) — gold on navy = fine
+\setbeamercolor{section in head/foot}{fg=white, bg=afitNavy}
+\setbeamercolor{subsection in head/foot}{fg=white, bg=afitNavy!80}
+\setbeamercolor{author in head/foot}{fg=afitGold, bg=afitNavy}
+\setbeamercolor{title in head/foot}{fg=white, bg=afitNavy!85}
+\setbeamercolor{date in head/foot}{fg=afitGold, bg=afitNavy}
+\setbeamercolor{page number in head/foot}{fg=afitGold, bg=afitNavy}
+
+% ── Frame title (navy bg — bright gold fine here) ─────────────────────────────
+\setbeamercolor{frametitle}{fg=white, bg=afitNavy}
+\setbeamercolor{frametitle right}{bg=afitNavy!80}
+
+% ── Title page (navy bg — bright gold fine) ───────────────────────────────────
+\setbeamercolor{title}{fg=white, bg=afitNavy}
+\setbeamercolor{subtitle}{fg=afitDarkGold}
+\setbeamercolor{author}{fg=white}
+\setbeamercolor{institute}{fg=afitLightGold}
+\setbeamercolor{date}{fg=afitDarkGold}
+
+% ── Content (white bg — use dark gold for any gold text) ──────────────────────
+\setbeamercolor{background canvas}{bg=white}
+\setbeamercolor{normal text}{fg=black}
+\setbeamercolor{structure}{fg=afitNavy}
+\setbeamercolor{alerted text}{fg=afitDarkGold}
+\setbeamercolor{example text}{fg=afitNavy!70}
+
+% Blocks
+\setbeamercolor{block title}{fg=white, bg=afitNavy}
+\setbeamercolor{block body}{fg=black, bg=afitLightGray}
+\setbeamercolor{block title alerted}{fg=white, bg=afitDarkGold}
+\setbeamercolor{block body alerted}{fg=black, bg=afitLightGold!30}
+\setbeamercolor{block title example}{fg=white, bg=afitNavy!60!teal}
+\setbeamercolor{block body example}{fg=black, bg=teal!5}
+
+% Items — navy bullets on white; subitem uses dark gold
+\setbeamercolor{itemize item}{fg=afitNavy}
+\setbeamercolor{itemize subitem}{fg=afitDarkGold}
+\setbeamercolor{itemize subsubitem}{fg=afitDarkGray}
+\setbeamercolor{enumerate item}{fg=afitNavy}
+\setbeamercolor{enumerate subitem}{fg=afitDarkGold}
+
+% Gold accent rule
+\setbeamercolor{gold rule}{bg=afitDarkGold}

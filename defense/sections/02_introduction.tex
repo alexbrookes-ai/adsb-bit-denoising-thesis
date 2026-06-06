@@ -1,0 +1,213 @@
+% sections/02_introduction.tex
+% ── Introduction & Motivation (~5 slides) ─────────────────────────────────────
+
+\section{Introduction}
+
+\sectionframe{Introduction \& Motivation}{A problem hiding in plain sight}
+
+% ── SLIDE 1: ADS-B and the Bit-Error Problem ─────────────────────────────────
+\begin{frame}{\gls{adsb} and the Bit-Error Problem}
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            \textbf{\gls{adsb}} --- aircraft broadcast position,
+            velocity, and identity over a \textbf{1090 MHz RF channel}
+            using pulse-position modulation\cite{rtca_do260b}.
+            \vspace{0.5em}
+
+            A demodulator converts the analog waveform to bits via hard
+            decisions. \textbf{Channel noise makes some of those decisions
+            wrong} --- flipping a \texttt{1} to a \texttt{0}, or vice versa.
+            \vspace{0.5em}
+
+            The protocol stack makes recovery non-trivial:
+            \begin{itemize}\setlength\itemsep{4pt}
+                \item \textbf{Compact Position Reporting (CPR) encoding}
+                      --- coordinate fields vary in width and meaning
+                      across paired message types
+                \item \textbf{One-way transmission without acknowledgment}
+                      --- a corrupted message silently decodes to a
+                      plausible but wrong value
+            \end{itemize}
+        \column{0.48\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,keepaspectratio]{figures/flight_corruption.pdf}\\
+                {\tiny Latitude decoded from bit-corrupted data}
+            \end{center}
+            \begin{alertblock}{The core difficulty}
+                \small A single flipped bit in the wrong field can
+                \textbf{teleport an aircraft by thousands of km} ---
+                with no external signal that anything went wrong.
+            \end{alertblock}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Spell out ADS-B on first use — glossary handles automatically
+            \item 1090 MHz PPM: analog waveform → hard binary decision at demodulator
+            \item Bit flips are not Gaussian — field-dependent, nonlinear decoded error
+            \item CPR: paired even/odd messages, variable field widths; losing one breaks decoding
+            \item No retransmit: receiver has one shot; silent error is the dangerous case
+            \item Figure is the visceral hook — let it speak, don't over-explain
+            \item Likely Q: ``Why not CPR?'' → backup slide B-A1
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 2: Why IEEE 754? ────────────────────────────────────────────────────
+\begin{frame}{Why IEEE 754? A Tractable Proxy with Real Structure}
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            ADS-B's native CPR encoding is too operationally complex
+            for a first study. This thesis uses \textbf{32-bit IEEE 754
+            floats}\cite{ieee7542019} as a deliberate research proxy ---
+            not because ADS-B uses them, but because they preserve the
+            \textbf{essential structural difficulty}:
+            \vspace{0.4em}
+            \begin{itemize}\setlength\itemsep{5pt}
+                \item \textbf{Three semantically distinct fields} ---
+                      sign, exponent, mantissa --- mirror the
+                      varying-weight fields of a real packet
+                \item \textbf{Self-scaling exponent} produces
+                      non-uniform bit weights, just as a protocol
+                      header does
+                \item \textbf{Field identity is the hard problem} ---
+                      a model that cannot locate a bit within the
+                      encoding cannot correct it reliably
+            \end{itemize}
+        \column{0.45\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth]{figures/ieee754_32bit_format_bit0_msb.pdf}\\[2pt]
+                {\small $(-1)^{S} \times 2^{E-127} \times 1.M$}\\[4pt]
+            \end{center}
+            \begin{alertblock}{Core asymmetry}
+                \small\textbf{Exponent flip} $\Rightarrow$ thousands of km error.\\[3pt]
+                \textbf{Mantissa flip} $\Rightarrow$ small local error.\\[3pt]
+                Fixed-point has no such structure --- every bit
+                carries identical decoded weight.
+            \end{alertblock}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item IEEE 754 is NOT what ADS-B uses — deliberate research proxy
+            \item CPR too complex: paired messages, variable field widths, full stack needed
+            \item Three-field structure = micro model of a real packet header + payload
+            \item Self-scaling exponent: same non-uniform bit weight as protocol fields
+            \item Fixed-point: uniform weight, no structure to exploit — killed as alternative
+            \item Key insight: field identity is the challenge; same as a real receiver
+            \item Likely Q: ``Why not CPR?'' → backup slide B-A1
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 3: The Gap ──────────────────────────────────────────────────────────
+\begin{frame}{An Overlooked Combination of Challenges}
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            Prior work has addressed \textbf{related} problems separately:
+            \vspace{0.3em}
+            \begin{itemize}\setlength\itemsep{5pt}
+                \item \textbf{Channel coding} (Hamming, LDPC, Polar) ---
+                      requires redundancy; degrades at high
+                      BER\cite{noisygradient2016,parity5g2020}
+                \item \textbf{Universal denoisers} (DUDE, Neural DUDE) ---
+                      discrete alphabets only; no continuous geospatial
+                      output\cite{weissman2005universal,moon2016neural}
+                \item \textbf{Trajectory smoothers} (Kalman, RTS) ---
+                      operate post-decode; field identity already
+                      lost\cite{kalman1960new,rauch1965maximum}
+                \item \textbf{Deep denoisers} (DnCNN, DeepRx) ---
+                      image and radio-frequency domains; not field-asymmetric
+                      floats\cite{dncnn2017,deeprx2021}
+            \end{itemize}
+        \column{0.48\textwidth}
+            \begin{alertblock}{The overlooked combination}
+                No prior work addresses the joint problem of:
+                \begin{enumerate}
+                    \item Bit-level corruption
+                    \item IEEE 754 field-asymmetric encoding
+                    \item Continuous-valued geospatial recovery
+                \end{enumerate}
+            \end{alertblock}
+            \vspace{0.5em}
+            \begin{block}{Why a DNN?}
+                Learn which bit positions and trajectory patterns
+                are informative --- no hand-designed correction rule
+                required.
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Each prior domain handles one piece — nobody combines all three
+            \item Channel coding: needs redundancy baked in; collapses at high BER
+            \item Universal denoisers: finite discrete alphabet; no continuous geo recovery target
+            \item Deep denoisers: image/RF domain; non-uniform float fields not modelled
+            \item Kalman/RTS: post-decode — exponent identity is gone, can't undo the flip
+            \item DNN motivation: learns field structure implicitly from data, no hand-engineering
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 4: Scope and Framing ────────────────────────────────────────────────
+\begin{frame}{Scope: Exploration, Not a Complete Solution}
+    \begin{block}{Central Research Question}
+        Can bit-level access recover latitude structure that is
+        \textbf{structurally lost} once corrupted bits are decoded to floats?
+    \end{block}
+    \vspace{0.4em}
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \textbf{What this thesis does:}
+            \begin{itemize}\setlength\itemsep{3pt}
+                \item \textbf{Defines} the problem --- bit-level corruption
+                      $\times$ IEEE 754 asymmetry $\times$ trajectory recovery
+                \item \textbf{Maps the design space} via a staged ablation
+                      campaign
+                \item \textbf{Identifies the mechanism} linking representation
+                      choice to recovery performance
+            \end{itemize}
+        \column{0.50\textwidth}
+            \textbf{What this thesis does not do:}
+            \begin{itemize}\setlength\itemsep{3pt}
+                \item Produce an operational system
+                \item Address longitude, altitude, or velocity
+                \item Model real RF channel conditions or FEC residuals
+                \item Claim a solved problem
+            \end{itemize}
+            \begin{alertblock}{\small Framing}
+                \small Proof-of-concept exploration. The contribution
+                is the \textbf{problem definition}, the \textbf{design-space
+                map}, and the \textbf{mechanism} --- not a final model.
+            \end{alertblock}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Central Q: does bit-level access recover what decoding destroys?
+            \item Does: defines, maps, identifies mechanism
+            \item Does NOT: operational, multi-channel, real RF, solved
+            \item Say this before the committee asks — frames expectations correctly
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 5: Contributions ───────────────────────────────────────────────────
+\begin{frame}{Contributions}
+    \begin{enumerate}\setlength\itemsep{8pt}
+        \item \textbf{Problem definition} --- first formulation of bit-level
+              denoising for field-asymmetric IEEE 754 geospatial data
+        \item \textbf{Bit-level CAE framework} --- CNN autoencoder evaluated
+              across a full staged ablation series
+        \item \textbf{Representational baseline comparison} --- float-domain
+              methods cannot access structure preserved at the bit level
+        \item \textbf{Cold-to-hot recurrent inference} --- the only ordering
+              strategy that improves RMSE at every BER level
+    \end{enumerate}
+    \note{
+        \begin{itemize}
+            \item Read these deliberately — this is what the committee is evaluating
+            \item \#1 Novel problem formulation
+            \item \#2 CAE + full ablation series
+            \item \#3 Baseline proves the structural representational limit
+            \item \#4 Mechanism explains both wins and the high-BER crossover
+            \item \#5 Cold-to-hot — only strategy that helps at every BER
+        \end{itemize}
+    }
+\end{frame}

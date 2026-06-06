@@ -1,0 +1,957 @@
+% sections/09_backup.tex
+% ── Backup Slides ─────────────────────────────────────────────────────────────
+
+\begin{frame}[plain,label=backupstart]
+    \begin{center}
+        {\color{afitNavy}\large\bfseries Backup Slides}
+    \end{center}
+    \begin{tikzpicture}[remember picture, overlay]
+        \node[anchor=south east, inner sep=8pt]
+            at (current page.south east) {%
+            \hyperlink{outline}{%
+                \footnotesize\color{gray}$\uparrow$ Outline}%
+        };
+    \end{tikzpicture}
+\end{frame}
+
+% ── Backup Index ──────────────────────────────────────────────────────────────
+\begin{frame}{Backup Slides: Index}
+    \small
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \textbf{A — Scope \& Validity}
+            \begin{itemize}\setlength\itemsep{1pt}
+                \item[\footnotesize B-A1] \hyperlink{bA1}{Why IEEE 754? (Not CPR)}
+                \item[\footnotesize B-A2] \hyperlink{bA2}{Why Latitude Only?}
+                \item[\footnotesize B-A3] \hyperlink{bA3}{Why Synthetic Noise?}
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{B — Baseline Fairness}
+            \begin{itemize}\setlength\itemsep{1pt}
+                \item[\footnotesize B-B1] \hyperlink{bB1}{Is the RF Comparison Fair?}
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{C — Architecture Choices}
+            \begin{itemize}\setlength\itemsep{1pt}
+                \item[\footnotesize B-C1] \hyperlink{bC1}{Why CAE and Not VAE?}
+                \item[\footnotesize B-C2] \hyperlink{bC2}{Why Center-Frame? Why 257 Steps?}
+                \item[\footnotesize B-C3] \hyperlink{bC3}{Base Model Provenance (CSCE 823)}
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{D — Loss Function}
+            \begin{itemize}\setlength\itemsep{1pt}
+                \item[\footnotesize B-D0]  \hyperlink{bD0}{Loss Ablation: All Candidates (results)}
+                \item[\footnotesize B-D0b] \hyperlink{bD0b}{Loss Functions: Definitions \& Reasoning}
+                \item[\footnotesize B-D1]  \hyperlink{bD1}{Field-Weighted BCE: How Weights Were Set}
+                \item[\footnotesize B-D1b] \hyperlink{bD1b}{Reference: Common Functions}
+                \item[\footnotesize B-D2]  \hyperlink{bD2}{Bit Entropy Heatmap}
+            \end{itemize}
+        \column{0.50\textwidth}
+            \textbf{E — Ablation Validity}
+            \begin{itemize}\setlength\itemsep{1pt}
+                \item[\footnotesize B-E1] \hyperlink{bE1}{Full Ablation Results: All Stages}
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{F — GCN}
+            \begin{itemize}\setlength\itemsep{1pt}
+                \item[\footnotesize B-F1] \hyperlink{bF1}{GCN Pre-Filter: Architecture \& Why It Did Not Help}
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{G — Inference}
+            \begin{itemize}\setlength\itemsep{1pt}
+                \item[\footnotesize B-G1] \hyperlink{bG1}{Cold-to-Hot: Algorithm Detail}
+                \item[\footnotesize B-G2] \hyperlink{bG2}{Recurrent Inference: Statistical Scope}
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{H — High-BER Failure}
+            \begin{itemize}\setlength\itemsep{1pt}
+                \item[\footnotesize B-H1] \hyperlink{bH1}{Failure Mechanism \& Targetable Interventions}
+                \item[\footnotesize B-H2] \hyperlink{bH2}{Per-Track RMSE Distribution at High BER}
+            \end{itemize}
+            \vspace{0.4em}
+            \textbf{I — Figures}
+            \begin{itemize}\setlength\itemsep{1pt}
+                \item[\footnotesize B-I1] \hyperlink{bI1}{Flight Corruption: Full Panel View}
+                \item[\footnotesize B-I2] \hyperlink{bI2}{Decoder Families: Architecture Overview}
+                \item[\footnotesize B-I3] \hyperlink{bI3}{GCN+CNN Architecture: Full Data Flow}
+                \item[\footnotesize B-I4] \hyperlink{bI4}{Dataset: Geographic Distribution}
+            \end{itemize}
+    \end{columns}
+\end{frame}
+
+% ════════════════════════════════════════════════════════════════════════════
+%  GROUP A: SCOPE AND VALIDITY
+% ════════════════════════════════════════════════════════════════════════════
+
+\subsection{Why IEEE 754? (ADS-B Uses Compact Position Reporting)}
+
+% ── B-A1: Why IEEE 754 and not CPR? ──────────────────────────────────────────
+\begin{frame}[label=bA1]{Why IEEE 754? (ADS-B Uses Compact Position Reporting)}
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            ADS-B encodes latitude using \textbf{Compact Position Reporting
+            (CPR)}\cite{rtca_do260b} --- a proprietary fixed-point format that
+            packs latitude into 17 bits with non-uniform decoding.
+            \vspace{0.4em}
+            IEEE 754 was chosen deliberately over CPR and over the natural
+            alternative of a scaled fixed-point channel format
+            (e.g.\ $180/2^{32}$ per LSB):
+            \begin{itemize}
+                \item \textbf{Fixed-point / CPR}: uniform bit weight across
+                      positions --- every bit flip shifts the decoded value
+                      by the same amount. The model has no structural gradient
+                      to exploit.
+                \item \textbf{IEEE 754}: self-scaling exponent field means
+                      bit positions carry wildly different decoded consequences.
+                      The model can learn to prioritize field-aligned patterns.
+            \end{itemize}
+        \column{0.48\textwidth}
+            \begin{block}{The representational bet}
+                \small The asymmetry that makes corruption \emph{dangerous}
+                is what makes the representation \emph{informative} ---
+                a model can learn field-appropriate corrections impossible
+                in uniform fixed-point space.
+            \end{block}
+            \vspace{0.4em}
+            \begin{exampleblock}{Scope implication}
+                \small CPR and other operational formats are a natural
+                extension once the representational hypothesis is validated.
+            \end{exampleblock}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item CPR = 17-bit fixed-point, uniform bit weight — no exploitable field structure
+            \item IEEE 754 chosen to TEST the representational hypothesis
+            \item Fixed-point: every flip = same decoded shift → model has nothing to learn
+            \item CPR extension is future work once hypothesis is validated
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-A2: Why Latitude Only? ─────────────────────────────────────────────────
+\begin{frame}[label=bA2]{Why Latitude Only?}
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            \textbf{Tractability of a first study:}
+            \begin{itemize}\setlength\itemsep{2pt}
+                \item Single continuous channel --- clean input/output
+                      structure and unambiguous RMSE metric
+                \item Longitude, altitude, and velocity add cross-channel
+                      correlation and geometric constraints ---
+                      a separate research problem
+                \item 8 ablation stages $\times$ 4 BER $\times$ 5 seeds;
+                      adding channels multiplies this combinatorially
+            \end{itemize}
+            \vspace{0.3em}
+            \begin{block}{Scope choice, not limitation}
+                \small The representational hypothesis generalizes to any
+                IEEE 754-encoded channel. Latitude is the proof-of-concept vehicle.
+            \end{block}
+        \column{0.45\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,height=0.33\textheight,keepaspectratio]{figures/lat_histogram.pdf}\\
+                {\tiny $N = 10{,}160{,}700$, mean $36.5^\circ$, std $18.1^\circ$}
+            \end{center}
+            \begin{center}
+                \includegraphics[width=\linewidth,height=0.33\textheight,keepaspectratio]{figures/lat_histogram_globe.pdf}\\
+                {\tiny Density by latitude band}
+            \end{center}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Scope choice, not limitation — hypothesis generalizes to any IEEE 754 channel
+            \item Adding channels: cross-channel correlation + geometric constraints = separate problem
+            \item 8 stages × 4 BER × 5 seeds already; multivariate multiplies combinatorially
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-A3: Why Synthetic Noise? ───────────────────────────────────────────────
+\begin{frame}[label=bA3]{Why Synthetic Noise? (Not Real ADS-B Interference)}
+    \small
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            \textbf{Controlled exploration requires controlled corruption:}
+            \begin{itemize}\setlength\itemsep{2pt}
+                \item Real ADS-B interference includes packet-level structure,
+                      forward error correction (FEC) residuals, multipath,
+                      and jamming --- each with unknown statistics
+                \item Real interference conflates the noise model with the
+                      denoising model, making it impossible to isolate
+                      what the architecture is learning
+                \item Synthetic corruption provides exact ground truth for
+                      every bit flip and enables a systematic BER sweep
+            \end{itemize}
+            \vspace{0.3em}
+            \textbf{Three noise types mitigate over-fit to one distribution:}
+            \begin{itemize}\setlength\itemsep{2pt}
+                \item \textit{Constant}: spatially uniform flips
+                \item \textit{Laplacian}: burst-like concentrated flips
+                \item \textit{50/50 mixture}: intermediate regime
+            \end{itemize}
+        \column{0.45\textwidth}
+            \begin{alertblock}{Acknowledged limitation}
+                \small Not validated against real ADS-B channel measurements.
+                BER levels (10--40\%) are deliberately severe to stress-test
+                representational capacity.
+            \end{alertblock}
+            \vspace{0.4em}
+            \begin{block}{Future direction}
+                \small Replace synthetic corruption with empirically
+                characterized profiles from recorded jamming or
+                multipath environments.
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Real interference conflates noise model with denoising model — can't isolate what architecture learns
+            \item Synthetic = exact ground truth for every flip + systematic BER sweep
+            \item 3 noise types prevent overfitting to one distribution
+            \item Acknowledged limitation: not validated against real channel; empirical profiles are future work
+        \end{itemize}
+    }
+\end{frame}
+
+% ════════════════════════════════════════════════════════════════════════════
+%  GROUP B: BASELINE FAIRNESS
+% ════════════════════════════════════════════════════════════════════════════
+
+\subsection{Is the RF Comparison Fair?}
+
+% ── B-B1: Is the RF Comparison Fair? ─────────────────────────────────────────
+\begin{frame}[label=bB1]{Is the RF Comparison Fair?}
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            \textbf{What the RF and CAE share:}
+            \begin{itemize}
+                \item Identical 257-observation temporal context window
+                \item Same corrupted input files
+                \item Same held-out evaluation set (100 files per BER)
+                \item Same RMSE metric computed after decoding to latitude
+            \end{itemize}
+            \vspace{0.3em}
+            \textbf{The only systematic difference is the input representation:}
+            \begin{itemize}
+                \item \textbf{RF}: receives 257 decoded corrupted floats;
+                      no bit-level information
+                \item \textbf{CAE}: receives $257 \times 32$ raw bits;
+                      field structure preserved
+            \end{itemize}
+            \vspace{0.3em}
+            This difference is \textbf{the independent variable under test} ---
+            not a confound. The comparison is designed to isolate the effect
+            of representation.
+        \column{0.45\textwidth}
+            \begin{alertblock}{Could a stronger float-domain model close the gap?}
+                \small Possibly at low BER. At high BER the failure is
+                \emph{structural}: decoding destroys the field-identity
+                information. No float-domain model can recover it.
+            \end{alertblock}
+            \vspace{0.3em}
+            \begin{block}{Open question}
+                \small A deep float-domain model (LSTM, Transformer) might
+                compress the low-BER gap. This thesis establishes the
+                representational ceiling.
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Same window, same files, same metric — only input representation differs
+            \item Representation difference IS the independent variable under test
+            \item LSTM/Transformer might narrow low-BER gap; at high BER the limit is structural
+            \item This thesis establishes the representational ceiling, not the architectural ceiling
+        \end{itemize}
+    }
+\end{frame}
+
+% ════════════════════════════════════════════════════════════════════════════
+%  GROUP C: ARCHITECTURE CHOICES
+% ════════════════════════════════════════════════════════════════════════════
+
+\subsection{Why a Deterministic CAE and Not a VAE?}
+
+% ── B-C1: Why CAE and not VAE? ───────────────────────────────────────────────
+\begin{frame}[label=bC1]{Why a Deterministic CAE and Not a VAE?}
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            The original design used a \textbf{Variational Autoencoder (VAE)}
+            with a KL divergence regularization term:
+            \[
+                \mathcal{L}_{\text{VAE}} = \mathcal{L}_{\text{recon}}
+                + \beta \cdot D_{\text{KL}}(q(z|x)\,\|\,\mathcal{N}(0,I))
+            \]
+            Early ablation experiments (exp0, exp3, exp5) showed that
+            \textbf{$\beta > 0$ consistently degraded RMSE} relative to
+            $\beta = 0$ (the deterministic CAE limit):
+            \begin{itemize}
+                \item KL regularization encourages a smooth, generalizable
+                      latent space --- useful for generation
+                \item For \emph{exact bit reconstruction}, diversity is
+                      harmful: the model needs to commit to a specific
+                      bit pattern, not sample from a distribution
+                \item Setting $\beta = 0$ recovers a standard deterministic
+                      autoencoder and consistently outperformed all $\beta > 0$
+                      variants in downstream RMSE
+            \end{itemize}
+        \column{0.45\textwidth}
+            \begin{block}{Design principle}
+                \small Generative diversity and denoising precision compete.
+                For exact bit reconstruction the CAE bottleneck is the
+                right inductive bias.
+            \end{block}
+            \vspace{0.5em}
+            \begin{exampleblock}{Naming note}
+                \small Described as ``CAE'' throughout because no stochastic
+                latent is used. VAE framing motivated the family but was
+                abandoned empirically.
+            \end{exampleblock}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item VAE tried in exp0/3/5 — beta>0 consistently degraded RMSE
+            \item KL encourages generative diversity; exact bit reconstruction needs commitment
+            \item beta=0 = deterministic AE; outperformed all VAE variants
+            \item Named CAE throughout to reflect that no stochastic latent is used
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-C2: Why Center-Frame? Why This Window Size? ────────────────────────────
+\begin{frame}[label=bC2]{Why Center-Frame Prediction? Why 257 Steps?}
+    \small
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            \textbf{Center-frame prediction:}
+            \begin{itemize}\setlength\itemsep{2pt}
+                \item Concentrates capacity on one target given maximal context
+                \item Symmetric window avoids past/future bias
+                \item Simple evaluation: one prediction, one RMSE
+                \item Multi-point reconstruction multiplies output
+                      dimensionality by window length --- natural extension
+            \end{itemize}
+            \vspace{0.3em}
+            \textbf{Window size = 257 (128 each side):}
+            \begin{itemize}\setlength\itemsep{2pt}
+                \item At 2 Hz, 128 steps = 64 s of context per side
+                \item Spans typical maneuver timescales without crossing
+                      independent flight segments
+                \item Odd length ensures exact center index
+            \end{itemize}
+        \column{0.48\textwidth}
+            \begin{block}{Sensitivity not tested}
+                \small Window size was fixed at 257 throughout. Whether
+                shorter or longer context helps --- especially at high BER
+                --- remains open.
+            \end{block}
+            \vspace{0.3em}
+            \begin{alertblock}{Implicit assumption}
+                \small Trajectory smoothness holds over the 64-second horizon.
+                Longer windows at high BER may introduce more corrupted
+                observations than useful context.
+            \end{alertblock}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Center-frame: maximal context, symmetric, one prediction = one RMSE
+            \item 257 = 128 each side = 64 seconds at 2 Hz; spans typical maneuver timescales
+            \item Window sensitivity not swept — direct future work item
+            \item High BER caveat: longer window may add more noise than useful context
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-C3: Base Model Provenance ──────────────────────────────────────────────
+\begin{frame}[label=bC3]{Base Model Provenance: CSCE 823}
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            The initial CNN encoder architecture and kernel configuration
+            were not derived from a literature search --- they were
+            developed through \textbf{hand tuning} as part of a course
+            project for \textbf{CSCE 823: Advanced Machine Learning}
+            (Summer 2024, AFIT).
+            \vspace{0.5em}
+            Key hand-tuned choices carried into this thesis:
+            \begin{itemize}\setlength\itemsep{3pt}
+                \item Temporal kernel $k_t = 9$, bit-axis kernel $k_b = 3$
+                \item 2D convolution over the $(T \times \text{bit})$ grid
+                \item Center-focused pooling strategy
+                \item Residual connections between blocks
+            \end{itemize}
+        \column{0.45\textwidth}
+            \begin{block}{Role in the thesis}
+                \small The CSCE 823 model served as the starting point
+                for the ablation campaign. The thesis systematically
+                varied depth, width, encoder type, decoder, and inference
+                strategy \emph{on top of} this hand-tuned foundation ---
+                treating the base configuration as a reasonable prior
+                rather than an optimized baseline.
+            \end{block}
+            \vspace{0.4em}
+            \begin{alertblock}{Implication}
+                \small The base kernel and pooling choices were not swept.
+                A future study could include these as additional ablation
+                factors.
+            \end{alertblock}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Base architecture hand-tuned in CSCE 823 (Summer 2024)
+            \item Kernels, 2D conv structure, pooling not swept in this thesis
+            \item Treated as reasonable prior; ablation varied depth/width/type/decoder/inference on top
+            \item Base kernel sweep = direct future work
+        \end{itemize}
+    }
+\end{frame}
+
+% ════════════════════════════════════════════════════════════════════════════
+%  GROUP D: LOSS FUNCTION
+% ════════════════════════════════════════════════════════════════════════════
+
+\subsection{Loss Function Ablation: All Candidates}
+
+% ── B-D0: Loss Ablation Results ──────────────────────────────────────────────
+\begin{frame}[label=bD0]{Loss Function Ablation: All Candidates}
+    \small
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            Seven loss functions were evaluated at Stage 1, all compared
+            on downstream trimmed mean RMSE (not raw loss values):
+            \vspace{0.4em}
+            \renewcommand{\arraystretch}{1.2}
+            \begin{tabular}{lcc}
+                \toprule
+                \textbf{Loss} & \textbf{Mean RMSE} & \textbf{Std} \\
+                \midrule
+                \textbf{Field-weighted BCE}      & \textbf{4.89\textdegree} & 0.52\textdegree \\
+                Field-weighted BCE + valid-float & 4.92\textdegree          & 0.58\textdegree \\
+                Standard BCE                     & 6.34\textdegree          & 1.12\textdegree \\
+                RMSE loss                        & 6.49\textdegree          & 1.06\textdegree \\
+                BCE + soft-value auxiliary       & 7.73\textdegree          & 1.02\textdegree \\
+                \bottomrule
+            \end{tabular}
+        \column{0.45\textwidth}
+            \begin{block}{Key finding}
+                \small Field-aware losses outperformed generic losses by
+                $\approx$1.45\textdegree\ --- a meaningful margin driven
+                by better gradient alignment with the IEEE 754 field
+                structure.
+            \end{block}
+            \vspace{0.4em}
+            \begin{alertblock}{Selection rationale}
+                \small Field-weighted BCE selected over the valid-float
+                variant: better mean across all five seeds and lower
+                standard deviation, making it the more reliable
+                carry-forward choice.
+            \end{alertblock}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Field-aware beats generic by 1.45° — gradient alignment with field structure matters
+            \item Valid-float variant had better single run but higher seed variance
+            \item Selected on mean + variance across 5 seeds, not best single run
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-D0b: Loss Functions Explained ──────────────────────────────────────────
+\begin{frame}[label=bD0b]{Loss Functions Tested: Definitions and Reasoning}
+    \small
+    \renewcommand{\arraystretch}{1.25}
+    \begin{tabularx}{\textwidth}{@{}p{0.28\linewidth}p{0.30\linewidth}p{0.34\linewidth}@{}}
+        \toprule
+        \textbf{Loss} & \textbf{What it does} & \textbf{Reasoning} \\
+        \midrule
+        \textbf{Standard BCE} &
+            Per-bit cross-entropy, equal weight across all 32 positions &
+            Natural baseline for Bernoulli outputs; field-blind \\
+        \textbf{RMSE loss} &
+            Squared error between predicted probability and binary target &
+            Different gradient regime near saturation; still field-blind \\
+        \textbf{BCE + soft-value} &
+            BCE plus a Huber penalty on the \emph{soft-decoded float} of
+            predicted vs.\ clean bits ($\lambda{=}0.1$) &
+            Penalizes float-space error directly; differentiable IEEE 754
+            decode used to propagate gradient through bit probabilities \\
+        \textbf{Field-weighted BCE} &
+            BCE with per-bit weights $w{=}6/3/1$ for sign/exponent/mantissa &
+            Aligns gradient priority with decoded consequence; sign and
+            exponent errors dominate RMSE \\
+        \textbf{F-w BCE + valid-float} &
+            Field-weighted BCE plus penalty on probability mass assigned
+            to NaN and $\pm\infty$ encodings ($\lambda{=}0.02$) &
+            Structurally forbids impossible outputs; latitude cannot be
+            NaN or infinity by definition \\
+        \bottomrule
+    \end{tabularx}
+    \note{
+        \begin{itemize}
+            \item Standard BCE: field-blind; natural baseline for per-bit Bernoulli prediction
+            \item RMSE loss: quadratic penalty in probability space; different gradient scaling, still no field awareness
+            \item BCE + soft-value: only loss that penalizes float-space error directly; differentiable IEEE 754 decode propagates gradient through probabilities; underperformed — float-space signal too noisy at high BER
+            \item Field-weighted BCE: insight that decoded consequence $\neq$ bit position; 6/3/1 expresses priority ordering, not calibrated tradeoff
+            \item Valid-float penalty: forbids NaN/inf probability mass; good structural motivation but added variance across seeds; BCE without it selected for reliability
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-D1: How Were the Field Weights Set? ────────────────────────────────────
+\begin{frame}[label=bD1]{Field-Weighted BCE: How Were the Weights Chosen?}
+    \small
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            The field-weighted BCE assigns:
+            \[
+                w_j = \begin{cases}
+                    6 & j = \text{sign bit} \\
+                    3 & j \in \text{exponent (8 bits)} \\
+                    1 & j \in \text{mantissa (23 bits)}
+                \end{cases}
+            \]
+            \textbf{Weights were not tuned by cross-validation.}
+            Set to produce a clear gradient priority ordering:
+            \begin{itemize}\setlength\itemsep{2pt}
+                \item Sign flip $\Rightarrow$ negates entire decoded value
+                \item Exponent flip $\Rightarrow$ shifts magnitude by powers of two
+                \item Mantissa flip $\Rightarrow$ bounded fractional perturbation
+            \end{itemize}
+            Ratios (6:3:1) express a strong priority order, not a
+            precisely calibrated tradeoff.
+        \column{0.45\textwidth}
+            \begin{alertblock}{Not tuned}
+                \small Fixed before training and held constant throughout.
+                Sweeping weights --- especially increasing exponent weight
+                at high BER --- is a direct future work candidate.
+            \end{alertblock}
+            \vspace{0.4em}
+            \begin{block}{Why it worked anyway}
+                \small The structural insight mattered more than the exact
+                ratio: field-weighted BCE beat standard BCE by 1.45\textdegree.
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Weights not cross-validated — set to express priority ordering
+            \item 6/3/1 = sign/exponent/mantissa decoded consequence order
+            \item Structural insight > exact ratio; still beat standard BCE by 1.45°
+            \item Sweeping weights (especially exponent at high BER) = direct future work
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-D1b: Common Functions Reference ───────────────────────────────────────
+\begin{frame}[label=bD1b]{Reference: Common Functions Used in This Defense}
+    \small
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+
+            \textbf{Binary Cross-Entropy (BCE)}
+            \[
+                \mathcal{L}_{\text{BCE}} = -\frac{1}{N}\sum_{j=1}^{N}
+                \Bigl[b_j \log p_j + (1-b_j)\log(1-p_j)\Bigr]
+            \]
+            {\footnotesize Penalizes log-probability assigned to the wrong binary outcome.
+            Minimized when $p_j = b_j$ for all $j$.}
+
+            \vspace{0.6em}
+            \textbf{Field-Weighted BCE}
+            \[
+                \mathcal{L}_{\text{w-BCE}} =
+                -\frac{1}{\sum_j w_j}\sum_{j=1}^{N}
+                w_j\bigl[b_j \log p_j + (1-b_j)\log(1-p_j)\bigr]
+            \]
+            {\footnotesize Same as BCE but sign/exponent bits penalized more heavily,
+            reflecting their larger decoded consequence.}
+
+            \vspace{0.6em}
+            \textbf{Brier Score}
+            \[
+                \mathcal{L}_{\text{Brier}} = \frac{1}{N}\sum_{j=1}^{N}(p_j - b_j)^2
+            \]
+            {\footnotesize Proper scoring rule that penalizes probability magnitude error,
+            not just direction. Encourages calibration near the decision boundary.}
+
+        \column{0.50\textwidth}
+
+            \textbf{Huber Loss}
+            \[
+                \mathcal{L}_{\delta}(d) =
+                \begin{cases}
+                    \tfrac{1}{2}d^2 & |d| \leq \delta \\
+                    \delta\!\left(|d| - \tfrac{1}{2}\delta\right) & |d| > \delta
+                \end{cases}
+            \]
+            {\footnotesize Quadratic near zero, linear for large errors.
+            Robust to the large-magnitude float errors caused by exponent-bit flips.}
+
+            \vspace{0.6em}
+            \textbf{Shannon Entropy}
+            \[
+                H(p) = -p\log_2 p - (1-p)\log_2(1-p)
+            \]
+            {\footnotesize Measures variability of a binary signal.
+            $H=0$: bit frozen at a constant value.
+            $H=1$: bit alternates unpredictably with equal frequency.}
+
+            \vspace{0.6em}
+            \textbf{RMSE}
+            \[
+                \text{RMSE} = \sqrt{\frac{1}{T}\sum_{t=1}^{T}(\hat{y}_t - y_t)^2}
+            \]
+            {\footnotesize Primary evaluation metric throughout.
+            Computed in decoded float space (degrees latitude) after hard-thresholding
+            predicted bit probabilities at 0.5.}
+
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item BCE: log-probability penalty; well-behaved gradients away from saturation
+            \item Field-weighted BCE: same formula, non-uniform $w_j$; 6/3/1 = sign/exp/mant
+            \item Brier score: proper scoring rule; penalizes magnitude of probability error, not just rank order; used as regularizer in w-BCE+B variant
+            \item Huber: quadratic for small $d$, linear for large; $\delta$ controls transition; used in soft-value auxiliary to handle exponent-flip magnitude outliers
+            \item Shannon entropy: $H=0$ frozen, $H=1$ maximally variable; applied per-bit across IEEE 754 fields to identify which positions carry flight information
+            \item RMSE: all results reported here; computed post-decode in latitude degrees; trimmed mean removes 5 highest-error files per BER level
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-D2: Bit Entropy Heatmap ────────────────────────────────────────────────
+\begin{frame}[label=bD2]{Bit Entropy Heatmap: Why Certain Bits Matter More}
+    \begin{center}
+        \includegraphics[width=0.88\linewidth,keepaspectratio]{figures/bit_entropy_heatmap_real.pdf}\\[4pt]
+    \end{center}
+    \small
+    Per-bit Shannon entropy of IEEE 754 latitude representations computed
+    from real flight trajectories, binned by total latitude excursion
+    $\Delta\text{lat}$. Dark blue = frozen ($H=0$); amber = maximally
+    variable ($H=1$). Three structural regions: upper exponent bits active
+    across all windows; mid-mantissa entropy rises with excursion magnitude;
+    LSBs frozen throughout. This structure motivates the field-weighted loss:
+    the bits that vary most are concentrated in a field-aligned region the
+    model can learn to target.
+\end{frame}
+
+% ════════════════════════════════════════════════════════════════════════════
+%  GROUP E: ABLATION VALIDITY
+% ════════════════════════════════════════════════════════════════════════════
+
+\subsection{Full Ablation Results: All Stages}
+
+% ── B-E1: Full Ablation Results Table ────────────────────────────────────────
+\begin{frame}[label=bE1]{Full Ablation Results: All Stages}
+    \small
+    \renewcommand{\arraystretch}{1.15}
+    \begin{tabular}{clll}
+        \toprule
+        \textbf{Stage} & \textbf{Factor} & \textbf{Best config} & \textbf{Agg.\ RMSE} \\
+        \midrule
+        B & Baselines      & Random Forest                        & 14.39\textdegree\ (trimmed) \\
+        1 & Loss           & Field-weighted BCE                   & 4.89\textdegree \\
+        2 & Encoder depth  & 5 blocks, strides $[2,2,2,2,1]$     & 5.41\textdegree \\
+        3 & Encoder type   & CNN-only                             & 5.23\textdegree \\
+        4 & Latent/decoder & MLP, $z{=}256$                       & 6.67\textdegree \\
+        5 & Encoder width  & $\times2.0$, $[32,64,128,256,256]$  & 6.56\textdegree \\
+        6 & Decoder (wide) & MLP (re-confirmed)                   & 6.49\textdegree \\
+        7 & Inference      & Cold-to-hot recurrent                & win rate 15/20 \\
+        \midrule
+        \multicolumn{4}{l}{\textit{Final model vs.\ RF (held-out set, mean RMSE)}} \\
+        & 10\% BER & CAE \textbf{5.81\textdegree}\ vs.\ RF 8.94\textdegree & $-$35\% \\
+        & 20\% BER & CAE \textbf{10.77\textdegree}\ vs.\ RF 12.90\textdegree & $-$17\% \\
+        & 30\% BER & CAE 13.08\textdegree\ vs.\ RF \textbf{11.92\textdegree} & $+$10\% \\
+        & 40\% BER & CAE 19.70\textdegree\ vs.\ RF \textbf{11.36\textdegree} & $+$74\% \\
+        \bottomrule
+    \end{tabular}
+    \vspace{0.3em}
+    {\tiny Note: aggregate RMSE values are not comparable across stages ---
+    each stage uses a different evaluation file set. Cross-stage values
+    serve only to track within-stage selection rationale.}
+\end{frame}
+
+% ════════════════════════════════════════════════════════════════════════════
+%  GROUP F: GCN
+% ════════════════════════════════════════════════════════════════════════════
+
+\subsection{GCN Pre-Filter: Architecture and Why It Did Not Help}
+
+% ── B-F1: GCN Architecture and Why It Failed ─────────────────────────────────
+\begin{frame}[label=bF1]{GCN Pre-Filter: Architecture and Why It Did Not Help}
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \textbf{GCN design:} each 32-bit observation is a graph node;
+            edges encode temporal neighborhood structure.
+            Message passing updates each node by aggregating neighbors:
+            \[
+                \mathbf{h}_t^{\text{out}} = \mathbf{h}_t + \alpha \cdot
+                \sigma\!\left(\sum_{t'\in\mathcal{N}(t)} \mathbf{W}\mathbf{h}_{t'}\right)
+            \]
+            Gated residual ($\alpha$ initialized 0.10) keeps the filter
+            near identity at the start of training.
+            \vspace{0.3em}
+            \textbf{Two topology variants tested:}
+            \begin{itemize}
+                \item \textit{Chain}: immediate neighbors $\pm1$
+                \item \textit{Chain dilated}: offsets $\pm1,\pm2,\pm4,\pm8$
+            \end{itemize}
+            Results: CNN-only 5.23\textdegree, dilated GCN+CNN 5.86\textdegree,
+            chain GCN+CNN 6.27\textdegree.
+        \column{0.50\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,height=0.28\textheight,keepaspectratio]{figures/gcn_chain_topology.pdf}\\
+                {\tiny Chain topology}\\[4pt]
+                \includegraphics[width=\linewidth,height=0.28\textheight,keepaspectratio]{figures/gcn_chain_dilated.pdf}\\
+                {\tiny Dilated topology ($[1,2,4,8]$)}
+            \end{center}
+    \end{columns}
+    \vspace{0.2em}
+    \begin{block}{Why it didn't help}
+        \small The 5-block CNN's stacked temporal receptive field already captures the
+        neighborhood context the GCN was designed to pre-supply. Adding a GCN
+        stage adds parameters without providing new structural information.
+    \end{block}
+    \note{
+        \begin{itemize}
+            \item GCN: each obs = graph node, 32-bit feature vector; temporal edges
+            \item Gated residual init near identity to avoid disrupting early training
+            \item Both topologies lost to CNN-only (5.23° vs 5.86° / 6.27°)
+            \item 5-block CNN receptive field already spans the neighborhood GCN intended to pre-supply
+        \end{itemize}
+    }
+\end{frame}
+
+% ════════════════════════════════════════════════════════════════════════════
+%  GROUP G: RECURRENT INFERENCE
+% ════════════════════════════════════════════════════════════════════════════
+
+\subsection{Cold-to-Hot Inference: Algorithm Detail}
+
+% ── B-G1: Cold-to-Hot Algorithm Detail ───────────────────────────────────────
+\begin{frame}[label=bG1]{Cold-to-Hot Inference: Algorithm Detail}
+    \small
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \textbf{1. Compute heat scores} (single forward pass):\\[2pt]
+            \[
+                \text{heat}_t = \frac{1}{32}\sum_{j=1}^{32} |p_{tj} - x_{tj}|
+            \]
+            High heat $\Rightarrow$ model suspects corruption.
+            Low heat $\Rightarrow$ model is confident the observation is clean.
+            \vspace{0.5em}
+            \textbf{2. Sort ascending} (coldest first).
+            \vspace{0.5em}
+            \textbf{3. Recurrent update:}\\[2pt]
+            Visit in cold-to-hot order. Each prediction is written
+            back in-place before the next window is evaluated ---
+            subsequent windows draw on already-corrected neighbors.
+            \vspace{0.4em}
+            \begin{block}{Intuition}
+                Anchor reliable observations first; corrupted regions
+                then receive cleaner context rather than propagating
+                errors into one another.
+            \end{block}
+        \column{0.50\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,height=0.72\textheight,keepaspectratio]{figures/recurrent_inference_strategies.pdf}\\
+                {\tiny Four inference strategies compared}
+            \end{center}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Heat score = mean absolute deviation between predicted and input bits per obs
+            \item Sort ascending → visit lowest-heat (most confident) first
+            \item Each corrected prediction written back in-place; next window sees updated context
+            \item Intuition: anchor clean first, then use clean context for hard regions
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-G2: Recurrent Inference Statistical Limitations ────────────────────────
+\begin{frame}[label=bG2]{Recurrent Inference: Statistical Scope}
+    \small
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            \textbf{Why only 1 trajectory per seed per BER?}\\[4pt]
+            Each observation requires its own 257-step context window
+            forward pass, making each inference pass $O(n^2)$ in window
+            evaluations. The heat sort adds $O(n \log n)$; heat-based
+            strategies require two full passes plus the sort.
+            In practice: a single 3{,}600-observation trajectory across
+            all four BER conditions took \textbf{over 24 hours on an A100}.
+            \vspace{0.4em}
+            \textbf{Evaluation summary:}
+            \begin{itemize}\setlength\itemsep{2pt}
+                \item 5 seeds $\times$ 4 BER = 20 comparisons per strategy
+                \item Cold-to-hot: \textbf{15/20 wins (75\%)} --- only
+                      strategy to improve at every BER level
+                \item Hot-to-cold: 9/20 \quad Sequential: 11/20
+            \end{itemize}
+        \column{0.48\textwidth}
+            \begin{alertblock}{Statistical caveat}
+                \small $n{=}20$ yields wide confidence intervals.
+                Results are directionally consistent, not
+                statistically stable.
+            \end{alertblock}
+            \vspace{0.4em}
+            \begin{block}{Future work}
+                \small The $O(n^2)$ window cost dominates. An approximate
+                heat estimator or sparse update schedule could make
+                large-scale evaluation tractable.
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item O(n²) per inference pass; 1 trajectory × 4 BER = >24 hrs on A100
+            \item n=20 comparisons per strategy — directionally consistent, not statistically stable
+            \item Cold-to-hot: 15/20 wins, only strategy that never hurts
+            \item Future: approximate heat estimator or sparse updates to make this tractable
+        \end{itemize}
+    }
+\end{frame}
+
+% ════════════════════════════════════════════════════════════════════════════
+%  GROUP H: HIGH-BER FAILURE
+% ════════════════════════════════════════════════════════════════════════════
+
+\subsection{High-BER Failure: Mechanism and Targetability}
+
+% ── B-H1: What Causes Catastrophic Track Failure? ────────────────────────────
+\begin{frame}[label=bH1]{High-BER Failure: Mechanism and Targetability}
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            \textbf{At 40\% BER, the CAE std is $7.7\times$ larger than
+            the RF} (5.71\textdegree\ vs.\ 0.74\textdegree). This is
+            concentrated in a small number of tracks, not uniform degradation.
+            \vspace{0.4em}
+            \textbf{Two compounding failure modes:}
+            \begin{enumerate}
+                \item \textbf{Exponent recovery collapse}: the $27\times$
+                      exponent error reduction at 10\% BER shrinks to
+                      $1.7\times$ at 40\% BER. When exponent bits fail,
+                      the decoded prediction jumps by orders of magnitude.
+                \item \textbf{No bounding mechanism}: the RF's sliding
+                      window statistically suppresses outlier floats.
+                      The CAE has no equivalent floor --- a bad prediction
+                      on one frame can propagate into the recurrent window
+                      context for subsequent frames.
+            \end{enumerate}
+        \column{0.45\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,height=0.38\textheight,keepaspectratio]{figures/residuals.pdf}\\
+                {\tiny Residual distributions: CAE vs.\ RF}
+            \end{center}
+            \begin{block}{Three targetable interventions}
+                \small
+                \begin{enumerate}\setlength\itemsep{0pt}
+                    \item Higher exponent-bit loss weight at high BER
+                    \item Ensemble / uncertainty bounding
+                    \item Clamp output to $[-90^\circ, +90^\circ]$
+                \end{enumerate}
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item CAE std 7.7× RF at 40\% BER — concentrated failure, not uniform
+            \item Failure mode 1: exponent recovery collapses (27× → 1.7×) → discontinuous jumps
+            \item Failure mode 2: no bounding — bad prediction propagates into recurrent context
+            \item Three interventions: raise exponent loss weight; uncertainty bounding; output clamp
+        \end{itemize}
+    }
+\end{frame}
+
+% ── B-H2: Per-Track RMSE Distribution ────────────────────────────────────────
+\begin{frame}[label=bH2]{Per-Track RMSE Distribution at High BER}
+    \begin{center}
+        \includegraphics[width=0.90\linewidth,keepaspectratio]{figures/rmse_comparison.pdf}\\
+        {\tiny Per-seed RMSE scatter (right panel) at each BER level.
+        The annotated outlier at 40\% BER ($29.2^\circ$) illustrates
+        the track-concentrated failure mode.}
+    \end{center}
+    \small
+    At 10--20\% BER, per-seed scatter is tight and the CAE consistently
+    outperforms the RF across all seeds. At 30\% BER the CAE seeds begin
+    to diverge. At 40\% BER one seed reaches $29.2^\circ$ while others
+    remain near $15^\circ$ --- confirming the failure is initialization- and
+    track-dependent, not a systematic architectural collapse.
+\end{frame}
+
+% ════════════════════════════════════════════════════════════════════════════
+%  GROUP I: FIGURES NOT IN MAIN SLIDES
+% ════════════════════════════════════════════════════════════════════════════
+
+\subsection{Flight Corruption: Full Panel View}
+
+% ── B-I1: Flight Corruption Detail ────────────────────────────────────────────
+\begin{frame}[label=bI1]{Flight Corruption: Full Panel View}
+    \begin{center}
+        \includegraphics[width=0.92\linewidth,keepaspectratio]{figures/flight_corruption.pdf}
+    \end{center}
+    \small
+    Upper panel: full $\pm90^\circ$ latitude range showing pole-pinned
+    outliers from exponent/sign bit flips. Lower panel: zoomed to
+    CONUS bounds (24--49.5\textdegree N). At 10\% BER the decoded signal
+    remains flight-like; by 40\% the majority of observations have
+    left the physically valid range.
+\end{frame}
+
+% ── B-I2: Decoder Ablation Overview ──────────────────────────────────────────
+\begin{frame}[label=bI2]{Decoder Families: Architecture Overview}
+    \begin{center}
+        \includegraphics[width=0.60\linewidth,height=0.68\textheight,keepaspectratio]{figures/decoder_ablation_overview.pdf}
+    \end{center}
+    \small
+    Three decoder families share the same CNN encoder. \textbf{MLP}: maps $z \to 32$ bit probabilities.
+    \textbf{MDN-MoE}: parallel expert networks with learned gating.
+    \textbf{Deep Forest}: differentiable decision tree ensemble; systematically underperformed
+    ($\approx$12\textdegree\ vs.\ $\approx$6.5\textdegree) at every tested capacity.
+\end{frame}
+
+% ── B-I3: GCN-CNN Full Architecture ──────────────────────────────────────────
+\begin{frame}[label=bI3]{GCN+CNN Architecture: Full Data Flow}
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \textbf{Data flow:}
+            \begin{enumerate}\setlength\itemsep{3pt}
+                \item Raw $257 \times 32$ bit input interpreted as a
+                      graph (one node per observation, 32-bit feature vector)
+                \item Two rounds of GCN message passing with gated
+                      residual update ($\alpha_0 = 0.10$) produce a
+                      smoothed bit-space representation
+                \item Filtered output feeds the same 5-block CNN encoder
+                      used in the CNN-only baseline
+                \item CNN encoder output $\to$ latent $z$ $\to$
+                      MLP decoder $\to$ 32 bit probabilities
+            \end{enumerate}
+            \vspace{0.3em}
+            \begin{alertblock}{Result}
+                \small Neither GCN topology surpassed CNN-only. The
+                5-block CNN already captures the temporal structure
+                GCN was intended to supply.
+            \end{alertblock}
+        \column{0.50\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,height=0.35\textheight,keepaspectratio]{figures/gcn_chain_dilated.pdf}\\
+                {\tiny Dilated GCN topology feeding into CNN backbone}\\[6pt]
+                \includegraphics[width=\linewidth,height=0.35\textheight,keepaspectratio]{figures/cnn_base_model_detailed.pdf}\\
+                {\tiny CNN encoder + MLP decoder (shared backbone)}
+            \end{center}
+    \end{columns}
+\end{frame}
+
+% ── B-I4: Dataset Geography ───────────────────────────────────────────────────
+\begin{frame}[label=bI4]{Dataset: Geographic Distribution}
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,height=0.55\textheight,keepaspectratio]{figures/Air_Traffic_Density_2019.pdf}\\
+                {\tiny Global air traffic density 2019\cite{teoh2023gaia}}
+            \end{center}
+        \column{0.50\textwidth}
+            \begin{center}
+                \includegraphics[width=\linewidth,height=0.55\textheight,keepaspectratio]{figures/lat_histogram_globe.pdf}\\
+                {\tiny Per-latitude-band sample density}
+            \end{center}
+    \end{columns}
+    \vspace{0.2em}
+    \small
+    Dataset concentrated in northern mid-latitudes (mean $36.5^\circ$).
+    The narrow latitude range means upper exponent bits are structurally
+    frozen in the clean data, motivating the bit entropy analysis (B-D2).
+\end{frame}

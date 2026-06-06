@@ -5,28 +5,7 @@ experiments/exp1_cnn_depth_sweep.py
 EXP1: CNN DEPTH SWEEP (depth-only ablation) + force recon loss:
   loss.recon_type = "bce_ieee_weighted"
 
-What this script does:
-- Uses an existing base YAML (your CNN rev H config) and runs exp_runner.py
-  multiple times, varying ONLY encoder depth (and matching strides/filters length).
-- Supports repeats (seed offsets): --repeats N
-    seeds used = seed + rep_idx
-- Organizes outputs by repeat:
-    <out_root_rel>/rep0/ depth{d}_s{seed}/ ...
-    <out_root_rel>/rep1/ depth{d}_s{seed+1}/ ...
-    ...
-- Writes summary CSVs AFTER completion:
-    1) <out_root_rel>/exp1_cnn_depth_sweep_runs.csv      (one row per run)
-    2) <out_root_rel>/exp1_cnn_depth_sweep_by_depth.csv  (aggregate over repeats per depth)
-    3) <out_root_rel>/exp1_cnn_depth_sweep_by_seed.csv   (optional: aggregate over depths per seed)
-  (You can disable some with flags.)
-
-IMPORTANT FIXES kept:
-1) Correct runner override flag:
-     exp_runner.py expects --config_override (NOT --override_json).
-2) Robust passthrough args:
-     Any args AFTER `--` are forwarded to exp_runner.py verbatim.
-
-Examples:
+Example Runs:
   # Smoke sweep (depths 2/4, 1 repeat)
   python3 experiments/exp1_cnn_depth_sweep.py \
     --base_yaml experiments/configs/cnn.yaml \

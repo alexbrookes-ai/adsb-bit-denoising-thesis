@@ -1,0 +1,280 @@
+% sections/06_results.tex
+% ── Results (~10 slides) ──────────────────────────────────────────────────────
+
+\section{Results}
+
+\sectionframe{Results}{The conditional win pattern and its structural explanation}
+
+% ── SLIDE 1: Baseline Failure ─────────────────────────────────────────────────
+\begin{frame}{Float-Domain Baselines: Structural Failure}
+    \begin{columns}[T]
+        \column{0.55\textwidth}
+            All five float-domain methods fail \textbf{structurally}:
+            \begin{itemize}
+                \item Mean RMSE values $\gg 180^\circ$ at every BER ---
+                      far outside the valid geospatial range $[-90^\circ, +90^\circ]$
+                \item A single exponent-bit flip shifts a decoded value
+                      by many orders of magnitude
+                \item No smoothing or filtering in float-space can
+                      suppress this --- the information about \emph{which}
+                      bit flipped is gone after decoding
+            \end{itemize}
+            \vspace{0.4em}
+            \begin{alertblock}{This is a representational limit, not a tuning artifact}
+                Float-domain methods were eliminated from the meaningful
+                comparison at this BER regime. \textbf{Random Forest} is
+                the only non-neural baseline that remains numerically
+                well-behaved, and becomes the primary comparison target.
+            \end{alertblock}
+        \column{0.45\textwidth}
+            \begin{tabular}{lcc}
+                \toprule
+                Method & Window & RMSE (10\% BER) \\
+                \midrule
+                Identity     & 1       & $1.21 \times 10^{36}$\textdegree \\
+                Bit-mean     & 5       & $6.14 \times 10^{34}$\textdegree \\
+                Median       & 9       & $2.29 \times 10^{22}$\textdegree \\
+                Kalman       & causal  & $5.84 \times 10^{35}$\textdegree \\
+                RTS smoother & full    & $3.11 \times 10^{35}$\textdegree \\
+                \midrule
+                \textbf{RF (trimmed)} & 257 & \textbf{13.17\textdegree} \\
+                \bottomrule
+            \end{tabular}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item All 5 float-domain methods: RMSE $\gg$ 180° — outside valid lat range
+            \item Not a tuning issue — structural: field identity lost after decoding
+            \item RF survives via statistical averaging of 257-float window (13–16° stable)
+            \item RF becomes the real comparison target
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 2: Ablation Overview ────────────────────────────────────────────────
+\begin{frame}{Ablation Series: What the Stages Found}
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \begin{center}
+                \includegraphics[height=0.72\textheight,keepaspectratio]{figures/ablation_flow_part1.pdf}\\
+                {\tiny Stages 1--4: loss, depth, encoder type, latent/decoder}
+            \end{center}
+        \column{0.50\textwidth}
+            \begin{center}
+                \includegraphics[height=0.72\textheight,keepaspectratio]{figures/ablation_flow_part2.pdf}\\
+                {\tiny Stages 5--8: width, decoder re-check, recurrent inference, final comparison}
+            \end{center}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Left panel: stages 1–4 (loss, depth, encoder type, latent/decoder)
+            \item Right panel: stages 5–8 (width, decoder recheck, inference, final vs RF)
+            \item Walk left-then-right; direct attention to stage 8 table — that's the punchline
+            \item Selected configs carry forward at each arrow
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 3: Key Ablation Findings ────────────────────────────────────────────
+\begin{frame}{Key Ablation Findings}
+    \begin{columns}[T]
+        \column{0.52\textwidth}
+            \textbf{Loss} (Stage 1): Field-weighted BCE (sign $w{=}6$,
+            exponent $w{=}3$, mantissa $w{=}1$) outperformed standard BCE
+            by $\mathbf{1.45^\circ}$ mean RMSE --- loss design materially
+            affects reconstruction quality.
+            \vspace{0.4em}
+            \textbf{Encoder depth} (Stage 2): Monotonic improvement 2→5
+            blocks; 5-block selected for both lower mean and lower variance.
+            \vspace{0.4em}
+            \textbf{Encoder type} (Stage 3): CNN-only ($5.23^\circ$)
+            outperformed both GCN variants ($5.86^\circ$, $6.27^\circ$).
+            The 5-block CNN already captures the temporal structure GCN
+            preprocessing was intended to supply.
+        \column{0.48\textwidth}
+            \textbf{Latent/Decoder} (Stage 4): MLP and MDN-MoE comparable;
+            Deep Forest $\approx$5.4\textdegree\ worse at \emph{every}
+            capacity --- systematic limitation. MLP at $z{=}256$ selected.
+            \vspace{0.4em}
+            \textbf{Encoder width} (Stage 5): $\times2.0$ filter scale
+            $[32,64,128,256,256]$ selected for lower variance.
+            \vspace{0.4em}
+            \textbf{Cold-to-hot recurrent inference} (Stage 7):
+            \textbf{only} strategy to reduce RMSE at \emph{every} BER level.
+            All recurrent strategies helped at 40\% BER.
+            \vspace{0.4em}
+            \begin{block}{Final configuration}
+                Field-weighted BCE, 5-block CNN, $[32,64,128,256,256]$
+                filters, $z{=}256$, MLP decoder, cold-to-hot inference.
+            \end{block}
+    \end{columns}
+    \note{
+        \begin{itemize}
+            \item Loss: field-weighted BCE +1.45° over standard BCE — gradient alignment matters
+            \item Depth: monotonic 2→5; 5-block wins on mean AND variance
+            \item Encoder type: CNN-only beats both GCN variants — 5-block already captures temporal structure
+            \item Decoder: Deep Forest $\approx$5° worse at every capacity (systematic); MLP at z=256 selected
+            \item Cold-to-hot: only strategy that never hurts; all recurrent strategies help at 40% BER
+        \end{itemize}
+    }
+\end{frame}
+
+% ══ IMPACT SLIDE: Main Result ════════════════════════════════════════════════
+\begin{impactframe}{Main Result: CAE vs.\ Random Forest}
+    \begin{center}
+    \renewcommand{\arraystretch}{1.3}
+    \begin{tabular}{lcccc}
+        \toprule
+        & \multicolumn{2}{c}{\color{afitCyan}Mean RMSE}
+        & \multicolumn{2}{c}{\color{afitGold}Trimmed RMSE} \\
+        \cmidrule(lr){2-3}\cmidrule(lr){4-5}
+        \color{white}BER
+        & \color{afitCyan}CAE & \color{afitCyan}RF
+        & \color{afitGold}CAE & \color{afitGold}RF \\
+        \midrule
+        \color{white}10\%
+            & \color{afitCyan}\textbf{5.81\textdegree}
+            & \color{afitCyan}8.94\textdegree
+            & \color{afitGold}\textbf{3.92\textdegree}
+            & \color{afitGold}8.42\textdegree \\
+        \color{white}20\%
+            & \color{afitCyan}\textbf{10.77\textdegree}
+            & \color{afitCyan}12.90\textdegree
+            & \color{afitGold}\textbf{8.01\textdegree}
+            & \color{afitGold}12.61\textdegree \\
+        \color{white}30\%
+            & \color{afitCyan}13.08\textdegree
+            & \color{afitCyan}\textbf{11.92\textdegree}
+            & \color{afitGold}\textbf{11.49\textdegree}
+            & \color{afitGold}11.85\textdegree \\
+        \color{white}40\%
+            & \color{afitCyan}19.70\textdegree
+            & \color{afitCyan}\textbf{11.36\textdegree}
+            & \color{afitGold}17.92\textdegree
+            & \color{afitGold}\textbf{10.40\textdegree} \\
+        \bottomrule
+    \end{tabular}
+    \end{center}
+    \vspace{0.5em}
+    \begin{center}
+        {\color{white}\small
+        CAE wins at BER 10--20\% $\cdot$
+        Crossover between 20--30\% $\cdot$
+        RF wins at BER 40\%}
+    \end{center}
+    \note{
+        \begin{itemize}
+            \item Pause — let the table load before speaking
+            \item BER 10\%: CAE 5.81° vs RF 8.94° → 35\% reduction; trimmed 53\%
+            \item BER 20\%: CAE 10.77° vs RF 12.90° → 17\% reduction
+            \item BER 30\%: raw mean crosses, trimmed still favors CAE
+            \item BER 40\%: RF wins; CAE std is 7.7× larger — track-concentrated failures
+        \end{itemize}
+    }
+\end{impactframe}
+
+% ── SLIDE 5: Low-BER Win and High-BER Crossover ───────────────────────────────
+\begin{frame}{The Conditional Win Pattern}
+    \small
+    \begin{columns}[T]
+        \column{0.50\textwidth}
+            \textbf{Low-BER wins:}
+            \begin{itemize}\setlength\itemsep{0pt}
+                \item \textbf{10\% BER:} 5.81\textdegree\ vs.\ 8.94\textdegree\ (RF)
+                      --- \textbf{35\% reduction}; trimmed \textbf{53\%}
+                \item \textbf{20\% BER:} 10.77\textdegree\ vs.\ 12.90\textdegree\
+                      --- \textbf{17\% reduction}
+            \end{itemize}
+        \column{0.50\textwidth}
+            \textbf{High-BER crossover:}
+            \begin{itemize}\setlength\itemsep{0pt}
+                \item \textbf{30\% BER:} raw means cross, but trimmed still
+                      favors CAE --- driven by \textbf{catastrophic track failures}
+                \item \textbf{40\% BER:} clear RF win; CAE std is $7.7\times$
+                      larger --- failure is \textbf{track-concentrated}
+            \end{itemize}
+    \end{columns}
+    \vspace{0.2em}
+    \begin{center}
+        \includegraphics[width=0.82\linewidth,height=0.58\textheight,keepaspectratio]{figures/rmse_comparison.pdf}\\
+        {\tiny Mean RMSE $\pm$ std across five seeds}
+    \end{center}
+    \note{
+        \begin{itemize}
+            \item Two regimes: low-BER CAE wins (exponent recovery), high-BER RF wins (failures)
+            \item 30\% BER: raw mean crosses but trimmed still favors CAE — failure is concentrated
+            \item 40\% BER: CAE std 7.7× RF std — not uniform degradation, track-concentrated
+            \item Mechanism explained on next slide
+        \end{itemize}
+    }
+\end{frame}
+
+% ── SLIDE 6: Structural Explanation ──────────────────────────────────────────
+\begin{frame}{Why: The Exponent-Bit Recovery Mechanism}
+    \small
+    \begin{columns}[T]
+        \column{0.48\textwidth}
+            \textbf{CAE exponent-bit error reduction vs.\ RF:}
+            \begin{itemize}\setlength\itemsep{0pt}
+                \item \textbf{96\%} at 10\% BER (0.0014 vs.\ 0.0388)
+                \item \textbf{91\%} at 20\% BER
+                \item \textbf{84\%} at 30\% BER
+                \item \textbf{40\%} at 40\% BER --- advantage collapses
+            \end{itemize}
+        \column{0.52\textwidth}
+            \begin{block}{The mechanism}
+                \small Exponent errors shift decoded floats by powers of two ---
+                large discontinuous RMSE jumps RF cannot suppress.
+                As BER rises the advantage erodes ($27\times$ at 10\%
+                $\to$ $1.7\times$ at 40\%), and catastrophic track failures dominate.
+            \end{block}
+    \end{columns}
+    \vspace{0.2em}
+    \begin{center}
+        \includegraphics[width=0.72\linewidth,height=0.58\textheight,keepaspectratio]{figures/ber_by_group.pdf}\\
+        {\tiny Residual BER by IEEE 754 field}
+    \end{center}
+    \note{
+        \begin{itemize}
+            \item This is the mechanistic core — deliver it deliberately
+            \item 96\% exponent error reduction at 10\% BER (0.0014 vs 0.0388)
+            \item Advantage erodes: 27× at 10\% → 1.7× at 40\%
+            \item When exponent recovery collapses → discontinuous RMSE jumps → catastrophic tracks
+            \item CAE still reduces overall bit errors at 40\% BER; RMSE loss is nonlinear amplification
+        \end{itemize}
+    }
+\end{frame}
+
+% ══ IMPACT SLIDE: Per-Bit Heatmap ════════════════════════════════════════════
+\begin{impactframe}{Per-Bit Recovery: Where the CAE Wins}
+    \begin{center}
+        \includegraphics[height=0.80\textheight,keepaspectratio]{figures/bit_heatmap.pdf}\\
+        {\color{gray}\tiny (a) Proposed model. (b) RF baseline.
+        (c) Improvement (RF $-$ CAE): green = CAE lower error.
+        Vertical lines separate sign | exponent (bits 1--8) | mantissa.}
+    \end{center}
+    \note{
+        \begin{itemize}
+            \item Panel (c) is the key one — green = CAE wins
+            \item At 10–20\% BER: entire exponent region + much of mantissa is green
+            \item At 40\% BER: green narrows; red appears where CAE is worse than RF
+            \item Confirms: win pattern is field-aligned, not uniform
+        \end{itemize}
+    }
+\end{impactframe}
+
+% ── SLIDE 8: BER vs RMSE Summary ─────────────────────────────────────────────
+\begin{impactframe}{The Crossover: BER vs.\ RMSE}
+    \begin{center}
+        \includegraphics[width=0.92\textwidth]{figures/summary.pdf}\\
+        {\color{gray}\tiny Left: mean RMSE vs.\ BER with crossover annotated.
+        Right: overall residual BER --- proposed model consistently lower.}
+    \end{center}
+    \note{
+        \begin{itemize}
+            \item Left: RMSE crossover annotated at ~BER 25\%
+            \item Right: CAE overall residual BER consistently lower than RF at all BER levels
+            \item Key point: CAE still reduces bit errors at 40\% BER — RMSE loss is nonlinear amplification of remaining exponent failures, not general model failure
+        \end{itemize}
+    }
+\end{impactframe}
